@@ -10,6 +10,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          choco install ccache -y --no-progress
+          ccache --version
+
       - name: Build
         uses: ./.github/actions/build
         with:
