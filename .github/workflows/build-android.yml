@@ -22,7 +22,8 @@ jobs:
           fetch-depth: 1
 
       - name: Patch setup action (Xcode 27 is not on this runner)
-        run: sed -i '' "s/xcode-version: '27'/xcode-version: 'latest'/" .github/actions/setup/action.yml
+        run: |
+          sed -i '' "s/xcode-version: '27'/xcode-version: 'latest'/" .github/actions/setup/action.yml
 
       - name: Set Up Environment
         id: setup
