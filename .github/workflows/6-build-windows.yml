@@ -1,0 +1,64 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          choco install ccache -y --no-progress
+          ccache --version
+
+      - name: Build
+        uses: ./.github/actions/build
+        with:
+          os: 'Windows'
+          arch: 'x86_64'
+          toolchain: 'ClangCL'
+          build_preset: 'Release'
+          use_caches: 'true'
+
+      - name: Collect output
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          if (Test-Path Install) { Copy-Item Install out/Install -Recurse -Force }
+          if (Test-Path Build/bin) { Copy-Item Build/bin out/bin -Recurse -Force }
+          Get-ChildItem out -Recurse -Filter *.exe | Select-Object -ExpandProperty FullName
+
+      - name: Upload Windows artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ladybird-Windows
+          path: out
+          if-no-files-found: warn
+
+      - name: Build launcher and installer
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          "${{ github.run_id }}" | Out-File -FilePath WindowsInstaller\version.txt -Encoding ascii -NoNewline
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:exe /r:System.Net.Http.dll /out:WindowsInstaller\LadybirdLauncher.exe WindowsInstaller\Launcher.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path out\Install)) { New-Item -ItemType Directory -Force -Path out\Install | Out-Null; "placeholder" | Out-File -FilePath out\Install\placeholder.txt -Encoding ascii }
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DSourceRoot="$PWD\out" /DLauncherDir="$PWD\WindowsInstaller" WindowsInstaller\Ladybird.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload installer artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ladybird-Setup
+          path: WindowsInstaller/installer-out/LadybirdSetup.exe
+          if-no-files-found: error
