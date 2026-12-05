@@ -1,0 +1,60 @@
+name: Build Android
+
+# One-off snapshot: upstream removed its Android port on 2026-11-21 (commit 48d36b1709).
+# This builds the last upstream commit that still had it.
+on:
+  workflow_dispatch:
+
+env:
+  LADYBIRD_SOURCE_DIR: ${{ github.workspace }}
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  UPSTREAM_REF: 58932c0cbf
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: LadybirdBrowser/ladybird
+          ref: ${{ env.UPSTREAM_REF }}
+          fetch-depth: 1
+
+      - name: Set Up Environment
+        id: setup
+        uses: ./.github/actions/setup
+        with:
+          os: 'Android'
+          arch: 'Lagom'
+          build_preset: 'Release'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install NDK
+        run: |
+          yes | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          yes | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "platform-tools" "build-tools;34.0.0" "platforms;android-35" "ndk;29.0.13599879" "cmake;3.31.6"
+
+      - name: Build arm64 only
+        run: sed -i '' 's/abiFilters += listOf("x86_64", "arm64-v8a")/abiFilters += listOf("arm64-v8a")/' UI/Android/build.gradle.kts
+
+      - name: Build debug APK
+        working-directory: UI/Android
+        run: ./gradlew assembleDebug --no-daemon
+        env:
+          GRADLE_OPTS: '-Xmx3072m'
+          LADYBIRD_CACHE_DIR: ${{ github.workspace }}/Build/caches
+
+      - name: Upload APK
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ladybird-Android-APK
+          path: UI/Android/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn
