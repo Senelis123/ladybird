@@ -8,7 +8,7 @@ on:
 env:
   LADYBIRD_SOURCE_DIR: ${{ github.workspace }}
   CCACHE_DIR: ${{ github.workspace }}/.ccache
-  UPSTREAM_REF: 58932c0cbf
+  UPSTREAM_REF: 58932c0cbf0c24dcbe604378222359ef88019551
 
 jobs:
   build:
