@@ -68,9 +68,9 @@ jobs:
       - name: Show vcpkg failure logs
         if: ${{ failure() }}
         run: |
-          for f in Build/vcpkg-release/buildtrees/libpsl/config-*-out.log Build/vcpkg-release/buildtrees/libpsl/config-*meson-log.txt.log; do
-            echo "=== $f"
-            tail -n 70 "$f" || true
+          for f in $(find Build/vcpkg-release/buildtrees/libpsl UI/Android/.cxx -name 'config-arm64-android*log*' 2>/dev/null | head -4); do
+            msg=$(grep -v '^$' "$f" | tail -n 25 | cut -c1-300 | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=LOG $(basename $f)::$msg"
           done
           true
 
