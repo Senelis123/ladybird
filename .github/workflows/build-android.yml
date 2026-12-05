@@ -63,6 +63,10 @@ jobs:
         run: ./gradlew assembleDebug --no-daemon
         env:
           GRADLE_OPTS: '-Xmx3072m'
+          CC: gcc
+          CXX: g++
+          CC_FOR_BUILD: gcc
+          CXX_FOR_BUILD: g++
           LADYBIRD_CACHE_DIR: ${{ github.workspace }}/Build/caches
 
       - name: Show vcpkg failure logs
