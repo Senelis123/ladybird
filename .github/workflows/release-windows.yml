@@ -1,0 +1,26 @@
+name: Publish Windows Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifact from run 47426796098
+        uses: actions/download-artifact@v4
+        with:
+          name: Ladybird-Windows
+          path: Ladybird-Windows
+          run-id: 47426796098
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Zip
+        run: cd Ladybird-Windows && zip -r -q ../Ladybird-Windows.zip .
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create windows-alpha-1 Ladybird-Windows.zip --repo "$GITHUB_REPOSITORY" --title "Ladybird Windows alpha build" --notes "Unsigned experimental build. Unzip, run out\\bin\\ladybird.exe, or out\\Install\\bin\\ladybird.exe."
