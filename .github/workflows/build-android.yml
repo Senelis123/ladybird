@@ -65,6 +65,15 @@ jobs:
           GRADLE_OPTS: '-Xmx3072m'
           LADYBIRD_CACHE_DIR: ${{ github.workspace }}/Build/caches
 
+      - name: Show vcpkg failure logs
+        if: ${{ failure() }}
+        run: |
+          for f in Build/vcpkg-release/buildtrees/libpsl/config-*-out.log Build/vcpkg-release/buildtrees/libpsl/config-*meson-log.txt.log; do
+            echo "=== $f"
+            tail -n 70 "$f" || true
+          done
+          true
+
       - name: Upload APK
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
