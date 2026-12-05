@@ -1,0 +1,46 @@
+name: Publish Windows Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find latest successful Build Windows run
+        id: run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build-windows.yml/runs?status=success&per_page=1" --jq '.workflow_runs[0].id')
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Using build run $RUN_ID"
+
+      - name: Download its artifacts
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.run.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts
+
+      - name: Prepare release files
+        run: |
+          mkdir -p release-files
+          find artifacts -name 'LadybirdSetup.exe' -exec cp {} release-files/ \;
+          if [ -d artifacts/Ladybird-Windows ]; then
+            (cd artifacts/Ladybird-Windows && zip -r -q "$OLDPWD/Ladybird-Windows.zip" .) && mv Ladybird-Windows.zip release-files/
+          fi
+          ls -la release-files
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NEXT=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 | grep -oP 'windows-alpha-\K[0-9]+' | sort -n | tail -1)
+          NEXT=$(( ${NEXT:-0} + 1 ))
+          TAG="windows-alpha-$NEXT"
+          gh release create "$TAG" release-files/* --repo "$GITHUB_REPOSITORY" --title "Ladybird Windows alpha $NEXT" --notes "Experimental unsigned build. Run LadybirdSetup.exe to install: it adds Start Menu and desktop shortcuts and auto-updates itself on launch. Build-Id: ${{ steps.run.outputs.run_id }}"
