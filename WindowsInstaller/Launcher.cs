@@ -61,9 +61,21 @@ namespace LadybirdLauncher
                     if (!um.Success) return;
                     string url = um.Groups[1].Value;
 
+                    // The release must publish a SHA256 of the installer. No hash, no update.
+                    Match hm = Regex.Match(json, @"""browser_download_url""\s*:\s*""([^""]*LadybirdSetup\.exe\.sha256)""");
+                    if (!hm.Success) return;
+                    string expected = http.GetStringAsync(hm.Groups[1].Value).Result.Trim().ToLowerInvariant();
+                    if (!Regex.IsMatch(expected, @"^[0-9a-f]{64}$")) return;
+
                     string tmp = Path.Combine(Path.GetTempPath(), "LadybirdSetup-update.exe");
                     http.Timeout = TimeSpan.FromMinutes(30);
                     byte[] data = http.GetByteArrayAsync(url).Result;
+
+                    string actual;
+                    using (var sha = System.Security.Cryptography.SHA256.Create())
+                        actual = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
+                    if (actual != expected) return; // mismatch: do not run it, just start the installed browser
+
                     File.WriteAllBytes(tmp, data);
 
                     Process p = Process.Start(new ProcessStartInfo
