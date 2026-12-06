@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibHTTP/Method.h>
@@ -38,6 +39,7 @@ void web_fetch_request_initialize_from(InfrastructureRequest*, InfrastructureReq
 void web_fetch_request_reset_for_non_empty_init(InfrastructureRequest*);
 bool web_fetch_request_set_referrer_from_init(InfrastructureRequest*, void* realm, FlatPtr referrer);
 HTTP::HeaderList* web_fetch_request_header_list(InfrastructureRequest const*);
+FlatPtr web_fetch_request_extract_mime_type(InfrastructureRequest const*);
 bool web_fetch_request_has_body(InfrastructureRequest const*);
 void web_fetch_request_set_body(InfrastructureRequest*, Infrastructure::Body*);
 void web_fetch_request_method(InfrastructureRequest const*, void* bytes, void (*on_bytes)(void*, ReadonlyBytes));
@@ -288,6 +290,14 @@ HTTP::HeaderList* web_fetch_request_header_list(InfrastructureRequest const* req
     return &NonnullRefPtr { *request->header_list() }.leak_ref();
 }
 
+FlatPtr web_fetch_request_extract_mime_type(InfrastructureRequest const* request)
+{
+    auto mime_type = Infrastructure::extract_mime_type(request->header_list());
+    if (!mime_type.has_value())
+        return 0;
+    return Utf16String::from_utf8(mime_type->serialized()).into_raw();
+}
+
 bool web_fetch_request_has_body(InfrastructureRequest const* request)
 {
     return !request->body().has<Empty>();
@@ -525,7 +535,7 @@ static GC::Ref<Streams::TransformStream> create_an_identity_transform_stream(JS:
     auto transform_algorithm = GC::create_function(GC::Heap::the(), GC::captures(realm, transform_stream), [](auto& realm, auto& transform_stream, JS::Value chunk) -> GC::Ref<WebIDL::Promise> {
         if (auto result = transform_stream->enqueue(chunk); result.is_error())
             return WebIDL::create_rejected_promise_from_exception(realm, result.release_error());
-        return WebIDL::create_resolved_promise(realm, JS::js_undefined());
+        return WebIDL::create_resolved_promise(realm);
     });
     transform_stream->set_up(realm, transform_algorithm);
 

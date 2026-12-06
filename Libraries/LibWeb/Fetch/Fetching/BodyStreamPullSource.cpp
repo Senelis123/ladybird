@@ -7,6 +7,7 @@
 #include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
 #include <LibGC/Root.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/Error.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
@@ -18,6 +19,9 @@
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::Fetch::Fetching {
+
+// Aborts the fetch controller with the error, in the realm, see Bindings/Rust/src/fetch/infrastructure/fetch_controller.rs.
+extern "C" void web_rust_fetch_controller_abort(Infrastructure::FetchController&, void* realm, JSValue const* error);
 
 GC_DEFINE_ALLOCATOR(BodyStreamPullSource);
 
@@ -134,14 +138,16 @@ GC::Ref<WebIDL::Promise> BodyStreamPullSource::cancel(JS::Value reason)
 
     // A pull promise created before the cancellation still settles, and so does a read of the resource header.
     if (auto promise = exchange(m_pending_pull_promise, nullptr))
-        WebIDL::resolve_promise(realm, *promise, JS::js_undefined());
+        WebIDL::resolve_promise(*promise);
     if (auto on_resource_header = exchange(m_on_resource_header, nullptr))
         on_resource_header->function()({}, Infrastructure::Body::SniffOutcome::Failed);
 
     // cancelAlgorithm: abort fetchParams's controller with reason, given reason.
-    if (m_fetch_controller)
-        m_fetch_controller->abort(realm, reason);
-    return WebIDL::create_resolved_promise(realm, JS::js_undefined());
+    if (m_fetch_controller) {
+        auto error = JS::HostABI::value_to_abi(reason);
+        web_rust_fetch_controller_abort(*m_fetch_controller, &realm, &error);
+    }
+    return WebIDL::create_resolved_promise(realm);
 }
 
 void BodyStreamPullSource::watch_channel()
@@ -313,7 +319,7 @@ void BodyStreamPullSource::run_pull_task()
     // 3. Resolve promise with undefined.
     auto& realm = *m_realm;
     HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-    WebIDL::resolve_promise(realm, *promise, JS::js_undefined());
+    WebIDL::resolve_promise(*promise);
 }
 
 void BodyStreamPullSource::drain_into_stream()
@@ -338,7 +344,7 @@ void BodyStreamPullSource::drain_into_stream()
             bytes.append(taken.bytes());
         if (auto pull_result = m_stream->pull_from_bytes(bytes); pull_result.is_error()) {
             // A failed enqueue ends the whole body.
-            auto error = WebIDL::exception_to_throw_completion(realm.vm(), realm, pull_result.release_error());
+            auto error = WebIDL::exception_to_throw_completion(realm, pull_result.release_error());
             if (m_stream->is_readable())
                 m_stream->error(error.value());
             if (m_fetch_controller)

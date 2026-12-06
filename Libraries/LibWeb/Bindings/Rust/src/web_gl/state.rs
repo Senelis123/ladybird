@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use ak::Utf16String;
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, Realm, Trace, Visitor, Vm};
 
+use super::buffer_source::{NumberList, list_bytes};
 use super::canvas::{Canvas, TexImageSourceKind, texture_image_frame};
 use super::constants::{
     GL_BROWSER_DEFAULT_WEBGL, GL_BYTE, GL_CONTEXT_LOST_WEBGL, GL_FLOAT, GL_HALF_FLOAT, GL_INT, GL_INT_2_10_10_10_REV,
@@ -632,12 +633,44 @@ impl ContextState {
     }
 
     /// https://registry.khronos.org/webgl/specs/latest/2.0/#PIXEL_STORE_PARAM_CONSTRAINTS
+    /// If UNPACK_FLIP_Y_WEBGL or UNPACK_PREMULTIPLY_ALPHA_WEBGL is set to true, texImage2D and texSubImage2D generate
+    /// an INVALID_OPERATION error if they upload data from a PIXEL_UNPACK_BUFFER.
     /// If UNPACK_FLIP_Y_WEBGL or UNPACK_PREMULTIPLY_ALPHA_WEBGL is set to true, texImage3D and texSubImage3D generate
     /// an INVALID_OPERATION error if they upload data from a PIXEL_UNPACK_BUFFER or a non-null client side
     /// ArrayBufferView.
-    pub(crate) fn unpack_flags_allow_3d_upload_from_array_buffer_view(&self) -> bool {
+    pub(crate) fn unpack_flags_allow_upload_without_conversion(&self) -> bool {
         if self.unpack_flip_y.get() || self.unpack_premultiply_alpha.get() {
             self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        true
+    }
+
+    /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6
+    /// The check that an upload from client-side data or from a TexImageSource makes:
+    /// If a WebGLBuffer is bound to the PIXEL_UNPACK_BUFFER target, generates an INVALID_OPERATION error.
+    pub(crate) fn no_pixel_unpack_buffer_is_bound(&self) -> bool {
+        if self.pixel_unpack_buffer_binding.get().is_some() {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        true
+    }
+
+    /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6
+    /// Whether an upload from the WebGLBuffer bound to the PIXEL_UNPACK_BUFFER target can go ahead, generating the error
+    /// where it can't.
+    pub(crate) fn pixel_unpack_buffer_allows_upload(&self, offset: i64) -> bool {
+        // If no WebGLBuffer is bound to the PIXEL_UNPACK_BUFFER target, generates an INVALID_OPERATION error.
+        if self.pixel_unpack_buffer_binding.get().is_none() {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+
+        // offset is the byte offset into the WebGLBuffer's data store; generates an INVALID_VALUE error if it's less
+        // than 0.
+        if offset < 0 {
+            self.set_error(GL_INVALID_VALUE);
             return false;
         }
         true
@@ -649,6 +682,32 @@ impl ContextState {
             self.set_error(GL_INVALID_OPERATION);
         }
         handle
+    }
+
+    pub(crate) fn set_uniform_values<L: NumberList>(
+        &self,
+        location: Option<Ref<WebGLUniformLocation>>,
+        list: &L,
+        src_offset: u64,
+        src_length: u32,
+        group_size: usize,
+        send: impl FnOnce(&Proxy<RemoteContext>, i32, i32, &[u8]),
+    ) {
+        let Some(location) = location else {
+            return;
+        };
+        let Some(location_handle) = self.uniform_location_handle(location) else {
+            return;
+        };
+        let Ok(values) = list_bytes(list, src_offset, src_length) else {
+            self.set_error(GL_INVALID_VALUE);
+            return;
+        };
+        let Some(count) = values.gl_count_of_whole_groups_of(group_size) else {
+            self.set_error(GL_INVALID_VALUE);
+            return;
+        };
+        send(&self.proxy, location_handle, count, values.as_bytes());
     }
 
     pub(crate) fn element_array_buffer_binding(&self) -> Option<Ref<WebGLBuffer>> {

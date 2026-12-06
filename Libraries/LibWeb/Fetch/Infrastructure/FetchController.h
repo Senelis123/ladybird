@@ -14,10 +14,10 @@
 #include <LibFetch/Fetch/Infrastructure/FetchControlBlock.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/Fetch/Infrastructure/NetworkObservation.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
 #include <LibJS/Forward.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
@@ -32,8 +32,8 @@
 namespace Web::Fetch::Infrastructure {
 
 // https://fetch.spec.whatwg.org/#fetch-controller
-class WEB_API FetchController : public JS::Cell {
-    GC_CELL(FetchController, JS::Cell);
+class WEB_API FetchController : public GC::Cell {
+    GC_CELL(FetchController, GC::Cell);
     GC_DECLARE_ALLOCATOR(FetchController);
 
 public:
@@ -60,8 +60,15 @@ public:
     void when_body_ends(Engine::DeliveryId, GC::Ptr<GC::Function<void(HighResolutionTime::DOMHighResTimeStamp)>> steps);
     void did_end_body(Engine::Event::EndOfBody const&);
     void did_end_fetch();
-    void abort(JS::Realm&, Optional<JS::Value>);
+    // https://fetch.spec.whatwg.org/#fetch-controller-abort
+    // NB: Aborts the controller without an error. The Rust bindings run the steps, given the realm to create the
+    //     fallback error in.
+    void abort(JS::Realm&);
+    // Step 1 of aborting the controller, for the Rust bindings.
+    void set_state_to_aborted();
     Optional<HTML::IPCSerializationRecord> const& serialized_abort_reason() const { return m_serialized_abort_reason; }
+    // A new, empty serialized abort reason, for the Rust bindings to set.
+    HTML::IPCSerializationRecord& reset_serialized_abort_reason();
     void terminate();
 
     // Creates the controller's fetch params, whose fetch runs the algorithms. Called once.
@@ -127,7 +134,7 @@ public:
 private:
     explicit FetchController(FetchControllerRegistry&);
 
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(GC::Cell::Visitor&) override;
     virtual void finalize() override;
 
     WeakPtr<FetchControllerRegistry> m_registry;
@@ -196,8 +203,8 @@ private:
     GC::Ptr<GC::Function<void()>> m_stop_steps;
 };
 
-class FetchControllerHolder : public JS::Cell {
-    GC_CELL(FetchControllerHolder, JS::Cell);
+class FetchControllerHolder : public GC::Cell {
+    GC_CELL(FetchControllerHolder, GC::Cell);
     GC_DECLARE_ALLOCATOR(FetchControllerHolder);
 
 public:

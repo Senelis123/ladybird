@@ -7,8 +7,8 @@
 #pragma once
 
 #include <AK/ByteBuffer.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Function.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibJS/Runtime/Value.h>
 #include <LibWeb/Bindings/ReadableStreamDefaultReader.h>
 #include <LibWeb/Bindings/RustInterface.h>
@@ -19,8 +19,8 @@
 namespace Web::Streams {
 
 // https://streams.spec.whatwg.org/#read-request
-class WEB_API ReadRequest : public JS::Cell {
-    GC_CELL(ReadRequest, JS::Cell);
+class WEB_API ReadRequest : public GC::Cell {
+    GC_CELL(ReadRequest, GC::Cell);
 
 public:
     virtual ~ReadRequest() override = default;
@@ -48,11 +48,6 @@ public:
 
     // https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-all-bytes
     void read_all_bytes(GC::Ref<SuccessSteps>, GC::Ref<FailureSteps>);
-
-    // FIXME: This function is a promise-based wrapper around "read all bytes". The spec changed this function to not use promises
-    //        in https://github.com/whatwg/streams/commit/f894acdd417926a2121710803cef593e15127964 - however, it seems that the
-    //        FileAPI blob specification has not been updated to match, see: https://github.com/w3c/FileAPI/issues/187.
-    GC::Ref<WebIDL::Promise> read_all_bytes_deprecated();
 
     // https://streams.spec.whatwg.org/#generic-reader-cancel
     GC::Ref<WebIDL::Promise> cancel(JS::Value reason);

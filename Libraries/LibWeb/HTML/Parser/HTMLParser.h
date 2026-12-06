@@ -92,7 +92,7 @@ public:
     void set_sanitizer_configuration(SanitizerConfiguration const&);
 
     void configure_element_created_by_rust_parser(DOM::Element&);
-    GC::Ref<DOM::Element> create_element_for_rust_parser(Utf16FlyString const&, ReadonlySpan<RustFfiHtmlParserAttribute>, Optional<Utf16FlyString> const& namespace_, DOM::Node& intended_parent, bool had_duplicate_attribute, GC::Ptr<HTMLFormElement>, bool has_template_element_on_stack);
+    GC::Ref<DOM::Element> create_element_for_rust_parser(Utf16FlyString const&, ReadonlySpan<RustFfiHtmlParserAttribute>, Optional<Utf16FlyString> const& namespace_, DOM::Node& intended_parent, bool had_duplicate_attribute, GC::Ptr<HTMLFormElement>, bool parsing_template_contents);
     void set_script_source_line_from_rust_parser(DOM::Element&, size_t source_line_number);
     void mark_script_already_started_from_rust_parser(HTMLScriptElement&);
     void process_meta_element_from_rust_parser(HTMLMetaElement&);
@@ -100,8 +100,13 @@ public:
     bool process_script_end_tag_from_rust_parser(HTMLScriptElement&);
     bool process_svg_script_end_tag_from_rust_parser(SVG::SVGScriptElement&);
 
+    enum class UpdateReadiness {
+        No,
+        Yes,
+    };
+
     // https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
-    void abort();
+    void abort(UpdateReadiness = UpdateReadiness::No);
 
     bool aborted() const { return m_aborted; }
     bool stopped() const { return m_stop_parsing; }

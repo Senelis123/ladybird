@@ -9,11 +9,13 @@
 //! BroadcastChannel, https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
 
 use core::cell::{Cell, RefCell};
-use core::ffi::{c_int, c_void};
+use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, MarkedVec, Realm, Trace, Value, Vm};
+use libjs_rust::api::{
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, MarkedVec, RawDescriptor, Realm, Trace, Value, Vm,
+};
 use liburl_rust::FfiOrigin;
 use liburl_rust::origin::Origin;
 
@@ -45,7 +47,7 @@ unsafe extern "C" {
         realm: *mut c_void,
         channel_name: usize,
         serialized_message: ak::Span<'_, u8>,
-        shared_store_lifeline: c_int,
+        shared_store_lifeline: RawDescriptor,
     );
 }
 
@@ -287,7 +289,7 @@ impl BroadcastChannel {
         //    * They are eligible for messaging.
         //    * The result of running obtain a storage key for non-storage purposes with their relevant settings object equals sourceStorageKey.
         //    * Their channel name is this's channel name.
-        // 7. Remove source from destinations.
+        // 7. Remove this from destinations.
         let destinations = MarkedVec::new(vm);
         BROADCAST_CHANNELS.with_borrow(|channels| {
             for channel in channels.channels.iter().filter_map(GcWeak::get) {

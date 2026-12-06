@@ -29,16 +29,16 @@ def cpp_construction_steps(
     includes: GeneratedIncludes,
     interface: Interface,
     constructor: Constructor,
+    arguments: str,
 ) -> List[str]:
     """The C++ steps of a constructor of an interface implemented in C++, which the Rust bindings run through the export
     of the interface once they have the prototype of the new object, in `prototype`, and the IDL values of the
-    arguments, in the variables named after the parameters. They create the object, wrap it in the current realm, give
-    the wrapper the prototype and return it, see rust_cpp_steps.write_cpp_steps_export()."""
+    arguments, in the variables named after the parameters, which `arguments` passes. They create the object, wrap it in
+    the current realm, give the wrapper the prototype and return it, see rust_cpp_steps.write_cpp_steps_export()."""
     includes.add("AK/Concepts.h")
     includes.add("LibWeb/Bindings/Wrappable.h")
     includes.add("LibWeb/Bindings/WrapperWorld.h")
     lines = [static_utf16_fly_string("interface_name", interface.namespaced_name)]
-    arguments = ", ".join(idl_identifier_cpp_name(parameter) for parameter in constructor.parameters)
     arguments_with_leading_comma = f", {arguments}" if arguments else ""
     arguments_with_vm = f"vm{arguments_with_leading_comma}"
     event_constructor_timestamp_argument = ""
@@ -108,7 +108,7 @@ def cpp_construction_steps(
             "RealmFreeConstructor" not in constructor.extended_attributes,
         )
         lines.append(
-            f"auto impl = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {construct_impl_call}; }}));"
+            f"auto impl = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {construct_impl_call}; }}));"
         )
     else:
         lines.append(
@@ -116,7 +116,7 @@ def cpp_construction_steps(
                 return Web::Bindings::invoke_first_available_static<Implementation>(
 {constructor_call_list});
             }};
-            auto impl = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return construct_impl(); }}));"""
+            auto impl = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return construct_impl(); }}));"""
         )
     if is_event_interface:
         lines.extend(
@@ -220,7 +220,8 @@ def write_html_constructor_steps(
     }}
 
     // 9. If definition's construction stack is empty:
-    if (definition->construction_stack().is_empty()) {{
+    auto last_entry = definition->last_entry_in_construction_stack();
+    if (last_entry.is_empty_stack) {{
         // 1. Let element be the result of internally creating a new object implementing the interface to which the active function object corresponds, given the current Realm Record and NewTarget.
         // 2. Set element's node document to the current global object's associated Document.
         // 3. Set element's namespace to the HTML namespace.
@@ -263,21 +264,23 @@ def write_html_constructor_steps(
     VERIFY(prototype.is_object());
 
     // 12. Let element be the last entry in definition's construction stack.
-    auto& element = definition->construction_stack().last();
+    // NB: The prototype steps above can run script, which can change the stack.
+    last_entry = definition->last_entry_in_construction_stack();
+    VERIFY(!last_entry.is_empty_stack);
 
     // 13. If element is an already constructed marker, then throw a TypeError.
-    if (element.has<HTML::AlreadyConstructedCustomElementMarker>())
+    if (!last_entry.element)
         return vm.throw_completion<JS::TypeError>("Custom element has already been constructed"_utf16);
 
     // 14. Perform ? element.[[SetPrototypeOf]](prototype).
-    auto actual_element = element.get<GC::Ref<DOM::Element>>();
+    GC::Ref<DOM::Element> actual_element = *last_entry.element;
     auto wrapper = wrap(host_defined_wrapper_world(realm), realm, actual_element);
     remember_custom_element_definition_prototype(*definition, prototype.as_object());
     TRY(wrapper->internal_set_prototype_of(&prototype.as_object()));
     TRY(set_prototype_of_cached_main_world_wrapper(actual_element, prototype.as_object()));
 
     // 15. Replace the last entry in definition's construction stack with an already constructed marker.
-    definition->construction_stack().last() = HTML::AlreadyConstructedCustomElementMarker {{}};
+    definition->replace_last_entry_in_construction_stack_with_already_constructed_marker();
 
     // 16. Return element.
     return *wrapper;

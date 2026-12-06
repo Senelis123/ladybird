@@ -61,7 +61,6 @@ public:
     Utf16String media() const;
 
     RefPtr<CSS::StyleSheetState> sheet() const;
-    CSS::CSSStyleSheet* cssom_sheet() const;
 
     enum class AnyFailed : u8 {
         No,
@@ -71,8 +70,8 @@ public:
 
 private:
     // https://html.spec.whatwg.org/multipage/semantics.html#link-processing-options
-    struct LinkProcessingOptions final : public JS::Cell {
-        GC_CELL(LinkProcessingOptions, JS::Cell);
+    struct LinkProcessingOptions final : public GC::Cell {
+        GC_CELL(LinkProcessingOptions, GC::Cell);
         GC_DECLARE_ALLOCATOR(LinkProcessingOptions);
 
         LinkProcessingOptions(

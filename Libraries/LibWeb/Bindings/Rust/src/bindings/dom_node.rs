@@ -234,6 +234,43 @@ pub(crate) fn current_global_object_associated_document(cx: &CallContext) -> Dom
     unsafe { DomNode::from_ptr(document) }.expect("a Window has an associated Document")
 }
 
+/// The elements that the legacy factory functions of HTML create.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum LegacyFactoryFunctionElement {
+    Audio = 0,
+    Image = 1,
+    Option = 2,
+}
+
+unsafe extern "C" {
+    /// Creates an element given the document, the local name of the element, and the HTML namespace.
+    fn web_dom_create_element_for_legacy_factory_function(
+        document: *mut c_void,
+        element: LegacyFactoryFunctionElement,
+    ) -> *mut c_void;
+}
+
+/// The result of creating an element given the document, the local name of the element, and the HTML namespace, as a
+/// legacy factory function of HTML creates it. https://dom.spec.whatwg.org/#concept-create-element
+pub(crate) fn create_element_for_legacy_factory_function(
+    document: DomNode,
+    element: LegacyFactoryFunctionElement,
+) -> DomNode {
+    // SAFETY: The document is live.
+    let element = unsafe { web_dom_create_element_for_legacy_factory_function(document.as_ptr(), element) };
+    // SAFETY: LibWeb returns a live element.
+    unsafe { DomNode::from_ptr(element) }.expect("LibWeb creates an element")
+}
+
+/// Sets an attribute value for the element using the local name and the value, as the attribute's local name, which
+/// has no namespace and no prefix, is also its qualified name.
+/// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
+pub(crate) fn set_an_attribute_value(element: DomNode, local_name: &str, value: Utf16String) {
+    // SAFETY: The element is live, and the bindings run on the main thread.
+    unsafe { dom_bindings::set_attribute(element.cell(), &Utf16String::from_utf8(local_name), value) };
+}
+
 impl ConstructedCppObject for DomNode {
     #[inline(always)]
     fn wrappable(&self) -> NonNull<c_void> {
@@ -376,8 +413,16 @@ pub(crate) fn dom_exception(name: &'static str, message: &str) -> Exception {
 #[cold]
 #[inline(never)]
 pub(crate) fn hook_exception(vm: &Vm, exception: &mut HookException) -> Exception {
-    debug_assert!(exception.holds_exception());
     let realm = vm.current_realm().expect("a native function runs in a realm");
+    hook_exception_in_realm(realm, exception)
+}
+
+/// The exception that the slot holds, which LibWeb gives up, thrown in the realm, as the C++ bindings throw a
+/// WebIDL::Exception.
+#[cold]
+#[inline(never)]
+pub(crate) fn hook_exception_in_realm(realm: Gc<Realm>, exception: &mut HookException) -> Exception {
+    debug_assert!(exception.holds_exception());
     // SAFETY: The realm is live, and the slot holds an exception, which LibWeb takes.
     let completion =
         unsafe { web_bindings_throw_hook_exception(realm.as_ptr().cast(), core::ptr::from_mut(exception)) };

@@ -216,6 +216,15 @@ public:
 
     // NB: libweb_rust calls this as the form owner changes, see Rust/src/html/form_owner.rs.
     void form_owner_changed();
+
+    // NB: The fragment parser sets this while it appends the attributes of an element it made, and runs the reset
+    //     algorithm right after it clears it, see attribute_changed().
+    enum class ParserIsAppendingAttributes : bool {
+        No,
+        Yes,
+    };
+    void set_parser_is_appending_attributes(ParserIsAppendingAttributes state) { m_parser_is_appending_attributes = state == ParserIsAppendingAttributes::Yes; }
+
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
     GC::Ptr<Element> placeholder_element() { return m_placeholder_element; }
@@ -232,9 +241,7 @@ public:
 
     bool has_input_activation_behavior() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR); }
     bool change_event_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_CHANGE_EVENT_APPLIES); }
-    bool select_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SELECT_APPLIES); }
     bool selection_or_range_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SELECTION_APPLIES); }
-    bool selection_direction_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SELECTION_DIRECTION_APPLIES); }
     bool pattern_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_PATTERN_APPLIES); }
     bool multiple_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_MULTIPLE_APPLIES); }
     bool required_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_REQUIRED_APPLIES); }
@@ -262,6 +269,9 @@ private:
     explicit HTMLInputElement(DOM::RustMadePrefix);
 
     void type_attribute_changed(TypeAttributeState old_state, TypeAttributeState new_state);
+    void checked_attribute_changed(bool has_checked_attribute);
+    void value_attribute_changed(Optional<Utf16String> const& value);
+    void run_attribute_change_steps_left_to_reset();
     void update_radio_button_group_registration();
     virtual void computed_properties_changed() override;
     virtual void prepare_for_style_computation() override { create_shadow_tree_if_needed(); }
@@ -401,6 +411,8 @@ private:
     bool m_has_uncommitted_changes { false };
 
     bool m_is_open { false };
+
+    bool m_parser_is_appending_attributes { false };
 };
 
 }

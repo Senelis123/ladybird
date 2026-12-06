@@ -33,11 +33,11 @@ use crate::bindings::conversions::implements_cpp_interface;
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::services::{
     web_bindings_define_unforgeable_attributes, web_bindings_ensure_web_constructor, web_bindings_ensure_web_prototype,
-    web_bindings_perform_a_security_check, web_bindings_realm_exposes_experimental_member,
-    web_bindings_realm_is_secure_context, web_bindings_realm_is_window, web_bindings_report_an_exception,
-    web_bindings_report_an_exception_to_global_object, web_bindings_rust_wrapper_for, web_bindings_set_rust_wrapper,
-    web_bindings_with_temporary_execution_context, web_bindings_wrap_constructed_object,
+    web_bindings_realm_exposes_experimental_member, web_bindings_realm_is_secure_context, web_bindings_realm_is_window,
+    web_bindings_rust_wrapper_for, web_bindings_set_rust_wrapper, web_bindings_with_temporary_execution_context,
+    web_bindings_wrap_constructed_object,
 };
+use crate::html::{cross_origin, exception_reporting};
 
 /// What an implementation can tell the bindings about its objects, as a C++ implementation object does by overriding
 /// the virtual functions of Web::Bindings::Wrappable.
@@ -226,9 +226,8 @@ impl<T: Interface> ConstructedObject<T> for Ref<T> {
     }
 }
 
-/// HTML::SecurityCheckType.
+/// The kind of member that a security check is performed for.
 #[derive(Clone, Copy)]
-#[repr(u8)]
 pub(crate) enum SecurityCheckType {
     Method,
     Getter,
@@ -242,19 +241,7 @@ pub(crate) fn perform_a_security_check(
     identifier: &str,
     check_type: SecurityCheckType,
 ) -> ThrowCompletionOr<()> {
-    let realm = vm.current_realm().expect("a native function runs in a realm");
-    // SAFETY: The realm is live, the value is live while the native function runs, and the identifier is lent for the
-    //         call.
-    unsafe {
-        web_bindings_perform_a_security_check(
-            realm.as_ptr().cast(),
-            platform_object.to_raw(),
-            ak::Span::new(identifier.as_bytes()),
-            check_type as u8,
-        )
-    }
-    .into_completion()
-    .map(|_| ())
+    cross_origin::perform_a_security_check(vm, platform_object, identifier, check_type)
 }
 
 /// The object an attribute or an operation of an interface runs on, if it is a wrapper of the interface or of an
@@ -564,6 +551,12 @@ impl InterfaceCell {
         unsafe { cell.as_ref() }
     }
 
+    /// The VM whose heap the cell lives in.
+    pub(crate) fn vm(&self) -> &Vm {
+        // SAFETY: An InterfaceCell is live for as long as the reference to it.
+        unsafe { crate::bindings::cpp_cell::vm_of_cell(core::ptr::from_ref(self).cast()) }
+    }
+
     /// The object of the interface whose cell this is.
     pub(crate) fn object<T: Interface>(&self) -> Ref<T> {
         self.object_if()
@@ -656,17 +649,26 @@ pub(crate) fn realm_exposes_experimental_member(realm: Gc<Realm>, name: &str) ->
     unsafe { web_bindings_realm_exposes_experimental_member(realm.as_ptr().cast(), ak::Span::new(name.as_bytes())) }
 }
 
-/// https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+/// https://html.spec.whatwg.org/multipage/webappapis.html#report-the-exception
 pub(crate) fn report_an_exception(realm: Gc<Realm>, exception: Value) {
-    // SAFETY: The realm and the exception are live.
-    unsafe { web_bindings_report_an_exception(realm.as_ptr().cast(), exception.to_raw()) }
+    // SAFETY: The realm is live.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    exception_reporting::report_the_exception(vm, exception, realm);
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
 /// Reports the exception to the global object of the realm, which fires an error event at it.
 pub(crate) fn report_an_exception_to_global_object(realm: Gc<Realm>, exception: Value) {
-    // SAFETY: The realm and the exception are live.
-    unsafe { web_bindings_report_an_exception_to_global_object(realm.as_ptr().cast(), exception.to_raw()) }
+    // SAFETY: The realm is live.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    exception_reporting::report_an_exception(
+        vm,
+        realm.global_object(),
+        exception,
+        None,
+        exception_reporting::OmitError::No,
+        None,
+    );
 }
 
 /// Runs the steps while an execution context of the realm is on the stack, for steps that can run script but that do not
@@ -734,21 +736,39 @@ pub(crate) fn prototype_from_new_target(
 }
 
 /// Unwraps the raw arguments that LibWeb's C++ bindings pass the entry points that initialize the interface object and
-/// the interface prototype object, which run before any binding of the interface. The C++ bindings pass the runtime's
-/// VM and cells, as JS::HostABI::vm_to_abi() and object_to_abi() do.
+/// the interface prototype object, which run before any binding of the interface, along with the VM whose heap the
+/// realm lives in. The C++ bindings pass the runtime's cells, as JS::HostABI::object_to_abi() does.
 ///
 /// # Safety
 ///
-/// The pointers must be the live VM, a live realm and a live object.
+/// The pointers must be a live realm and a live object.
 pub(crate) unsafe fn entry_point_arguments<'vm>(
-    vm: *mut c_void,
     realm: *mut c_void,
     object: *mut c_void,
 ) -> (&'vm Vm, Gc<Realm>, Gc<Object>) {
-    let realm = NonNull::new(realm.cast::<Realm>()).expect("C++ passes a realm");
+    // SAFETY: The caller guarantees that the realm is live.
+    let (vm, realm) = unsafe { realm_argument(realm) };
     let object = NonNull::new(object.cast::<Object>()).expect("C++ passes an object");
-    // SAFETY: The caller guarantees that the pointers are live.
-    unsafe { (&*vm.cast::<Vm>(), Gc::from_non_null(realm), Gc::from_non_null(object)) }
+    // SAFETY: The caller guarantees that the object is live.
+    (vm, realm, unsafe { Gc::from_non_null(object) })
+}
+
+/// Unwraps the wrapper that the internal methods of a legacy platform object pass the entry points of its special
+/// operations, with the VM whose heap it lives in and its realm.
+///
+/// # Safety
+///
+/// The pointer must be a live wrapper.
+pub(crate) unsafe fn wrapper_entry_point_arguments<'vm>(wrapper: *mut c_void) -> (&'vm Vm, Gc<Realm>, Gc<Object>) {
+    let object = NonNull::new(wrapper.cast::<Object>()).expect("the caller passes a wrapper");
+    // SAFETY: The caller guarantees that the wrapper is live.
+    let (vm, object) = unsafe {
+        (
+            crate::bindings::cpp_cell::vm_of_cell(wrapper.cast_const()),
+            Gc::from_non_null(object),
+        )
+    };
+    (vm, object.shape().realm(), object)
 }
 
 /// Unwraps the VM and the realm that LibWeb's C++ bindings pass an entry point.
@@ -762,15 +782,37 @@ pub(crate) unsafe fn realm_arguments<'vm>(vm: *mut c_void, realm: *mut c_void) -
     unsafe { (&*vm.cast::<Vm>(), Gc::from_non_null(realm)) }
 }
 
-/// Unwraps the raw arguments that LibWeb's C++ bindings pass the entry point that constructs an object.
+/// Unwraps the realm that LibWeb's C++ bindings pass an entry point, along with the VM whose heap it lives in.
 ///
 /// # Safety
 ///
-/// The pointers must be the live VM and the live new target of a construction.
-pub(crate) unsafe fn construct_arguments<'vm>(vm: *mut c_void, new_target: *mut c_void) -> (&'vm Vm, Gc<Object>) {
+/// The pointer must be a live realm.
+pub(crate) unsafe fn realm_argument<'vm>(realm: *mut c_void) -> (&'vm Vm, Gc<Realm>) {
+    let realm = NonNull::new(realm.cast::<Realm>()).expect("C++ passes a realm");
+    // SAFETY: The caller guarantees that the realm is live.
+    unsafe {
+        (
+            crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()),
+            Gc::from_non_null(realm),
+        )
+    }
+}
+
+/// Unwraps the raw arguments that LibWeb's C++ bindings pass the entry point that constructs an object, along with the
+/// VM whose heap the new target lives in.
+///
+/// # Safety
+///
+/// The pointer must be the live new target of a construction.
+pub(crate) unsafe fn construct_arguments<'vm>(new_target: *mut c_void) -> (&'vm Vm, Gc<Object>) {
     let new_target = NonNull::new(new_target.cast::<Object>()).expect("a construction has a new target");
-    // SAFETY: The caller guarantees that the pointers are live.
-    unsafe { (&*vm.cast::<Vm>(), Gc::from_non_null(new_target)) }
+    // SAFETY: The caller guarantees that the new target is live.
+    unsafe {
+        (
+            crate::bindings::cpp_cell::vm_of_cell(new_target.as_ptr().cast()),
+            Gc::from_non_null(new_target),
+        )
+    }
 }
 
 /// Gives the interface prototype object its [[Prototype]]: the interface prototype object of the interface that the

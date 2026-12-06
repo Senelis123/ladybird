@@ -20,14 +20,11 @@ use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 use crate::fetch::body::{self, ConsumeBodyType};
 use crate::fetch::body_init::{BodyInit, extract_body};
+use crate::fetch::fetch_method;
 use crate::fetch::headers::{Guard, Headers, HeadersInit, isomorphic_encode};
 use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::fetch::infrastructure::http::requests::{CppRequest, ParseUrlError};
 use crate::streams::readable_stream::ReadableStream;
-
-unsafe extern "C" {
-    fn web_fetch_fetch(realm: *mut c_void, promise: *mut c_void, request_object: *mut c_void);
-}
 
 /// Declares an enumeration of Fetch/Request.idl, whose values cross to LibWeb as their index.
 macro_rules! request_enumeration {
@@ -551,8 +548,13 @@ impl Request {
         })
     }
 
+    /// The signal of the Request object, https://fetch.spec.whatwg.org/#request-signal
+    pub(crate) fn abort_signal(&self) -> Ref<AbortSignal> {
+        self.signal
+    }
+
     // https://fetch.spec.whatwg.org/#concept-body-body
-    fn associated_body(&self) -> Option<&CppBody> {
+    pub(crate) fn associated_body(&self) -> Option<&CppBody> {
         // Objects including the Body interface mixin have an associated body (null or a body).
         // A Request object’s body is its request’s body.
         // NB: A body that fetching extracts again from the same source keeps this object's stream.
@@ -701,39 +703,39 @@ impl Request {
         Ok(body::body_used(self.associated_body()))
     }
 
-    fn consume_body(&self, promise: WebIdlPromise, r#type: ConsumeBodyType) -> WebIdlResult<()> {
-        body::consume_body(promise, self.associated_body(), r#type, Some(&self.request), None);
+    fn consume_body(&self, vm: &Vm, promise: WebIdlPromise, r#type: ConsumeBodyType) -> WebIdlResult<()> {
+        body::consume_body(vm, promise, self.associated_body(), r#type, Some(&self.request), None);
         Ok(())
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-arraybuffer
-    pub(crate) fn array_buffer(&self, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
-        self.consume_body(promise, ConsumeBodyType::ArrayBuffer)
+    pub(crate) fn array_buffer(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+        self.consume_body(cx.vm(), promise, ConsumeBodyType::ArrayBuffer)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-blob
-    pub(crate) fn blob(&self, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
-        self.consume_body(promise, ConsumeBodyType::Blob)
+    pub(crate) fn blob(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+        self.consume_body(cx.vm(), promise, ConsumeBodyType::Blob)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-bytes
-    pub(crate) fn bytes(&self, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
-        self.consume_body(promise, ConsumeBodyType::Bytes)
+    pub(crate) fn bytes(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+        self.consume_body(cx.vm(), promise, ConsumeBodyType::Bytes)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-formdata
-    pub(crate) fn form_data(&self, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
-        self.consume_body(promise, ConsumeBodyType::FormData)
+    pub(crate) fn form_data(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+        self.consume_body(cx.vm(), promise, ConsumeBodyType::FormData)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-json
-    pub(crate) fn json(&self, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
-        self.consume_body(promise, ConsumeBodyType::Json)
+    pub(crate) fn json(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+        self.consume_body(cx.vm(), promise, ConsumeBodyType::Json)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-text
-    pub(crate) fn text(&self, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
-        self.consume_body(promise, ConsumeBodyType::Text)
+    pub(crate) fn text(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+        self.consume_body(cx.vm(), promise, ConsumeBodyType::Text)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-textstream
@@ -763,14 +765,7 @@ pub(crate) fn fetch_steps(vm: &Vm, realm: Gc<Realm>, input: &RequestInfo, init: 
         }
     };
 
-    // SAFETY: The realm, the promise and the Request object are live.
-    unsafe {
-        web_fetch_fetch(
-            realm.as_ptr().cast(),
-            promise.as_ptr().cast(),
-            cell_into_abi(request_object),
-        );
-    }
+    fetch_method::fetch(vm, realm, promise, request_object);
     promise
 }
 

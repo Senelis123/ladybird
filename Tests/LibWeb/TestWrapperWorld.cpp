@@ -144,32 +144,45 @@ private:
     Optional<URL::Origin> m_origin;
 };
 
-Optional<JS::Value> test_wrapper_object_item_value(JS::HostObject const& wrapper, Web::Bindings::WrapperWorld& wrapper_world, JS::Realm& realm, size_t index)
+static JS::HostObject& test_wrapper_object_from_abi(JSObject* wrapper)
 {
+    return static_cast<JS::HostObject&>(*JS::HostABI::object_from_abi(wrapper));
+}
+
+bool test_wrapper_object_item_value(JSObject* abi_wrapper, u32 index, JSValue* value)
+{
+    auto const& wrapper = test_wrapper_object_from_abi(abi_wrapper);
+    auto& realm = wrapper.shape().realm();
     auto const& impl = Web::Bindings::wrapped_implementation_of<TestWrappable const>(wrapper);
     if (index != 0 || !impl.indexed_value())
-        return {};
-    return Web::Bindings::wrap(wrapper_world, realm, GC::Ref { *impl.indexed_value() }).ptr();
+        return false;
+    *value = JS::HostABI::value_to_abi(Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *impl.indexed_value() }).ptr());
+    return true;
 }
 
-JS::Value test_wrapper_object_named_item_value(JS::HostObject const& wrapper, Web::Bindings::WrapperWorld& wrapper_world, JS::Realm& realm, Utf16FlyString const& name)
+bool test_wrapper_object_named_item_value(JSObject* abi_wrapper, FlatPtr name, JSValue* value)
 {
+    auto const& wrapper = test_wrapper_object_from_abi(abi_wrapper);
+    auto& realm = wrapper.shape().realm();
     auto const& impl = Web::Bindings::wrapped_implementation_of<TestWrappable const>(wrapper);
-    if (name != "child"_utf16_fly_string || !impl.named_value())
-        return JS::js_undefined();
-    return Web::Bindings::wrap(wrapper_world, realm, GC::Ref { *impl.named_value() }).ptr();
+    if (Utf16FlyString::from_raw(name) != "child"_utf16_fly_string || !impl.named_value())
+        return false;
+    *value = JS::HostABI::value_to_abi(Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *impl.named_value() }).ptr());
+    return true;
 }
 
-Web::WebIDL::ExceptionOr<void> test_wrapper_object_set_value_of_new_indexed_property(JS::HostObject& wrapper, JS::Realm& realm, u32, JS::Value)
+JSCompletion test_wrapper_object_set_value_of_new_indexed_property(JSObject* abi_wrapper, u32, JSValue)
 {
-    Web::Bindings::wrapped_implementation_of<TestWrappable>(wrapper).record_setter_realm(realm);
-    return {};
+    auto& wrapper = test_wrapper_object_from_abi(abi_wrapper);
+    Web::Bindings::wrapped_implementation_of<TestWrappable>(wrapper).record_setter_realm(wrapper.shape().realm());
+    return JS::HostABI::normal_completion_to_abi(0);
 }
 
-Web::WebIDL::ExceptionOr<void> test_wrapper_object_set_value_of_named_property(JS::HostObject& wrapper, JS::Realm& realm, Utf16FlyString const&, JS::Value)
+JSCompletion test_wrapper_object_set_value_of_named_property(JSObject* abi_wrapper, FlatPtr, JSValue)
 {
-    Web::Bindings::wrapped_implementation_of<TestWrappable>(wrapper).record_setter_realm(realm);
-    return {};
+    auto& wrapper = test_wrapper_object_from_abi(abi_wrapper);
+    Web::Bindings::wrapped_implementation_of<TestWrappable>(wrapper).record_setter_realm(wrapper.shape().realm());
+    return JS::HostABI::normal_completion_to_abi(0);
 }
 
 constexpr Web::Bindings::LegacyPlatformObjectInfo test_wrapper_object_legacy_platform_object_info {
@@ -187,7 +200,7 @@ JSHostClass const test_wrapper_object_host_class = [] {
     auto host_class = JS::make_host_class(JS_HOST_CLASS_OBJECT, "TestWrapperObject"sv, nullptr, nullptr,
         &test_wrapper_object_legacy_platform_object_info,
         Web::Bindings::platform_object_host_class_flags | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE);
-    host_class.hooks = &Web::Bindings::legacy_platform_object_hooks;
+    host_class.hooks = Web::Bindings::legacy_platform_object_hooks();
     return host_class;
 }();
 
@@ -827,12 +840,14 @@ TEST_CASE(window_cross_origin_descriptor_cache_lives_on_wrapper)
     auto key = Web::HTML::CrossOriginKey {
         .current_settings_object = Web::HTML::principal_realm_settings_object(extension_realm.realm()),
         .relevant_settings_object = 2,
-        .property_key = JS::PropertyKey { "closed"_utf16_fly_string },
+        .property = 4,
     };
 
     EXPECT(!wrapper->host_data());
-    JS::PropertyDescriptor descriptor;
-    descriptor.value = JS::Value(false);
+    auto descriptor = Web::HTML::CrossOriginDescriptor {
+        Web::HTML::CrossOriginDescriptorValue { JS::Value(false).encoded() },
+        Web::HTML::CrossOriginDescriptorValue { JS::js_undefined().encoded() },
+    };
     Web::HTML::cross_origin_property_descriptor_map(*wrapper).set(key, descriptor);
 
     EXPECT(wrapper->host_data());
@@ -856,11 +871,13 @@ TEST_CASE(cross_origin_descriptor_cache_does_not_root_realm_after_wrapper_dies)
         auto key = Web::HTML::CrossOriginKey {
             .current_settings_object = Web::HTML::principal_realm_settings_object(realm.realm()),
             .relevant_settings_object = 2,
-            .property_key = JS::PropertyKey { "closed"_utf16_fly_string },
+            .property = 4,
         };
 
-        JS::PropertyDescriptor descriptor;
-        descriptor.get = accessor;
+        auto descriptor = Web::HTML::CrossOriginDescriptor {
+            Web::HTML::CrossOriginDescriptorValue { JS::Value(accessor.ptr()).encoded() },
+            Web::HTML::CrossOriginDescriptorValue { JS::js_undefined().encoded() },
+        };
         Web::HTML::cross_origin_property_descriptor_map(*wrapper).set(key, descriptor);
         weak_realm = GC::Weak<JS::Realm> { realm.realm() };
     }
@@ -1022,10 +1039,10 @@ TEST_CASE(legacy_property_getters_use_wrapper_realm)
     EXPECT(&wrapper_realm(*named_child_extension_wrapper) == &extension_realm.realm());
     EXPECT(named_child_extension_wrapper.ptr() == child_extension_wrapper.ptr());
 
-    MUST(test_wrapper_object_legacy_platform_object_info.set_value_of_new_indexed_property(*main_wrapper, main_world.realm(), 0, JS::js_undefined()));
+    test_wrapper_object_legacy_platform_object_info.set_value_of_new_indexed_property(JS::HostABI::object_to_abi(main_wrapper.ptr()), 0, JS::HostABI::value_to_abi(JS::js_undefined()));
     EXPECT(parent->last_setter_realm() == &main_world.realm());
 
-    MUST(test_wrapper_object_legacy_platform_object_info.set_value_of_named_property(*extension_wrapper, extension_realm.realm(), "child"_utf16_fly_string, JS::js_undefined()));
+    test_wrapper_object_legacy_platform_object_info.set_value_of_named_property(JS::HostABI::object_to_abi(extension_wrapper.ptr()), "child"_utf16_fly_string.raw_identity(), JS::HostABI::value_to_abi(JS::js_undefined()));
     EXPECT(parent->last_setter_realm() == &extension_realm.realm());
 }
 

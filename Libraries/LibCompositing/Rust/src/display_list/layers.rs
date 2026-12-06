@@ -510,6 +510,7 @@ pub struct WindowServerCompositing {
     /// composites inside the effects it can composite, so that a frame all of whose layers it shows needs no surface
     /// of its own. One that does not shows no layer of the frame, not even its canvases and videos.
     pub shows_tiles_of_painted_layers: bool,
+    pub shows_extended_range_tiles: bool,
     /// Whether it runs what it shows below a layer through a blur and color matrices, as a backdrop filter does.
     pub filters_what_is_below_layers: bool,
 }
@@ -634,6 +635,26 @@ impl WindowServerPresentationOfMedia {
 
     fn layer_is_shown_by_window_server(&self, layer_index: LayerIndex) -> bool {
         self.presentation_of_layer(layer_index) == LayerPresentation::ShownByWindowServer
+    }
+
+    pub fn gain_map_description_of_painted_layer(&self, stack: &LayerStack, layer_index: LayerIndex) -> String {
+        match self.presentation_of_layer(layer_index) {
+            LayerPresentation::ShownByWindowServer if self.window_server_compositing.shows_extended_range_tiles => {
+                "images with gain maps: can be rastered in extended range".into()
+            }
+            presentation => {
+                let reason = match presentation {
+                    LayerPresentation::ShownByWindowServer => {
+                        "the window server shows only standard-range tiles".into()
+                    }
+                    LayerPresentation::InPrecompositedEffect(_) => "inside a precomposited effect".into(),
+                    LayerPresentation::HeldByFrame => self
+                        .why_frame_holds_painted_layer(stack, layer_index)
+                        .map_or_else(|| "held by the frame".into(), |reason| reason.to_string()),
+                };
+                format!("images with gain maps: drawn as base images: {reason}")
+            }
+        }
     }
 
     /// Whether the compositor precomposites the effect of the composited node of `stack`, which the presentation is of.
@@ -1562,8 +1583,10 @@ impl LayerStack {
     /// inside. Below the topmost layer the frame holds, the window server still shows a canvas or video it can show,
     /// that is inside no composited effect, where no layer above it that the frame holds can show over it.
     ///
-    /// The window server shows every layer above the topmost one the frame must hold, and the base layer too where the
-    /// frame must hold none, so that the frame holds nothing.
+    /// Above the topmost layer the frame must hold, the window server shows every layer but those the frame must hold,
+    /// which show nowhere in the viewport: the frame holds them and draws nothing of them, so that the window server is
+    /// given no layer it cannot show. It shows the base layer too where the frame must hold no layer that can show in
+    /// the viewport, so that the frame draws nothing.
     fn layers_the_window_server_shows(
         &self,
         composite_offsets: &[IntPoint],
@@ -1605,7 +1628,7 @@ impl LayerStack {
         let count_up_to_topmost_layer_frame_must_hold =
             position_of_topmost_layer_frame_must_hold.map_or(0, |position| position + 1);
         for &layer in &layers_above_base_that_may_hold_content[count_up_to_topmost_layer_frame_must_hold..] {
-            shown_by_window_server[layer.0] = true;
+            shown_by_window_server[layer.0] = !frame_must_hold(layer);
         }
         let mut reach_in_viewport_of_held_layers_above = IntRect::default();
         for &layer in layers_above_base_that_may_hold_content[..count_up_to_topmost_layer_frame_must_hold]
@@ -1642,6 +1665,7 @@ impl LayerStack {
     ) -> WindowServerPresentationOfMedia {
         let window_server_compositing = WindowServerCompositing {
             shows_tiles_of_painted_layers: true,
+            shows_extended_range_tiles: true,
             filters_what_is_below_layers: true,
         };
         let world_of_frame = WorldTransformsWorkedOutAsRead::new(

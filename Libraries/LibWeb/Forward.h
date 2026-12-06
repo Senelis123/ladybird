@@ -429,7 +429,6 @@ struct ParsingParams;
 
 namespace Web::DOM {
 
-class AbortController;
 class AbortSignal;
 class AbstractElement;
 class AbstractRange;
@@ -760,7 +759,6 @@ class Timer;
 class TimeRanges;
 class UserActivation;
 class UserScrollGestureHold;
-class VideoPlaybackQuality;
 class VideoTrack;
 class VideoTrackList;
 class VisibilityStateEntry;
@@ -800,7 +798,6 @@ struct PreparedNavigation;
 struct PaintConfig;
 struct PolicyContainer;
 struct SourceSnapshotParams;
-struct ToggleTaskTracker;
 
 }
 
@@ -1117,6 +1114,7 @@ class PeriodicWave;
 
 namespace Web::WebGL {
 
+struct ContextAttributes;
 class WebGL2RenderingContext;
 class WebGLRenderingContext;
 class WebGLRenderingContextBase;
@@ -1125,11 +1123,8 @@ class WebGLRenderingContextBase;
 
 namespace Web::WebIDL {
 
-class ArrayBufferView;
-class BufferSource;
 class CallbackType;
 class DOMException;
-class ObservableArray;
 
 template<typename ValueType>
 class ExceptionOr;

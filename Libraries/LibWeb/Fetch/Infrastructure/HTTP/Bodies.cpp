@@ -23,6 +23,7 @@ extern "C" {
 
 // Called by Bindings/Rust/src/fetch/infrastructure/http/bodies.rs.
 bool web_fetch_body_length(Body*, u64* out_length);
+Streams::ReadableStream* web_fetch_body_stream(Body*);
 }
 
 GC_DEFINE_ALLOCATOR(Body);
@@ -145,7 +146,7 @@ void Body::fully_read(JS::Realm& realm, Web::Fetch::Infrastructure::Body::Proces
     auto reader = m_stream->get_a_reader();
 
     if (reader.is_exception()) {
-        auto throw_completion = WebIDL::exception_to_throw_completion(realm.vm(), realm, reader.release_error());
+        auto throw_completion = WebIDL::exception_to_throw_completion(realm, reader.release_error());
         error_steps->function()(throw_completion.release_value());
         return;
     }
@@ -211,6 +212,11 @@ bool web_fetch_body_length(Body* body, u64* out_length)
         return false;
     *out_length = *body->length();
     return true;
+}
+
+Streams::ReadableStream* web_fetch_body_stream(Body* body)
+{
+    return body->stream().ptr();
 }
 
 }
