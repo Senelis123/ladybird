@@ -52,6 +52,7 @@ use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, Propert
 use crate::runtime::property_descriptor::{PropertyDescriptor, to_property_descriptor};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::realm::Realm;
+use crate::runtime::realm_watchpoints;
 use crate::runtime::shape::{AssignCopy, Shape};
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::symbol::Symbol;
@@ -298,20 +299,24 @@ pub static ORDINARY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
 };
 
 /// The this value to call an accessor function with, for a Get or a Set whose receiver is receiver.
-/// AD-HOC: The spec calls the function with the receiver, which is the global object for a global binding, but script
-///         must never see a Window, only its WindowProxy. So, a function that isn't native gets the global this value
-///         of the object's realm instead, and a native one keeps the global object, so that a member of a Window runs
-///         on the Window of the realm that reached it. See https://github.com/tc39/ecma262/issues/907.
+/// AD-HOC: Script must never see a global object, only its global this value, so only an accessor that the host
+///         defined on a global object is called with one. See https://github.com/tc39/ecma262/issues/907.
 #[inline(always)]
 pub fn accessor_this_value(function: &FunctionObject, receiver: Value) -> Value {
     if !receiver.is_object() {
         return receiver;
     }
     let object = receiver.as_object();
-    if !object.has_global_object_flag() || function.as_native_function().is_some() {
+    if !object.has_global_object_flag() || function.is_global_object_accessor() {
         return receiver;
     }
-    Value::from_object(object.shape().realm().global_environment().global_this_value())
+    global_this_value_of(object)
+}
+
+#[cold]
+#[inline(never)]
+fn global_this_value_of(global_object: Gc<Object>) -> Value {
+    Value::from_object(global_object.shape().realm().global_environment().global_this_value())
 }
 
 define_cell!(Object, Object, methods: ORDINARY_OBJECT_METHODS);
@@ -515,6 +520,20 @@ pub fn allocate_object_in<T: GcCell + Extends<Object>>(
     set_up_named_storage(vm.heap().allocate_in(allocator, build))
 }
 
+/// allocate_object_in() with Heap::allocate_in_allocator_of_subclass().
+///
+/// # Safety
+///
+/// As for Heap::allocate_in_allocator_of_subclass().
+pub unsafe fn allocate_object_in_allocator_of_subclass<T: GcCell + Extends<Object>>(
+    vm: &Vm,
+    allocator: RuntimeClassAllocator,
+    build: impl FnOnce(&DeferGc<'_>) -> T,
+) -> Gc<T> {
+    // SAFETY: The caller guarantees what the heap requires of the allocator.
+    set_up_named_storage(unsafe { vm.heap().allocate_in_allocator_of_subclass(allocator, build) })
+}
+
 #[inline(always)]
 fn set_up_named_storage<T: GcCell + Extends<Object>>(cell: Gc<T>) -> Gc<T> {
     let object = cell.upcast::<Object>();
@@ -547,6 +566,22 @@ impl Object {
         may_interfere_with_indexed_property_access: MayInterfereWithIndexedPropertyAccess,
     ) -> Object {
         assert!(class.is_subclass_of(Self::CLASS));
+        // SAFETY: The class extends Object, checked above.
+        unsafe { Self::new_with_shape_of_object_class(class, shape, may_interfere_with_indexed_property_access) }
+    }
+
+    /// new_with_shape() for a caller that knows that `class` extends Object, which new_with_shape() checks by walking
+    /// the chain of the class's parents.
+    ///
+    /// # Safety
+    ///
+    /// `class` must extend Object.
+    pub unsafe fn new_with_shape_of_object_class(
+        class: &'static Class,
+        shape: Gc<Shape>,
+        may_interfere_with_indexed_property_access: MayInterfereWithIndexedPropertyAccess,
+    ) -> Object {
+        debug_assert!(class.is_subclass_of(Self::CLASS));
         let object = Object {
             shape: Member::new(shape),
             indexed_array_like_size: Cell::new(0),
@@ -603,11 +638,21 @@ impl Object {
         prototype: Option<Gc<Object>>,
         may_interfere_with_indexed_property_access: MayInterfereWithIndexedPropertyAccess,
     ) -> Object {
-        let mut shape = realm.empty_object_shape();
+        Self::new_with_shape(
+            class,
+            Self::shape_for_new_object_with_prototype(vm, realm, prototype),
+            may_interfere_with_indexed_property_access,
+        )
+    }
+
+    /// The shape that new_with_prototype() gives an object: the empty object shape of `realm`, or the shape that the
+    /// prototype transition from it to `prototype` leads to.
+    pub fn shape_for_new_object_with_prototype(vm: &Vm, realm: Gc<Realm>, prototype: Option<Gc<Object>>) -> Gc<Shape> {
+        let shape = realm.empty_object_shape();
         if prototype.is_some() && shape.prototype() != prototype {
-            shape = shape.create_prototype_transition(vm, prototype);
+            return shape.create_prototype_transition(vm, prototype);
         }
-        Self::new_with_shape(class, shape, may_interfere_with_indexed_property_access)
+        shape
     }
 
     // 10.1.12 OrdinaryObjectCreate ( proto [ , additionalInternalSlotsList ] ), https://tc39.es/ecma262/#sec-ordinaryobjectcreate
@@ -3289,6 +3334,11 @@ impl Object {
         setter: Option<Gc<FunctionObject>>,
         attributes: PropertyAttributes,
     ) {
+        if self.has_global_object_flag() {
+            for function in [&getter, &setter].into_iter().flatten() {
+                function.set_is_global_object_accessor();
+            }
+        }
         let existing_property = self.storage_get(vm, property_key).unwrap_or_default().value;
         if existing_property.is_accessor() {
             let accessor = existing_property.as_accessor();
@@ -3639,6 +3689,14 @@ impl Object {
         self.set_flag(object_flag::IS_GLOBAL_OBJECT);
     }
 
+    pub fn is_global_object_accessor(&self) -> bool {
+        self.has_flag(object_flag::IS_GLOBAL_OBJECT_ACCESSOR)
+    }
+
+    pub fn set_is_global_object_accessor(&self) {
+        self.set_flag(object_flag::IS_GLOBAL_OBJECT_ACCESSOR);
+    }
+
     pub fn is_ecmascript_function_object(&self) -> bool {
         self.has_flag(object_flag::IS_ECMASCRIPT_FUNCTION_OBJECT)
     }
@@ -3877,6 +3935,20 @@ impl Object {
         self.indexed_array_like_size.get()
     }
 
+    /// Sets the number of indexed properties the object looks like it has. Every write of the number in the runtime
+    /// goes through here. JIT code writes it too, but only in the objects it allocates and the arrays it appends to.
+    #[inline(always)]
+    fn set_indexed_array_like_size_field(&self, size: u32) {
+        let had_none = self.indexed_array_like_size.get() == 0;
+        self.indexed_array_like_size.set(size);
+        // NB: Realms tell by this whether their %Array.prototype% and %Object.prototype%, which have prototype shapes
+        //     while the realms rely on it, may have got indexed properties (see `runtime::realm_watchpoints`). Code the
+        //     JIT compiles appends elements only to arrays that inherit from %Array.prototype%, which are neither.
+        if had_none && size != 0 && self.shape().is_prototype_shape() {
+            realm_watchpoints::note_first_indexed_property_of_prototype();
+        }
+    }
+
     fn indexed_dictionary(&self) -> Gc<IndexedDictionary> {
         assert!(self.indexed_storage_kind() == IndexedStorageKind::Dictionary);
         if self.is_ecmascript_function_object() {
@@ -3987,7 +4059,7 @@ impl Object {
         }
         self.indexed_elements.set(core::ptr::null_mut());
         self.indexed_storage_kind.set(IndexedStorageKind::None);
-        self.indexed_array_like_size.set(0);
+        self.set_indexed_array_like_size_field(0);
     }
 
     /// Makes room for `capacity` elements in packed or holey indexed storage up front, so that filling them in does not
@@ -4113,7 +4185,7 @@ impl Object {
             let old_size = dictionary.size();
             dictionary.put(self.vm(), index, value, attributes);
             let length = dictionary.array_like_size();
-            self.indexed_array_like_size.set(length as u32);
+            self.set_indexed_array_like_size_field(length as u32);
             // NB: Promote once the elements are dense enough. Only scan
             //     attributes when crossing this threshold or filling the last
             //     hole, so sparse writes do not repeatedly scan a dictionary
@@ -4185,7 +4257,7 @@ impl Object {
     fn indexed_put_dictionary_and_update_size(&self, index: u32, value: Value, attributes: PropertyAttributes) {
         let dictionary = self.indexed_dictionary();
         dictionary.put(self.vm(), index, value, attributes);
-        self.indexed_array_like_size.set(dictionary.array_like_size() as u32);
+        self.set_indexed_array_like_size_field(dictionary.array_like_size() as u32);
     }
 
     pub fn indexed_put(&self, index: u32, value: Value, attributes: PropertyAttributes) {
@@ -4232,8 +4304,7 @@ impl Object {
             let needed = index + 1;
             self.ensure_indexed_elements(needed);
             self.set_indexed_element(index, value);
-            self.indexed_array_like_size
-                .set(self.indexed_array_like_size().max(index + 1));
+            self.set_indexed_array_like_size_field(self.indexed_array_like_size().max(index + 1));
             return;
         }
 
@@ -4253,7 +4324,7 @@ impl Object {
                 self.indexed_storage_kind.set(IndexedStorageKind::Holey);
             }
 
-            self.indexed_array_like_size.set(new_size);
+            self.set_indexed_array_like_size_field(new_size);
         }
 
         if self.indexed_storage_kind() == IndexedStorageKind::Packed && storing_hole {
@@ -4316,7 +4387,7 @@ impl Object {
         if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
             let dictionary = self.indexed_dictionary();
             let result = dictionary.set_array_like_size(new_size);
-            self.indexed_array_like_size.set(dictionary.array_like_size() as u32);
+            self.set_indexed_array_like_size_field(dictionary.array_like_size() as u32);
             return result;
         }
 
@@ -4330,7 +4401,7 @@ impl Object {
             }
             self.make_room_for_indexed_storage();
             self.indexed_storage_kind.set(IndexedStorageKind::Holey);
-            self.indexed_array_like_size.set(new_size);
+            self.set_indexed_array_like_size_field(new_size);
             return true;
         }
 
@@ -4338,7 +4409,7 @@ impl Object {
             if self.indexed_storage_kind() == IndexedStorageKind::Packed {
                 self.indexed_storage_kind.set(IndexedStorageKind::Holey);
             }
-            self.indexed_array_like_size.set(new_size);
+            self.set_indexed_array_like_size_field(new_size);
             return true;
         }
 
@@ -4348,7 +4419,7 @@ impl Object {
             for index in new_size..old_size.min(capacity) {
                 self.set_indexed_element(index, Value::EMPTY);
             }
-            self.indexed_array_like_size.set(new_size);
+            self.set_indexed_array_like_size_field(new_size);
         }
 
         true
@@ -4381,7 +4452,7 @@ impl Object {
             self.set_indexed_element(old_size + index as u32, *value);
         }
 
-        self.indexed_array_like_size.set(new_size);
+        self.set_indexed_array_like_size_field(new_size);
     }
 
     /// indexed_append(source.indexed_packed_elements_span()): appends the elements of an object whose indexed storage
@@ -4410,20 +4481,20 @@ impl Object {
             self.set_indexed_element(old_size + index, source.indexed_element(index));
         }
 
-        self.indexed_array_like_size.set(new_size);
+        self.set_indexed_array_like_size_field(new_size);
     }
 
     pub fn indexed_take_first(&self) -> ValueAndAttributes {
         if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
             let dictionary = self.indexed_dictionary();
             let result = dictionary.take_first(self.vm());
-            self.indexed_array_like_size.set(dictionary.array_like_size() as u32);
+            self.set_indexed_array_like_size_field(dictionary.array_like_size() as u32);
             return result;
         }
 
         assert!(self.indexed_array_like_size() > 0);
         if self.indexed_storage_kind() == IndexedStorageKind::None {
-            self.indexed_array_like_size.set(self.indexed_array_like_size() - 1);
+            self.set_indexed_array_like_size_field(self.indexed_array_like_size() - 1);
             return ValueAndAttributes::default();
         }
 
@@ -4440,7 +4511,7 @@ impl Object {
             unsafe { core::ptr::copy(elements.add(1), elements, available_elements as usize - 1) };
         }
 
-        self.indexed_array_like_size.set(self.indexed_array_like_size() - 1);
+        self.set_indexed_array_like_size_field(self.indexed_array_like_size() - 1);
         if available_elements > 0 {
             self.set_indexed_element(available_elements - 1, Value::EMPTY);
         }
@@ -4452,13 +4523,13 @@ impl Object {
         if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
             let dictionary = self.indexed_dictionary();
             let result = dictionary.take_last();
-            self.indexed_array_like_size.set(dictionary.array_like_size() as u32);
+            self.set_indexed_array_like_size_field(dictionary.array_like_size() as u32);
             return result;
         }
 
         assert!(self.indexed_array_like_size() > 0);
         let new_size = self.indexed_array_like_size() - 1;
-        self.indexed_array_like_size.set(new_size);
+        self.set_indexed_array_like_size_field(new_size);
         if self.indexed_storage_kind() == IndexedStorageKind::None {
             return ValueAndAttributes::default();
         }
@@ -4535,7 +4606,7 @@ impl Object {
 
         let size = u32::try_from(values.len()).expect("an array-like size fits in u32");
         self.indexed_storage_kind.set(IndexedStorageKind::Packed);
-        self.indexed_array_like_size.set(size);
+        self.set_indexed_array_like_size_field(size);
         self.adopt_indexed_elements(self.allocate_indexed_elements(size));
         for (index, value) in values.iter().enumerate() {
             self.set_indexed_element(index as u32, *value);
@@ -4558,7 +4629,7 @@ impl Object {
         }
 
         self.indexed_storage_kind.set(IndexedStorageKind::Packed);
-        self.indexed_array_like_size.set(size);
+        self.set_indexed_array_like_size_field(size);
         self.adopt_indexed_elements(elements);
     }
 
@@ -4632,7 +4703,7 @@ impl Object {
                 elements.add(index as usize).write(Value::EMPTY);
             }
         }
-        self.indexed_array_like_size.set(new_size);
+        self.set_indexed_array_like_size_field(new_size);
     }
 }
 

@@ -10,7 +10,6 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
@@ -156,17 +155,17 @@ void IncrementalDocumentParser::start_incremental_read()
 {
     auto parser = GC::Ref { *this };
     m_body->incrementally_read(
-        m_document->relevant_settings_object().realm(),
+        m_document->relevant_settings_object(),
         GC::create_function(GC::Heap::the(), GC::captures(parser), [](auto& parser, ByteBuffer bytes) {
             parser->process_body_chunk(move(bytes));
         }),
         GC::create_function(GC::Heap::the(), GC::captures(parser), [](auto& parser) {
             parser->process_end_of_body();
         }),
-        GC::create_function(GC::Heap::the(), GC::captures(parser), [](auto& parser, JS::Value error) {
-            parser->process_body_error(error);
+        GC::create_function(GC::Heap::the(), GC::captures(parser), [](auto& parser, Streams::StreamError) {
+            parser->process_body_error();
         }),
-        GC::Ref { m_document->relevant_settings_object().realm().global_object() });
+        GC::Ref { m_document->relevant_settings_object() });
 }
 
 bool IncrementalDocumentParser::should_continue() const
@@ -256,7 +255,7 @@ void IncrementalDocumentParser::queue_task_to_feed_parser()
         return;
     ++m_times_yielded_to_event_loop;
     m_has_queued_task_to_feed_parser = true;
-    queue_global_task(Task::Source::Networking, m_document->relevant_settings_object().realm().global_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& parser) {
+    queue_global_task(Task::Source::Networking, m_document->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& parser) {
         parser->m_has_queued_task_to_feed_parser = false;
         parser->feed_parser();
     }));
@@ -442,7 +441,7 @@ void IncrementalDocumentParser::discard_input_bytes()
     m_decoded_byte_count = 0;
 }
 
-void IncrementalDocumentParser::process_body_error(JS::Value)
+void IncrementalDocumentParser::process_body_error()
 {
     // An errored stream drops the bytes nobody has read, so a parser that got none has only the resource header.
     if (should_continue() && m_input_bytes.is_empty() && m_source.is_empty())

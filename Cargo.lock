@@ -1294,6 +1294,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_wasm_parser"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "libwasm_module",
+ "rustc-demangle",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2148,6 +2158,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libtest_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "indexmap",
+ "libc",
+ "libcore_rust",
+ "libjs_rust",
+]
+
+[[package]]
 name = "libtextcodec_rust"
 version = "0.1.0"
 dependencies = [
@@ -2190,13 +2211,13 @@ name = "libwasm_engine"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "cc",
  "flapc",
  "getrandom 0.4.2",
  "ladybird_allocator",
  "ladybird_build_support",
  "libc",
+ "libgc_api",
  "libwasm_jit",
  "libwasm_module",
  "rustc-demangle",
@@ -2244,7 +2265,6 @@ dependencies = [
  "libwebcommon_rust",
  "rustc-demangle",
  "serde_json",
- "smallvec",
 ]
 
 [[package]]
@@ -3646,6 +3666,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_js_runtime"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libc",
+ "libjs_rust",
+ "libtest_rust",
+ "rustc-demangle",
+]
+
+[[package]]
+name = "test_wasm"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libc",
+ "libgc_api",
+ "libjs_rust",
+ "libtest_rust",
+ "libwasm_engine",
+ "rustc-demangle",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4074,6 +4119,18 @@ dependencies = [
  "indexmap",
  "wasm-encoder",
  "wasmparser",
+]
+
+[[package]]
+name = "wasm_utility"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libcore_rust",
+ "libgc_api",
+ "libjs_rust",
+ "libwasm_engine",
+ "rustc-demangle",
 ]
 
 [[package]]

@@ -77,15 +77,15 @@ GC::Ref<SharedResourceRequest> SharedResourceRequest::create_from_image_response
         if (on_body_read)
             on_body_read->function()();
     });
-    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_request, on_body_read), [](auto& weak_request, auto& on_body_read, JS::Value) {
+    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_request, on_body_read), [](auto& weak_request, auto& on_body_read, Streams::StreamError) {
         if (auto request = weak_request.ptr())
             request->handle_failed_fetch();
         if (on_body_read)
             on_body_read->function()();
     });
 
-    auto& realm = HTML::relevant_realm(document);
-    body.fully_read(realm, process_body, process_body_error, GC::Ref { realm.global_object() });
+    auto& settings_object = HTML::relevant_settings_object(document);
+    body.fully_read(settings_object, process_body, process_body_error, GC::Ref { settings_object });
     return request;
 }
 
@@ -161,7 +161,7 @@ void SharedResourceRequest::set_fetch_controller(GC::Ptr<Fetch::Infrastructure::
 
 void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::Request> request)
 {
-    auto& realm = HTML::relevant_realm(*m_document);
+    auto& settings_object = HTML::relevant_settings_object(*m_document);
     VERIFY(needs_fetching());
 
     if (!ResourceLoader::is_initialized()) {
@@ -171,7 +171,7 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
 
     GC::Weak weak_this { *this };
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
-    fetch_algorithms_input.process_response = GC::create_function<void(GC::Ref<Fetch::Infrastructure::ResponseView>)>(GC::Heap::the(), GC::captures(weak_this, realm, request), [](auto& weak_this, auto& realm, auto& request, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
+    fetch_algorithms_input.process_response = GC::create_function<void(GC::Ref<Fetch::Infrastructure::ResponseView>)>(GC::Heap::the(), GC::captures(weak_this, settings_object, request), [](auto& weak_this, auto& settings_object, auto& request, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
         auto self = weak_this.ptr();
         if (!self)
             return;
@@ -195,7 +195,7 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
                 self->m_image_mime_type = extracted_mime_type->essence();
             self->handle_successful_fetch(response->url().value_or(request->url()), is_svg_image ? IsSVGImage::Yes : IsSVGImage::No, move(data), image_data_is_cors_cross_origin);
         });
-        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_this), [](auto& weak_this, JS::Value) {
+        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_this), [](auto& weak_this, Streams::StreamError) {
             auto self = weak_this.ptr();
             if (!self)
                 return;
@@ -214,13 +214,13 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
             //     holding back the failure.
             auto ignore_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
             auto ignore_end_of_body = GC::create_function(GC::Heap::the(), [] { });
-            auto ignore_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) { });
-            (void)response->body()->incrementally_read(realm, ignore_chunk, ignore_end_of_body, ignore_body_error, GC::Ref { realm.global_object() });
+            auto ignore_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
+            (void)response->body()->incrementally_read(settings_object, ignore_chunk, ignore_end_of_body, ignore_body_error, GC::Ref { settings_object });
             self->handle_failed_fetch();
             return;
         }
 
-        response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { realm.global_object() });
+        response->body()->fully_read(settings_object, process_body, process_body_error, GC::Ref { settings_object });
     });
 
     m_state = State::Fetching;
@@ -232,7 +232,7 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
         m_load_event_delayer.emplace(*m_document);
 
     auto fetch_controller = Fetch::Fetching::fetch(
-        realm,
+        settings_object,
         request,
         Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 

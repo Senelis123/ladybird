@@ -18,13 +18,14 @@ use libjs_rust::api::{
 };
 use libweb_rust::dom::node_class::NodeClassId;
 
+use crate::bindings::conversions::window_proxy_of_realm;
 use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object};
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::event_target::current_high_resolution_time;
 use crate::bindings::interface::{implementation_if_wrapper, with_temporary_execution_context};
 use crate::bindings::lent_string::LentUtf16FlyString;
-use crate::bindings::services::web_bindings_window_proxy_in_realm;
 use crate::dom::custom_event::create_trusted_custom_event;
 use crate::dom::dom_token_list::DOMTokenList;
 use crate::file_api::file_list::FileList;
@@ -664,11 +665,11 @@ impl<'a> Session<'a> {
         if window_proxy.is_null() {
             return Err(Failed);
         }
-        // SAFETY: The WindowProxy and the realm are live, and LibWeb returns the live object of the WindowProxy.
-        let object = unsafe { web_bindings_window_proxy_in_realm(window_proxy, realm.as_ptr().cast()) };
-        let object = NonNull::new(object.cast::<Object>()).expect("a WindowProxy has an object");
-        // SAFETY: The object is live.
-        Ok(Value::from_object(unsafe { Gc::<Object>::from_non_null(object) }))
+        // SAFETY: The WindowProxy and the realm are live.
+        let window_proxy = unsafe { window_proxy_of_realm(window_proxy, realm) };
+        Ok(Value::from_object(
+            window_proxy.expect("the WindowProxy is not null").wrapper(),
+        ))
     }
 }
 
@@ -820,7 +821,12 @@ pub extern "C" fn web_webdriver_json_deserialize_into_custom_event(
         let Ok(detail) = session.json_deserialize(realm, detail) else {
             return core::ptr::null_mut();
         };
-        create_trusted_custom_event(vm, realm, &r#type.to_utf16_fly_string().into(), detail)
+        create_trusted_custom_event(
+            vm,
+            current_high_resolution_time(realm),
+            &r#type.to_utf16_fly_string().into(),
+            detail,
+        )
     })
 }
 

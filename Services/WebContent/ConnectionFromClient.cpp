@@ -308,6 +308,12 @@ void ConnectionFromClient::set_ongoing_navigation(Web::PageId page_id, Web::HTML
         page->set_ongoing_navigation(navigable_id, move(navigation_id));
 }
 
+void ConnectionFromClient::adopt_held_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->adopt_held_navigation(navigable_id, move(navigation_id));
+}
+
 void ConnectionFromClient::navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, Web::HTML::UserNavigationInvolvement user_involvement, Utf16String navigation_id)
 {
     if (auto page = this->page(page_id); page.has_value())
@@ -583,10 +589,16 @@ void ConnectionFromClient::connect_to_request_server(IPC::TransportHandle handle
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_media_server_transport()
 {
-    auto response = send_sync_but_allow_failure<Messages::WebContentClient::RequestMediaServerConnection>();
-    if (!response || !response->handle().has_value())
+    async_request_media_server_connection();
+    auto answer = wait_for_specific_endpoint_message<Messages::WebContentServer::MediaServerConnectionReady>(MayCancel::Yes);
+    if (!answer || !answer->handle().has_value())
         return Error::from_string_literal("The Browser did not connect a media server");
-    return response->take_handle()->create_transport();
+    return answer->take_handle()->create_transport();
+}
+
+void ConnectionFromClient::media_server_connection_ready(Optional<IPC::TransportHandle>)
+{
+    dbgln("The Browser connected a media server that nothing is waiting for");
 }
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_audio_server_transport()
@@ -857,7 +869,7 @@ void ConnectionFromClient::abort_navigable_document(Web::PageId page_id, Web::HT
         return;
 
     // 3. For each descendantNavigable of descendantNavigables, queue a global task on the navigation and traversal task source given descendantNavigable's active window to perform the following steps:
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::NavigationAndTraversal, Web::HTML::relevant_global_object(*navigable->active_window()), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *navigable }), [](auto& navigable) {
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::NavigationAndTraversal, navigable->active_window()->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *navigable }), [](auto& navigable) {
         auto document = navigable->active_document();
         if (!document)
             return;
@@ -2746,13 +2758,13 @@ void ConnectionFromClient::remove_dom_node(Web::PageId page_id, Web::UniqueNodeI
     async_did_finish_editing_dom_node(page_id, previous_dom_node->unique_id());
 }
 
-void ConnectionFromClient::take_document_screenshot(Web::PageId page_id)
+void ConnectionFromClient::take_document_screenshot(Web::PageId page_id, bool from_the_viewport)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
 
-    page->queue_screenshot_task({});
+    page->queue_screenshot_task({}, from_the_viewport ? Web::ScreenshotOrigin::Viewport : Web::ScreenshotOrigin::Document);
 }
 
 void ConnectionFromClient::take_dom_node_screenshot(Web::PageId page_id, Web::UniqueNodeID node_id)
@@ -3652,7 +3664,7 @@ void ConnectionFromClient::update_visibility_state(Web::PageId page_id, Web::HTM
 
     // 2. Queue a global task on the user interaction task source given document's relevant global object
     //    to update the visibility state of document with newState.
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::UserInteraction, Web::HTML::relevant_global_object(*document), GC::create_function(GC::Heap::the(), GC::captures(visibility_state, document), [](auto& visibility_state, auto& document) {
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::UserInteraction, Web::HTML::relevant_settings_object(*document), GC::create_function(GC::Heap::the(), GC::captures(visibility_state, document), [](auto& visibility_state, auto& document) {
         document->update_the_visibility_state(visibility_state);
     }));
 }

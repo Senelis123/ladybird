@@ -16,6 +16,8 @@ pub(crate) mod predefined_color_space;
 
 // What follows runs on the JS runtime, which the tests of the crate do not link.
 #[cfg(not(test))]
+pub(crate) mod async_wait_hooks;
+#[cfg(not(test))]
 pub(crate) mod audio_track;
 #[cfg(not(test))]
 pub(crate) mod audio_track_list;
@@ -93,6 +95,8 @@ pub(crate) mod data_transfer_item_list;
 pub(crate) mod dedicated_worker_global_scope;
 #[cfg(not(test))]
 pub(crate) mod devtools_object_table;
+#[cfg(not(test))]
+pub(crate) mod diagnostic_hooks;
 #[cfg(not(test))]
 pub(crate) mod dom_parser;
 #[cfg(not(test))]
@@ -252,6 +256,8 @@ pub(crate) mod mime_type_array;
 #[cfg(not(test))]
 pub(crate) mod module_loading;
 #[cfg(not(test))]
+pub(crate) mod named_items;
+#[cfg(not(test))]
 pub(crate) mod navigable;
 #[cfg(not(test))]
 pub(crate) mod navigable_container;
@@ -312,6 +318,8 @@ pub(crate) mod sanitizer;
 #[cfg(not(test))]
 pub(crate) mod sanitizer_configuration;
 #[cfg(not(test))]
+pub(crate) mod scripts;
+#[cfg(not(test))]
 pub(crate) mod session_history_entry;
 #[cfg(not(test))]
 pub(crate) mod shared_worker;
@@ -365,6 +373,8 @@ pub(crate) mod window_or_worker_global_scope;
 pub(crate) mod window_proxy;
 #[cfg(not(test))]
 pub(crate) mod worker;
+#[cfg(not(test))]
+pub(crate) mod worker_debug_console_client;
 #[cfg(not(test))]
 pub(crate) mod worker_global_scope;
 #[cfg(not(test))]

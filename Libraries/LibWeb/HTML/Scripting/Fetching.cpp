@@ -110,7 +110,7 @@ static void compile_off_thread(EnvironmentSettingsObject& settings_object, Utf16
         // NB: The record that the task creates holds the source code, and so does every function of it.
         if (cache_key.has_value() && result.compiled)
             CompiledScriptCache::the().note_linked(*cache_key, *source_code);
-        queue_global_task(Task::Source::Networking, settings_object->global_object(), GC::create_function(GC::Heap::the(), GC::captures(on_compiled, move(source_code), move(result)), [](auto& on_compiled, auto& source_code, auto& result) {
+        queue_global_task(Task::Source::Networking, *settings_object, GC::create_function(GC::Heap::the(), GC::captures(on_compiled, move(source_code), move(result)), [](auto& on_compiled, auto& source_code, auto& result) {
             on_compiled->function()(move(result), move(source_code));
         }));
     };
@@ -295,12 +295,10 @@ bool web_html_resolve_module_specifier(Script& script, FlatPtr specifier, FlatPt
 extern "C" {
 bool web_html_global_object_is_worklet_or_service_worker_global_scope(EnvironmentSettingsObject&);
 EnvironmentSettingsObject* web_html_script_settings_object(Script&);
-void web_html_script_set_error_to_rethrow(Script&, JSValue error);
 void web_html_run_on_fetch_script_complete(GC::Function<void(GC::Ptr<Script>)>&, Script*);
 void web_html_fetch_descendants_of_and_link_a_module_script(ModuleScript&, FetchContext&, EnvironmentSettingsObject& callback_settings, GC::Function<void(GC::Ptr<Script>)>& on_complete);
 u8 web_html_validate_module_request(Script* referencing_script, EnvironmentSettingsObject&, FlatPtr specifier, FlatPtr module_type, FlatPtr* error_message);
 bool web_html_fetch_imported_module(Script* referencing_script, EnvironmentSettingsObject&, FetchContext* load_state, FlatPtr specifier, FlatPtr module_type, GC::Cell& load, FlatPtr* error_message);
-void web_html_module_script_parse_error_and_record(Script&, JSValue* parse_error, void** record);
 
 // Defined in Libraries/LibWeb/Bindings/Rust/src/html/module_loading.rs.
 void web_html_finish_loading_imported_module(GC::Cell& load, Script* module_script);
@@ -316,12 +314,6 @@ bool web_html_global_object_is_worklet_or_service_worker_global_scope(Environmen
 EnvironmentSettingsObject* web_html_script_settings_object(Script& script)
 {
     return &script.settings_object();
-}
-
-// Sets the fetch context's [[ErrorToRethrow]] to the error if it is null.
-void web_html_script_set_error_to_rethrow(Script& script, JSValue error)
-{
-    script.set_error_to_rethrow(JS::HostABI::value_from_abi(error));
 }
 
 void web_html_run_on_fetch_script_complete(GC::Function<void(GC::Ptr<Script>)>& on_complete, Script* script)
@@ -440,15 +432,6 @@ bool web_html_fetch_imported_module(Script* referencing_script, EnvironmentSetti
     //     If loadState is not undefined and loadState.[[PerformFetch]] is not null, pass loadState.[[PerformFetch]] along as well.
     fetch_single_imported_module_script(url.release_value(), fetch_client, destination, fetch_options, settings_object, fetch_referrer, Utf16String::from_raw(module_type), perform_fetch, on_single_fetch_complete);
     return true;
-}
-
-// The parse error of the script, a module script, and its record (null if it has none).
-void web_html_module_script_parse_error_and_record(Script& script, JSValue* parse_error, void** record)
-{
-    *parse_error = JS::HostABI::value_to_abi(script.parse_error());
-    *record = as<ModuleScript>(script).record().visit(
-        [](Empty) -> void* { return nullptr; },
-        [](auto& module) -> void* { return module.ptr(); });
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#resolving-an-imports-match
@@ -607,7 +590,7 @@ Utf16String resolve_a_module_integrity_metadata(URL::URL const& url, Environment
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-script
-void fetch_classic_script(JS::Realm& realm, URL::URL const& url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions options, CORSSettingAttribute cors_setting, Utf16String character_encoding, OnFetchScriptComplete on_complete)
+void fetch_classic_script(URL::URL const& url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions options, CORSSettingAttribute cors_setting, Utf16String character_encoding, OnFetchScriptComplete on_complete)
 {
     // 1. Let request be the result of creating a potential-CORS request given url, "script", and CORS setting.
     auto request = create_potential_CORS_request(url, Fetch::Infrastructure::Request::Destination::Script, cors_setting);
@@ -681,19 +664,18 @@ void fetch_classic_script(JS::Realm& realm, URL::URL const& url, EnvironmentSett
         compile_off_thread(settings_object, move(source_filename), move(source_text), JS::ProgramType::Script, 1, move(cache_key),
             GC::create_function(GC::Heap::the(), GC::captures(move(response_url), move(filename), muted_errors, on_complete, settings_object), [](URL::URL& response_url, ByteString& filename, ClassicScript::MutedErrors muted_errors, OnFetchScriptComplete& on_complete, EnvironmentSettingsObject& settings_object, OffThreadCompiledProgram result, NonnullRefPtr<JS::SourceCode const> source_code) {
                 auto script = result.compiled
-                    ? ClassicScript::create_from_pre_compiled(move(filename), source_code, settings_object, move(response_url), move(result.compiled), muted_errors)
-                    : ClassicScript::create_from_pre_parsed(move(filename), source_code, settings_object, move(response_url), move(result.parsed), muted_errors);
+                    ? ClassicScript::create_from_pre_compiled(move(filename), *source_code, settings_object, move(response_url), move(result.compiled), muted_errors)
+                    : ClassicScript::create_from_pre_parsed(move(filename), *source_code, settings_object, move(response_url), move(result.parsed), muted_errors);
                 on_complete->function()(script);
             }));
     });
 
-    Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    Fetch::Fetching::fetch(settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-script
 WebIDL::ExceptionOr<void> fetch_classic_worker_script(URL::URL const& url, FetchClient const& fetch_client, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch, OnFetchScriptComplete on_complete)
 {
-    auto& realm = settings_object.realm();
     // 1. Let request be a new request whose URL is url, client is fetchClient, destination is destination, initiator type is "other",
     //    mode is "same-origin", credentials mode is "same-origin", parser metadata is "not-parser-inserted",
     //    and whose use-URL-credentials flag is set.
@@ -758,7 +740,7 @@ WebIDL::ExceptionOr<void> fetch_classic_worker_script(URL::URL const& url, Fetch
     else {
         Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
         fetch_algorithms_input.process_response_consume_body = process_response_consume_body;
-        Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+        Fetch::Fetching::fetch(settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
     }
     return {};
 }
@@ -775,8 +757,6 @@ struct ImportedScriptResponseHolder : RefCounted<ImportedScriptResponseHolder> {
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
 WebIDL::ExceptionOr<GC::Ref<ClassicScript>> fetch_a_classic_worker_imported_script(URL::URL const& url, HTML::EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch)
 {
-    auto& realm = settings_object.realm();
-
     // 1. Let response be null.
     // 2. Let bodyBytes be null.
     auto holder = make_ref_counted<ImportedScriptResponseHolder>();
@@ -808,7 +788,7 @@ WebIDL::ExceptionOr<GC::Ref<ClassicScript>> fetch_a_classic_worker_imported_scri
     else {
         Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::SyncAccumulate };
         fetch_algorithms_input.process_response_consume_body = process_response_consume_body;
-        Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), Fetch::Fetching::UseParallelQueue::Yes);
+        Fetch::Fetching::fetch(settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), Fetch::Fetching::UseParallelQueue::Yes);
     }
 
     // 5. Pause until response is not null.
@@ -871,8 +851,6 @@ WebIDL::ExceptionOr<void> fetch_module_worker_script_graph(URL::URL const& url, 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-worklet/module-worker-script-graph
 WebIDL::ExceptionOr<void> fetch_worklet_module_worker_script_graph(URL::URL const& url, FetchClient const& fetch_client, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch, OnFetchScriptComplete on_complete, Fetch::Infrastructure::Request::CredentialsMode credentials_mode)
 {
-    auto& realm = settings_object.realm();
-
     // 1. Let options be a script fetch options whose cryptographic nonce is the empty string,
     //    integrity metadata is the empty string, parser metadata is "not-parser-inserted",
     //    credentials mode is credentialsMode, referrer policy is the empty string, and fetch priority is "auto".
@@ -900,7 +878,7 @@ WebIDL::ExceptionOr<void> fetch_worklet_module_worker_script_graph(URL::URL cons
 
     // 2. Fetch a single module script given url, fetchClient, destination, options, settingsObject, "client", true,
     //    and onSingleFetchComplete as defined below. If performFetch was given, pass it along as well.
-    fetch_single_module_script(realm, url, fetch_client, destination, options, settings_object, Fetch::Infrastructure::Request::Referrer::Client, {}, TopLevelModule::Yes, move(perform_fetch), on_single_fetch_complete);
+    fetch_single_module_script(url, fetch_client, destination, options, settings_object, Fetch::Infrastructure::Request::Referrer::Client, {}, TopLevelModule::Yes, move(perform_fetch), on_single_fetch_complete);
 
     return {};
 }
@@ -925,8 +903,7 @@ Fetch::Infrastructure::Request::Destination fetch_destination_from_module_type(F
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-void fetch_single_module_script(JS::Realm& realm,
-    URL::URL const& url,
+void fetch_single_module_script(URL::URL const& url,
     FetchClient const& fetch_client,
     Fetch::Infrastructure::Request::Destination destination,
     ScriptFetchOptions const& options,
@@ -1034,9 +1011,8 @@ void fetch_single_module_script(JS::Realm& realm,
         //     to the result of creating a WebAssembly module script given bodyBytes, settingsObject, response's URL, and
         //     options.
         if (mime_type.has_value() && mime_type->essence() == "application/wasm"sv && module_type == "javascript-or-wasm"sv) {
-            module_script = ModuleScript::create_a_webassembly_module_script(url.to_byte_string(), take_body_bytes_as_byte_buffer(body_bytes), settings_object, response->url().value_or({})).release_value_but_fixme_should_propagate_errors();
-            if (module_script)
-                module_script->set_fetch_options(options);
+            module_script = ModuleScript::create_a_webassembly_module_script(url.to_byte_string(), take_body_bytes_as_byte_buffer(body_bytes), settings_object, response->url().value_or({}));
+            module_script->set_fetch_options(options);
         }
 
         // 7. Otherwise
@@ -1047,7 +1023,7 @@ void fetch_single_module_script(JS::Realm& realm,
             // 2. If moduleType is "text", then set moduleScript to the result of creating a text module script given
             //    sourceText and settingsObject.
             if (module_type == "text"sv) {
-                module_script = ModuleScript::create_a_text_module_script(url.to_byte_string(), source_text.utf16_view(), settings_object).release_value_but_fixme_should_propagate_errors();
+                module_script = ModuleScript::create_a_text_module_script(url.to_byte_string(), source_text, settings_object);
             }
 
             // 3. If mimeType is a JavaScript MIME type and moduleType is "javascript-or-wasm", then set moduleScript to
@@ -1064,10 +1040,9 @@ void fetch_single_module_script(JS::Realm& realm,
                 compile_off_thread(settings_object, move(source_filename), move(source_text), JS::ProgramType::Module, 0, move(cache_key),
                     GC::create_function(GC::Heap::the(), GC::captures(url, move(url_string), move(response_url), move(module_type_string), options, settings_object), [](URL::URL& url, ByteString& url_string, URL::URL& response_url, Utf16String& module_type_string, ScriptFetchOptions& options, EnvironmentSettingsObject& settings_object, OffThreadCompiledProgram result, NonnullRefPtr<JS::SourceCode const> source_code) {
                         auto module_script = result.compiled
-                            ? ModuleScript::create_from_pre_compiled(url_string, source_code, settings_object, move(response_url), move(result.compiled)).release_value_but_fixme_should_propagate_errors()
-                            : ModuleScript::create_from_pre_parsed(url_string, source_code, settings_object, move(response_url), move(result.parsed)).release_value_but_fixme_should_propagate_errors();
-                        if (module_script)
-                            module_script->set_fetch_options(options);
+                            ? ModuleScript::create_from_pre_compiled(url_string, *source_code, settings_object, move(response_url), move(result.compiled))
+                            : ModuleScript::create_from_pre_parsed(url_string, *source_code, settings_object, move(response_url), move(result.parsed));
+                        module_script->set_fetch_options(options);
                         settings_object.module_map().complete_fetch(url, module_type_string, module_script);
                     }));
                 return;
@@ -1076,13 +1051,13 @@ void fetch_single_module_script(JS::Realm& realm,
             // 4. If the MIME type essence of mimeType is "text/css" and moduleType is "css", then set moduleScript to
             //    the result of creating a CSS module script given sourceText and settingsObject.
             if (mime_type.has_value() && mime_type->essence() == "text/css"sv && module_type == "css"sv) {
-                module_script = ModuleScript::create_a_css_module_script(url.to_byte_string(), source_text.utf16_view(), settings_object).release_value_but_fixme_should_propagate_errors();
+                module_script = ModuleScript::create_a_css_module_script(url.to_byte_string(), source_text, settings_object);
             }
 
             // 5. If mimeType is a JSON MIME type and moduleType is "json", then set moduleScript to the result of
             //    creating a JSON module script given sourceText and settingsObject.
             if (mime_type.has_value() && mime_type->is_json() && module_type == "json"sv) {
-                module_script = ModuleScript::create_a_json_module_script(url.to_byte_string(), source_text.utf16_view(), settings_object).release_value_but_fixme_should_propagate_errors();
+                module_script = ModuleScript::create_a_json_module_script(url.to_byte_string(), source_text, settings_object);
             }
         }
 
@@ -1101,12 +1076,12 @@ void fetch_single_module_script(JS::Realm& realm,
     } else {
         Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
         fetch_algorithms_input.process_response_consume_body = process_response_consume_body;
-        Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+        Fetch::Fetching::fetch(settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
     }
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
-void fetch_external_module_script_graph(JS::Realm& realm, URL::URL const& url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions const& options, OnFetchScriptComplete on_complete)
+void fetch_external_module_script_graph(URL::URL const& url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions const& options, OnFetchScriptComplete on_complete)
 {
     auto steps = create_on_fetch_script_complete(GC::Heap::the(), GC::captures(settings_object, on_complete), [](auto& settings_object, auto& on_complete, GC::Ptr<Script> result) {
         // 1. If result is null, run onComplete given null, and abort these steps.
@@ -1121,11 +1096,11 @@ void fetch_external_module_script_graph(JS::Realm& realm, URL::URL const& url, E
     });
 
     // 1. Fetch a single module script given url, settingsObject, "script", options, settingsObject, "client", true, and with the following steps given result:
-    fetch_single_module_script(realm, url, GC::Ref { settings_object }, Fetch::Infrastructure::Request::Destination::Script, options, settings_object, Web::Fetch::Infrastructure::Request::Referrer::Client, {}, TopLevelModule::Yes, nullptr, steps);
+    fetch_single_module_script(url, GC::Ref { settings_object }, Fetch::Infrastructure::Request::Destination::Script, options, settings_object, Web::Fetch::Infrastructure::Request::Referrer::Client, {}, TopLevelModule::Yes, nullptr, steps);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-modulepreload-module-script-graph
-void fetch_modulepreload_module_script_graph(JS::Realm& realm, URL::URL const& url, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, ScriptFetchOptions const& options, OnFetchScriptComplete on_complete)
+void fetch_modulepreload_module_script_graph(URL::URL const& url, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, ScriptFetchOptions const& options, OnFetchScriptComplete on_complete)
 {
     auto steps = create_on_fetch_script_complete(GC::Heap::the(), GC::captures(settings_object, destination, on_complete), [](auto& settings_object, auto& destination, auto& on_complete, GC::Ptr<Script> result) {
         // 1. Run onComplete given result.
@@ -1155,14 +1130,14 @@ void fetch_modulepreload_module_script_graph(JS::Realm& realm, URL::URL const& u
         module_type = "json"_utf16;
     else if (destination == Fetch::Infrastructure::Request::Destination::Text)
         module_type = "text"_utf16;
-    fetch_single_module_script(realm, url, GC::Ref { settings_object }, destination, options, settings_object, Web::Fetch::Infrastructure::Request::Referrer::Client, module_type, TopLevelModule::Yes, nullptr, steps);
+    fetch_single_module_script(url, GC::Ref { settings_object }, destination, options, settings_object, Web::Fetch::Infrastructure::Request::Referrer::Client, module_type, TopLevelModule::Yes, nullptr, steps);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
-void fetch_inline_module_script_graph(ByteString const& filename, Utf16View source_text, URL::URL const& base_url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions const& options, size_t source_line_number, OnFetchScriptComplete on_complete)
+void fetch_inline_module_script_graph(ByteString const& filename, Utf16String source_text, URL::URL const& base_url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions const& options, size_t source_line_number, OnFetchScriptComplete on_complete)
 {
     // 1. Let script be the result of creating a JavaScript module script using sourceText, settingsObject, baseURL, and options.
-    auto script = ModuleScript::create_a_javascript_module_script(filename, source_text, settings_object, base_url, source_line_number, ScriptRegistry::IsInlineSource::Yes).release_value_but_fixme_should_propagate_errors();
+    auto script = ModuleScript::create_a_javascript_module_script(filename, move(source_text), settings_object, base_url, source_line_number, ScriptRegistry::IsInlineSource::Yes);
     script->set_fetch_options(options);
 
     // 2. Fetch the descendants of and link script, given settingsObject, "script", and onComplete.
@@ -1194,7 +1169,7 @@ void fetch_single_imported_module_script(URL::URL const& url,
 
     // 4. Fetch a single module script given url, fetchClient, destination, options, settingsObject, referrer, moduleRequest, false,
     //    and onComplete. If performFetch was given, pass it along as well.
-    fetch_single_module_script(settings_object.realm(), url, fetch_client, destination, options, settings_object, referrer, module_type, TopLevelModule::No, perform_fetch, on_complete);
+    fetch_single_module_script(url, fetch_client, destination, options, settings_object, referrer, module_type, TopLevelModule::No, perform_fetch, on_complete);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script

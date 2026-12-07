@@ -11,7 +11,8 @@ use libjs_rust::api::{Array, Gc, MarkedVec, TypedArrayBase, Value, Vm};
 
 use super::buffer_kind::BufferKind;
 use super::buffer_source::{
-    copy_of_first_numbers, destination_bytes_of_get_buffer_sub_data, numbers_from_offset, source_bytes, write_checked,
+    NumberList, copy_of_first_numbers, destination_bytes_of_get_buffer_sub_data, numbers_from_offset, source_bytes,
+    write_checked,
 };
 use super::constants::{
     GL_ANY_SAMPLES_PASSED, GL_ANY_SAMPLES_PASSED_CONSERVATIVE, GL_ARRAY_BUFFER, GL_COLOR, GL_COPY_READ_BUFFER,
@@ -29,10 +30,12 @@ use super::constants::{
     GL_WAIT_FAILED,
 };
 use super::gl_string::{utf8_bytes, utf16_string_from_gl_string};
+use super::host::RemoteContext;
 use super::proxy::recorder::Proxy;
 use super::proxy::recorder::bytes_of;
 use super::state::{
-    Binding, RenderingContext, VertexArrayBinding, VertexAttribPointerKind, VertexAttribValueType, WebGL2,
+    Binding, RenderingContext, TextureTargets, UploadSource, VertexArrayBinding, VertexAttribPointerKind,
+    VertexAttribValueType, WebGL2,
 };
 use super::types::Float32List;
 use super::web_gl_buffer::WebGLBuffer;
@@ -269,6 +272,9 @@ impl RenderingContext<WebGL2> {
         width: i32,
         height: i32,
     ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Texture2D) {
+            return Ok(());
+        }
         self.proxy.tex_storage2d(target, levels, internalformat, width, height);
         Ok(())
     }
@@ -283,6 +289,9 @@ impl RenderingContext<WebGL2> {
         height: i32,
         depth: i32,
     ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Texture3D) {
+            return Ok(());
+        }
         self.proxy
             .tex_storage3d(target, levels, internalformat, width, height, depth);
         Ok(())
@@ -302,7 +311,7 @@ impl RenderingContext<WebGL2> {
         r#type: u32,
         source: TexImageSource,
     ) -> WebIdlResult<()> {
-        if !self.no_pixel_unpack_buffer_is_bound() {
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, UploadSource::Image(&source))? {
             return Ok(());
         }
         // https://registry.khronos.org/OpenGL-Refpages/es3.0/html/glTexImage3D.xhtml
@@ -323,7 +332,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn tex_image3d(
         &self,
-        _: &mut CallContext,
+        cx: &mut CallContext,
         target: u32,
         level: i32,
         internalformat: i32,
@@ -335,11 +344,9 @@ impl RenderingContext<WebGL2> {
         r#type: u32,
         src_data: Option<ArrayBufferView>,
     ) -> WebIdlResult<()> {
-        if !self.no_pixel_unpack_buffer_is_bound() {
-            return Ok(());
-        }
-        let Some(src_data) = src_data else {
-            self.proxy.tex_image3d_robust_angle(
+        if let Some(src_data) = src_data {
+            return self.tex_image3d_with_offset(
+                cx,
                 target,
                 level,
                 internalformat,
@@ -349,38 +356,26 @@ impl RenderingContext<WebGL2> {
                 border,
                 format,
                 r#type,
+                src_data,
                 0,
-                None,
             );
-            return Ok(());
-        };
-
-        if !self.unpack_flags_allow_upload_without_conversion() {
+        }
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, UploadSource::ArrayBufferView)? {
             return Ok(());
         }
-        let Ok(bytes) = source_bytes(src_data.into(), 0, 0) else {
-            self.set_error(GL_INVALID_OPERATION);
-            return Ok(());
-        };
-        let buf_size = bytes.gl_size();
-        // SAFETY: Recording the command neither runs script nor allocates a cell.
-        unsafe {
-            self.upload_through_nullable_pointer(&bytes, |bytes| {
-                self.proxy.tex_image3d_robust_angle(
-                    target,
-                    level,
-                    internalformat,
-                    width,
-                    height,
-                    depth,
-                    border,
-                    format,
-                    r#type,
-                    buf_size,
-                    bytes,
-                );
-            });
-        }
+        self.proxy.tex_image3d_robust_angle(
+            target,
+            level,
+            internalformat,
+            width,
+            height,
+            depth,
+            border,
+            format,
+            r#type,
+            0,
+            None,
+        );
         Ok(())
     }
 
@@ -399,7 +394,7 @@ impl RenderingContext<WebGL2> {
         src_data: ArrayBufferView,
         src_offset: u64,
     ) -> WebIdlResult<()> {
-        if !self.no_pixel_unpack_buffer_is_bound() {
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, UploadSource::ArrayBufferView)? {
             return Ok(());
         }
         if !self.unpack_flags_allow_upload_without_conversion() {
@@ -446,7 +441,11 @@ impl RenderingContext<WebGL2> {
         r#type: u32,
         offset: i64,
     ) -> WebIdlResult<()> {
-        if !self.pixel_unpack_buffer_allows_upload(offset) || !self.unpack_flags_allow_upload_without_conversion() {
+        let source = UploadSource::PixelUnpackBuffer(offset);
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, source)? {
+            return Ok(());
+        }
+        if !self.unpack_flags_allow_upload_without_conversion() {
             return Ok(());
         }
         self.proxy.tex_image3d_from_pixel_unpack_buffer(
@@ -479,7 +478,7 @@ impl RenderingContext<WebGL2> {
         r#type: u32,
         source: TexImageSource,
     ) -> WebIdlResult<()> {
-        if !self.no_pixel_unpack_buffer_is_bound() {
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, UploadSource::Image(&source))? {
             return Ok(());
         }
         let Some((frame, mut upload)) = self.read_texture_image_source(&source, format, r#type)? else {
@@ -508,7 +507,7 @@ impl RenderingContext<WebGL2> {
         src_data: Option<ArrayBufferView>,
         src_offset: u64,
     ) -> WebIdlResult<()> {
-        if !self.no_pixel_unpack_buffer_is_bound() {
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, UploadSource::ArrayBufferView)? {
             return Ok(());
         }
         let Some(src_data) = src_data else {
@@ -553,7 +552,11 @@ impl RenderingContext<WebGL2> {
         r#type: u32,
         offset: i64,
     ) -> WebIdlResult<()> {
-        if !self.pixel_unpack_buffer_allows_upload(offset) || !self.unpack_flags_allow_upload_without_conversion() {
+        let source = UploadSource::PixelUnpackBuffer(offset);
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, source)? {
+            return Ok(());
+        }
+        if !self.unpack_flags_allow_upload_without_conversion() {
             return Ok(());
         }
         self.proxy.tex_sub_image3d_from_pixel_unpack_buffer(
@@ -562,6 +565,26 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
+    pub(crate) fn copy_tex_sub_image3d(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Texture3D) {
+            return Ok(());
+        }
+        self.proxy
+            .copy_tex_sub_image3d(target, level, xoffset, yoffset, zoffset, x, y, width, height);
+        Ok(())
+    }
     pub(crate) fn compressed_tex_image3d(
         &self,
         _: &mut CallContext,
@@ -576,15 +599,10 @@ impl RenderingContext<WebGL2> {
         src_offset: u64,
         src_length_override: u32,
     ) -> WebIdlResult<()> {
-        if !self.no_pixel_unpack_buffer_is_bound() {
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, UploadSource::ArrayBufferView)? {
             return Ok(());
         }
-        if !self
-            .enabled_compressed_texture_formats
-            .borrow()
-            .contains(&internalformat)
-        {
-            self.set_error(GL_INVALID_ENUM);
+        if !self.compressed_texture_format_is_enabled(internalformat) {
             return Ok(());
         }
 
@@ -629,11 +647,10 @@ impl RenderingContext<WebGL2> {
         src_offset: u64,
         src_length_override: u32,
     ) -> WebIdlResult<()> {
-        if !self.no_pixel_unpack_buffer_is_bound() {
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, UploadSource::ArrayBufferView)? {
             return Ok(());
         }
-        if !self.enabled_compressed_texture_formats.borrow().contains(&format) {
-            self.set_error(GL_INVALID_ENUM);
+        if !self.compressed_texture_format_is_enabled(format) {
             return Ok(());
         }
 
@@ -667,15 +684,11 @@ impl RenderingContext<WebGL2> {
         image_size: i32,
         offset: i64,
     ) -> WebIdlResult<()> {
-        if !self.pixel_unpack_buffer_allows_upload(offset) {
+        let source = UploadSource::PixelUnpackBuffer(offset);
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, source)? {
             return Ok(());
         }
-        if !self
-            .enabled_compressed_texture_formats
-            .borrow()
-            .contains(&internalformat)
-        {
-            self.set_error(GL_INVALID_ENUM);
+        if !self.compressed_texture_format_is_enabled(internalformat) {
             return Ok(());
         }
         self.proxy.compressed_tex_image3d_from_pixel_unpack_buffer(
@@ -708,11 +721,11 @@ impl RenderingContext<WebGL2> {
         image_size: i32,
         offset: i64,
     ) -> WebIdlResult<()> {
-        if !self.pixel_unpack_buffer_allows_upload(offset) {
+        let source = UploadSource::PixelUnpackBuffer(offset);
+        if !self.allows_texture_upload(target, TextureTargets::Texture3D, source)? {
             return Ok(());
         }
-        if !self.enabled_compressed_texture_formats.borrow().contains(&format) {
-            self.set_error(GL_INVALID_ENUM);
+        if !self.compressed_texture_format_is_enabled(format) {
             return Ok(());
         }
         self.proxy.compressed_tex_sub_image3d_from_pixel_unpack_buffer(
@@ -1095,6 +1108,30 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
+    fn clear_buffer<L: NumberList>(
+        &self,
+        buffer: u32,
+        drawbuffer: i32,
+        values: &L,
+        src_offset: u64,
+        clear: impl FnOnce(&Proxy<RemoteContext>, u32, i32, &[u8]),
+    ) {
+        let Ok(values) = numbers_from_offset(values, src_offset) else {
+            self.set_error(GL_INVALID_VALUE);
+            return;
+        };
+        let Some(clear_value_count) = clear_value_count(buffer) else {
+            self.set_error(GL_INVALID_ENUM);
+            return;
+        };
+        let Some(values) = values.copy_of_first(clear_value_count) else {
+            self.set_error(GL_INVALID_VALUE);
+            return;
+        };
+        clear(&self.proxy, buffer, drawbuffer, &values);
+        self.did_update_canvas_content();
+    }
+
     pub(crate) fn clear_bufferfv(
         &self,
         _: &mut CallContext,
@@ -1103,20 +1140,7 @@ impl RenderingContext<WebGL2> {
         values: Float32List,
         src_offset: u64,
     ) -> WebIdlResult<()> {
-        let Ok(values) = numbers_from_offset(&values, src_offset) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(clear_value_count) = clear_value_count(buffer) else {
-            self.set_error(GL_INVALID_ENUM);
-            return Ok(());
-        };
-        let Some(values) = values.copy_of_first(clear_value_count) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.clear_bufferfv(buffer, drawbuffer, &values);
-        self.did_update_canvas_content();
+        self.clear_buffer(buffer, drawbuffer, &values, src_offset, Proxy::clear_bufferfv);
         Ok(())
     }
 
@@ -1128,20 +1152,7 @@ impl RenderingContext<WebGL2> {
         values: Int32List,
         src_offset: u64,
     ) -> WebIdlResult<()> {
-        let Ok(values) = numbers_from_offset(&values, src_offset) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(clear_value_count) = clear_value_count(buffer) else {
-            self.set_error(GL_INVALID_ENUM);
-            return Ok(());
-        };
-        let Some(values) = values.copy_of_first(clear_value_count) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.clear_bufferiv(buffer, drawbuffer, &values);
-        self.did_update_canvas_content();
+        self.clear_buffer(buffer, drawbuffer, &values, src_offset, Proxy::clear_bufferiv);
         Ok(())
     }
 
@@ -1153,20 +1164,7 @@ impl RenderingContext<WebGL2> {
         values: Uint32List,
         src_offset: u64,
     ) -> WebIdlResult<()> {
-        let Ok(values) = numbers_from_offset(&values, src_offset) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(clear_value_count) = clear_value_count(buffer) else {
-            self.set_error(GL_INVALID_ENUM);
-            return Ok(());
-        };
-        let Some(values) = values.copy_of_first(clear_value_count) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.clear_bufferuiv(buffer, drawbuffer, &values);
-        self.did_update_canvas_content();
+        self.clear_buffer(buffer, drawbuffer, &values, src_offset, Proxy::clear_bufferuiv);
         Ok(())
     }
 

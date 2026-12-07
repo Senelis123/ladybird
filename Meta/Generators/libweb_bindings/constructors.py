@@ -38,7 +38,7 @@ def cpp_construction_steps(
     includes.add("AK/Concepts.h")
     includes.add("LibWeb/Bindings/Wrappable.h")
     includes.add("LibWeb/Bindings/WrapperWorld.h")
-    lines = [static_utf16_fly_string("interface_name", interface.namespaced_name)]
+    lines = []
     arguments_with_leading_comma = f", {arguments}" if arguments else ""
     arguments_with_vm = f"vm{arguments_with_leading_comma}"
     event_constructor_timestamp_argument = ""
@@ -47,7 +47,7 @@ def cpp_construction_steps(
         includes.add("LibWeb/HTML/Scripting/Environments.h")
         includes.add("LibWeb/HighResolutionTime/TimeOrigin.h")
         time_stamp_argument = (
-            "HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(realm.global_object()))"
+            "HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(realm.global_object()))"
         )
         event_constructor_timestamp_argument = (
             f"{arguments}, {time_stamp_argument}" if arguments else time_stamp_argument
@@ -78,7 +78,7 @@ def cpp_construction_steps(
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::construct_impl(realm{arguments_with_leading_comma})) {{ return StaticImplementation::construct_impl(realm{arguments_with_leading_comma}); }}",
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::construct_impl({arguments_with_vm})) {{ return StaticImplementation::construct_impl({arguments_with_vm}); }}",
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::construct_impl({arguments})) {{ return StaticImplementation::construct_impl({arguments}); }}",
-            f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::create_for_constructor(realm.global_object(){arguments_with_leading_comma})) {{ return StaticImplementation::create_for_constructor(realm.global_object(){arguments_with_leading_comma}); }}",
+            f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::create_for_constructor(HTML::relevant_settings_object(realm.global_object()){arguments_with_leading_comma})) {{ return StaticImplementation::create_for_constructor(HTML::relevant_settings_object(realm.global_object()){arguments_with_leading_comma}); }}",
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::create_for_constructor(realm{arguments_with_leading_comma})) {{ return StaticImplementation::create_for_constructor(realm{arguments_with_leading_comma}); }}",
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::create_for_constructor({arguments_with_vm})) {{ return StaticImplementation::create_for_constructor({arguments_with_vm}); }}",
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::create_for_constructor({arguments})) {{ return StaticImplementation::create_for_constructor({arguments}); }}",
@@ -128,13 +128,13 @@ def cpp_construction_steps(
         )
     lines.extend(
         [
-            "auto wrapper = wrap(host_defined_wrapper_world(realm), realm, impl);",
+            "auto* wrapper = web_bindings_wrap(&realm, impl.ptr());",
             "// 7. Set instance.[[Prototype]] to prototype.",
-            f"TRY(set_prototype_from_new_target<{interface.prototype_class}>(realm, &prototype, interface_name, *wrapper));",
+            f"TRY(JS::HostABI::completion_from_abi<void>(web_bindings_set_prototype_of_constructed_wrapper(JS::HostABI::object_to_abi(wrapper), JS::HostABI::object_to_abi(&prototype), to_underlying(InterfaceName::{interface.name}))));",
             f'// FIXME: Steps 8...11. of the "internally create a new object implementing the interface {interface.name}" algorithm',
             "//        (https://webidl.spec.whatwg.org/#js-platform-objects) are currently not handled, or are handled within",
             f"//        {fully_qualified_name_for_interface(interface)}::construct_impl().",
-            "return wrapper;",
+            "return JS::Value(wrapper);",
         ]
     )
     return lines
@@ -161,14 +161,13 @@ def write_html_constructor_steps(
     includes.add("LibWeb/HTML/CustomElements/CustomElementDefinition.h")
     includes.add("LibWeb/HTML/CustomElements/CustomElementRegistry.h")
     includes.add("LibWeb/HTML/Scripting/Environments.h")
-    includes.add("LibWeb/HTML/Scripting/SimilarOriginWindowAgent.h")
     includes.add("LibWeb/HTML/Window.h")
     includes.add("LibWeb/WebIDL/AbstractOperations.h")
 
     out.write(
         f"""    auto& vm = constructor.vm();
     auto& realm = *vm.current_realm();
-    auto& window = HTML::relevant_window(realm.global_object());
+    auto& window = *HTML::window_from_global_object(realm.global_object());
     {static_utf16_fly_string("interface_name", interface.namespaced_name)}
 
     // 1. If NewTarget is equal to the active function object, then throw a TypeError.
@@ -179,13 +178,10 @@ def write_html_constructor_steps(
     GC::Ptr<HTML::CustomElementRegistry> registry;
 
     // 3. If the surrounding agent's active custom element constructor map[NewTarget] exists:
-    auto& surrounding_agent = HTML::relevant_similar_origin_window_agent(window);
-    if (auto registry_for_constructor = surrounding_agent.active_custom_element_constructor_map.get(GC::Ref {{ new_target }}); registry_for_constructor.has_value() && registry_for_constructor.value()) {{
-        // 1. Set registry to the surrounding agent's active custom element constructor map[NewTarget].
-        registry = registry_for_constructor.value();
-
-        // 2. Remove the surrounding agent's active custom element constructor map[NewTarget].
-        surrounding_agent.active_custom_element_constructor_map.remove(GC::Ref {{ new_target }});
+    //    1. Set registry to the surrounding agent's active custom element constructor map[NewTarget].
+    //    2. Remove the surrounding agent's active custom element constructor map[NewTarget].
+    if (auto* registry_for_constructor = web_rust_take_active_custom_element_constructor_registry(JS::HostABI::object_to_abi(&new_target))) {{
+        registry = registry_for_constructor;
     }}
     // 4. Otherwise, set registry to current global object's associated Document's custom element registry.
     else {{
@@ -194,7 +190,7 @@ def write_html_constructor_steps(
 
     // 5. Let definition be the item in registry's custom element definition set with constructor equal to NewTarget.
     //    If there is no such item, then throw a TypeError.
-    auto definition = registry->get_definition_from_new_target(new_target);
+    GC::Ptr<HTML::CustomElementDefinition> definition = web_rust_custom_element_registry_definition_with_constructor(registry.ptr(), JS::HostABI::object_to_abi(&new_target));
     if (!definition)
         return vm.throw_completion<JS::TypeError>("There is no custom element definition assigned to the given constructor"_utf16);
 
@@ -231,10 +227,10 @@ def write_html_constructor_steps(
         //     RustElementObjectHooks::is_payload_class() in DOM/ElementObjects.cpp.
         auto element = DOM::allocate_element<{fully_qualified_name_for_interface(interface)}>(window.associated_document(), DOM::QualifiedName {{ definition->local_name(), {{}}, Namespace::HTML }});
 
-        auto wrapper = wrap(host_defined_wrapper_world(realm), realm, element);
+        auto* wrapper = web_bindings_wrap(&realm, element.ptr());
 
         // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
-        TRY(set_prototype_from_new_target<{interface.prototype_class}>(vm, new_target, interface_name, *wrapper));
+        TRY(JS::HostABI::completion_from_abi<void>(web_bindings_set_prototype_from_new_target(JS::HostABI::object_to_abi(wrapper), JS::HostABI::object_to_abi(&new_target), to_underlying(InterfaceName::{interface.name}))));
 
         // 6. Set element's custom element registry to registry.
         element->set_custom_element_registry(registry);
@@ -274,10 +270,10 @@ def write_html_constructor_steps(
 
     // 14. Perform ? element.[[SetPrototypeOf]](prototype).
     GC::Ref<DOM::Element> actual_element = *last_entry.element;
-    auto wrapper = wrap(host_defined_wrapper_world(realm), realm, actual_element);
-    remember_custom_element_definition_prototype(*definition, prototype.as_object());
+    auto* wrapper = web_bindings_wrap(&realm, actual_element.ptr());
+    web_rust_remember_custom_element_definition_prototype(definition.ptr(), JS::HostABI::object_to_abi(&prototype.as_object()));
     TRY(wrapper->internal_set_prototype_of(&prototype.as_object()));
-    TRY(set_prototype_of_cached_main_world_wrapper(actual_element, prototype.as_object()));
+    TRY(JS::HostABI::completion_from_abi<void>(web_bindings_set_prototype_of_main_world_wrapper(actual_element.ptr(), JS::HostABI::object_to_abi(&prototype.as_object()))));
 
     // 15. Replace the last entry in definition's construction stack with an already constructed marker.
     definition->replace_last_entry_in_construction_stack_with_already_constructed_marker();

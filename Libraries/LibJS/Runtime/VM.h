@@ -52,22 +52,6 @@
 
 namespace JS {
 
-struct AsyncWaitQueue;
-
-// wake() receives an owned native queue reference on any thread. Dispatch it on the VM's thread, and release it even
-// if dispatch is canceled. destroy() runs on any thread after the final wake() returns; the other callbacks run on
-// the VM's thread, while their realm is live.
-struct AsyncWaitHooks {
-    AK_ALLOC_WITH_KMALLOC;
-
-    void* data;
-    void (*wake)(void*, AsyncWaitQueue const*);
-    void (*destroy)(void*);
-    void (*enqueue_resolution)(void*, u64, Realm&);
-    i32 (*schedule_timeout)(void*, u64, Realm&, double);
-    void (*cancel_timeout)(void*, Realm&, i32);
-};
-
 enum class EvalMode {
     Direct,
     Indirect
@@ -390,15 +374,7 @@ public:
 
     CommonPropertyNames names;
 
-    Function<void(Object const&, PropertyKey const&)> on_unimplemented_property_access;
-
     void set_agent(OwnPtr<Agent>);
-    void set_async_wait_hooks(AsyncWaitHooks);
-    static void dispatch_async_wait_queue(AsyncWaitQueue const*);
-    static void release_async_wait_queue(AsyncWaitQueue const*);
-    void resolve_async_wait(u64 id);
-    void timeout_async_wait(u64 id);
-    void async_wait_timer_fired(u64 id);
 
     // How Error.prototype.stack writes its frames and how Function.prototype.toString writes a built-in function: the
     // embedder's choice, since scripts read both to tell engines apart. This goes for all the VMs of the process, on any
@@ -427,7 +403,6 @@ public:
     Function<ThrowCompletionOr<Value>(JobCallback&, Value, ReadonlySpan<Value>)> host_call_job_callback;
     Function<void(PromiseJob, GC::Ptr<Realm>)> host_enqueue_promise_job;
     Function<GC::Ref<JobCallback>(FunctionObject&)> host_make_job_callback;
-    Function<void(Utf16View)> host_unrecognized_date_string;
     Function<bool()> host_promise_job_queue_is_empty;
 
     // The frames of the execution context stack from the running one down, with where in its source code each one is.

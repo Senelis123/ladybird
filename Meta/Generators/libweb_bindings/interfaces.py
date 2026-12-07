@@ -41,13 +41,14 @@ from Generators.libweb_bindings.rust_types import without_rust_bindings
 from Generators.libweb_bindings.rust_types import wrapper_host_class_checks_this
 from Generators.libweb_bindings.rust_types import wrapper_host_class_pointer_symbol
 from Generators.libweb_bindings.wrappers import create_wrapper_function_name
-from Generators.libweb_bindings.wrappers import interface_and_inherited_interfaces
 from Generators.libweb_bindings.wrappers import interface_needs_wrapper
+from Generators.libweb_bindings.wrappers import interfaces_defining_unforgeable_members_on_wrapper
 from Generators.libweb_bindings.wrappers import legacy_platform_object_info_fields
 from Generators.libweb_bindings.wrappers import parent_interface
 from Generators.libweb_bindings.wrappers import wrapper_host_class_flags
 from Generators.libweb_bindings.wrappers import wrapper_host_class_hooks
 from Generators.libweb_bindings.wrappers import wrapper_host_class_name
+from Generators.libweb_bindings.wrappers import wrapper_keeps_shape
 from Generators.libweb_bindings.wrappers import wrapper_legacy_platform_object_info_name
 from Utils.webidl_parser import IDLType
 from Utils.webidl_parser import Interface
@@ -158,15 +159,23 @@ def write_create_wrapper_function(out: TextIO, context: GenerationContext, inter
         return JS::HostObject::create(realm, {host_class}, nullptr, impl);
 """
         )
-    out.write(
-        f"""    static auto const& name = "{interface.namespaced_name}"_utf16_fly_string;
-    auto wrapper = JS::HostObject::create(realm, {host_class}, &ensure_web_prototype<{interface.prototype_class}>(realm, name), impl);
+    if not wrapper_keeps_shape(context, interface):
+        out.write(
+            f"""    auto& prototype = ensure_web_prototype<{interface.prototype_class}>(realm, InterfaceName::{interface.name}, "{interface.namespaced_name}"sv);
+    auto wrapper = JS::HostObject::create(realm, {host_class}, &prototype, impl);
 """
-    )
-    # NB: The unforgeable attributes of a [Global] interface live on the global object, which its global mixin defines.
-    for interface_in_chain in reversed(interface_and_inherited_interfaces(context, interface)):
-        if "Global" in interface_in_chain.extended_attributes:
-            continue
+        )
+    else:
+        out.write(
+            f"""    GC::Ptr<JS::HostObject> wrapper_or_null = create_wrapper_with_kept_shape(realm, InterfaceName::{interface.name}, {host_class}, *impl);
+    if (!wrapper_or_null) [[unlikely]] {{
+        auto& prototype = ensure_web_prototype<{interface.prototype_class}>(realm, InterfaceName::{interface.name}, "{interface.namespaced_name}"sv);
+        wrapper_or_null = create_wrapper_and_keep_shape(realm, InterfaceName::{interface.name}, {host_class}, prototype, *impl);
+    }}
+    GC::Ref<JS::HostObject> wrapper = *wrapper_or_null;
+"""
+        )
+    for interface_in_chain in interfaces_defining_unforgeable_members_on_wrapper(context, interface):
         out.write(f"    {interface_in_chain.prototype_class}::define_unforgeable_attributes(realm, *wrapper);\n")
     if interface.name == "Location":
         out.write("    web_html_initialize_location_object(JS::HostABI::object_to_abi(wrapper.ptr()));\n")
@@ -257,7 +266,7 @@ namespace Web::{implementation_namespace} {{
 
 void {interface.name}::initialize_web_interfaces_impl()
 {{
-    auto& realm = this->realm();
+    auto& realm = Bindings::main_world_realm(*this);
     auto& global_object = realm.global_object();
 
     Bindings::{add_exposed_interfaces_function}(global_object);

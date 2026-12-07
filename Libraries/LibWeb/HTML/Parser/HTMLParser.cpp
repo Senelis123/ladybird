@@ -733,7 +733,7 @@ static void fire_load_event_at_svg_elements(DOM::Document& document, u64 parser_
         if (&svg_element->document() != &document || !svg_element->is_connected() || !document.browsing_context())
             continue;
         svg_element->dispatch_event(DOM::Event::create(EventNames::load,
-            HighResolutionTime::current_high_resolution_time(relevant_global_object(svg_element))));
+            HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(svg_element))));
     }
 }
 
@@ -1010,11 +1010,11 @@ void HTMLParserEndState::advance_to_dom_content_loaded_phase()
     m_phase = Phase::WaitingForDOMContentLoaded;
 
     // 6. Queue a global task on the DOM manipulation task source given the Document's relevant global object to run the following substeps:
-    queue_global_task(HTML::Task::Source::DOMManipulation, relevant_global_object(*m_document), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_document), [](auto& state, auto& document) {
+    queue_global_task(HTML::Task::Source::DOMManipulation, relevant_settings_object(*m_document), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_document), [](auto& state, auto& document) {
         if (state->m_phase != Phase::WaitingForDOMContentLoaded)
             return;
         // 1. Set the Document's load timing info's DOM content loaded event start time to the current high resolution time given the Document's relevant global object.
-        document->load_timing_info().dom_content_loaded_event_start_time = HighResolutionTime::current_high_resolution_time(relevant_global_object(*document));
+        document->load_timing_info().dom_content_loaded_event_start_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*document));
 
         if (Core::StatsLog::the())
             log_document_stats_event(*document, "DOMContentLoaded"sv);
@@ -1022,7 +1022,7 @@ void HTMLParserEndState::advance_to_dom_content_loaded_phase()
         // 2. Fire an event named DOMContentLoaded at the Document object, with its bubbles attribute initialized to true.
         auto content_loaded_event = DOM::Event::create(
             HTML::EventNames::DOMContentLoaded,
-            HighResolutionTime::current_high_resolution_time(relevant_global_object(*document)));
+            HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*document)));
         content_loaded_event->set_bubbles(true);
         document->dispatch_event(content_loaded_event);
 
@@ -1039,7 +1039,7 @@ void HTMLParserEndState::advance_to_dom_content_loaded_phase()
         }
 
         // 3. Set the Document's load timing info's DOM content loaded event end time to the current high resolution time given the Document's relevant global object.
-        document->load_timing_info().dom_content_loaded_event_end_time = HighResolutionTime::current_high_resolution_time(relevant_global_object(*document));
+        document->load_timing_info().dom_content_loaded_event_end_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*document));
 
         // FIXME: 4. Enable the client message queue of the ServiceWorkerContainer object whose associated service worker client is the Document object's relevant settings object.
 
@@ -1067,7 +1067,7 @@ void HTMLParserEndState::complete()
     m_phase = Phase::Completed;
 
     // 9. Queue a global task on the DOM manipulation task source given the Document's relevant global object to run the following steps:
-    queue_global_task(HTML::Task::Source::DOMManipulation, relevant_global_object(*m_document), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_document, m_parser, m_parser_generation), [](auto& state, auto& document, auto& parser, auto& parser_generation) {
+    queue_global_task(HTML::Task::Source::DOMManipulation, relevant_settings_object(*m_document), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_document, m_parser, m_parser_generation), [](auto& state, auto& document, auto& parser, auto& parser_generation) {
         if (state->m_phase != Phase::Completed)
             return;
         // document.open() can replace the parser after this completion task
@@ -1142,13 +1142,13 @@ void HTMLParserEndState::complete()
             return;
 
         // 4. Set the Document's load timing info's load event start time to the current high resolution time given window.
-        document->load_timing_info().load_event_start_time = HighResolutionTime::current_high_resolution_time(relevant_global_object(window));
+        document->load_timing_info().load_event_start_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(window));
 
         if (Core::StatsLog::the())
             log_document_stats_event(*document, "load"sv);
 
         // 5. Fire an event named load at window, with legacy target override flag set.
-        DOM::EventDispatcher::dispatch(window, DOM::Event::create(HTML::EventNames::load, HighResolutionTime::current_high_resolution_time(relevant_global_object(window))), true);
+        DOM::EventDispatcher::dispatch(window, DOM::Event::create(HTML::EventNames::load, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(window))), true);
 
         // INTEROP: A load event handler can call document.open(), which associates a replacement parser after the old
         //          parser was detached above. Do not let this completion continue into the replacement document.
@@ -1195,7 +1195,7 @@ void HTMLParserEndState::complete()
         document->set_during_loading_navigation_id_for_webdriver_bidi({});
 
         // 8. Set the Document's load timing info's load event end time to the current high resolution time given window.
-        document->load_timing_info().load_event_end_time = HighResolutionTime::current_high_resolution_time(relevant_global_object(window));
+        document->load_timing_info().load_event_end_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(window));
 
         // 9. Assert: Document's page showing is false.
         VERIFY(!document->page_showing());
@@ -1578,9 +1578,9 @@ static void insert_node_for_parser(DOM::Node& parent, DOM::Node& node, DOM::Node
 namespace {
 
 // OPTIMIZATION: Markup repeats some attribute values and texts that are too long for a short string, such as a type, a
-//               class or a title that is both the text of a label and the value of an input. The last few such strings
-//               made from Latin-1 input are kept, and one that holds the same code units is shared instead of
-//               allocating another.
+//               class or a title that is both the text of a label and the value of an input. Some such strings made
+//               from Latin-1 input are kept, and one that holds the same code units is shared instead of allocating
+//               another.
 class RecentLongStrings {
 public:
     template<typename CodeUnit, typename MakeString>
@@ -1588,19 +1588,26 @@ public:
     {
         if constexpr (sizeof(CodeUnit) == 1) {
             if (code_units.size() > AK::Detail::MAX_SHORT_STRING_BYTE_COUNT) {
-                // OPTIMIZATION: The length of each string is kept beside it, so that only a string of the same length
-                //               is looked at and compared.
-                for (size_t index = 0; index < m_strings.size(); ++index) {
-                    if (m_lengths[index] != code_units.size())
-                        continue;
-                    auto view = m_strings[index].utf16_view();
-                    if (view.has_latin1_storage() && view.latin1_span() == code_units)
-                        return m_strings[index];
-                }
+                // OPTIMIZATION: The code units of each string are kept beside it, so that a string of another length
+                //               is passed over with one compare, and one of the same length is compared without
+                //               looking at how the string is stored.
+                // OPTIMIZATION: Strings that differ often have the same length and the same start, as the titles and
+                //               the identifiers of the items of a list do, so the last code units of each string are
+                //               kept beside it as one word, and a string that differs there is passed over without a
+                //               look at the rest.
+                // OPTIMIZATION: Each string has one slot, picked by a hash of its length and its last code units. So a
+                //               string that markup gives once, such as an identifier, takes the place of the string in
+                //               its own slot alone, and the strings that markup repeats mostly stay in theirs.
+                auto last_code_units = last_code_units_of(code_units);
+                auto index = slot_index(last_code_units, code_units.size());
+                if (m_last_code_units[index] == last_code_units && m_code_units[index] == code_units)
+                    return m_strings[index];
                 auto string = make_string();
-                m_strings[m_next_index] = string;
-                m_lengths[m_next_index] = code_units.size();
-                m_next_index = (m_next_index + 1) % m_strings.size();
+                m_strings[index] = string;
+                auto view = m_strings[index].utf16_view();
+                m_code_units[index] = view.has_latin1_storage() ? view.latin1_span() : ReadonlyBytes {};
+                // NB: A string that is not stored at one byte per code unit has no code units here, and is never found.
+                m_last_code_units[index] = last_code_units;
                 return string;
             }
         }
@@ -1608,10 +1615,29 @@ public:
     }
 
 private:
-    Array<Utf16String, 8> m_strings;
-    // NB: A slot that holds no string yet has length 0, which no string looked up here has.
-    Array<size_t, 8> m_lengths {};
-    size_t m_next_index { 0 };
+    static constexpr size_t slot_count_bits = 4;
+    static constexpr size_t slot_count = 1 << slot_count_bits;
+
+    // NB: The strings looked up here are longer than a short string, which is at least a word.
+    static u64 last_code_units_of(ReadonlyBytes code_units)
+    {
+        static_assert(AK::Detail::MAX_SHORT_STRING_BYTE_COUNT + 1 >= sizeof(u64));
+        u64 last_code_units;
+        __builtin_memcpy(&last_code_units, code_units.data() + code_units.size() - sizeof(u64), sizeof(u64));
+        return last_code_units;
+    }
+
+    static size_t slot_index(u64 last_code_units, size_t length)
+    {
+        // NB: The top bits of the product depend on every bit of the word.
+        return ((last_code_units ^ length) * 0x9E3779B97F4A7C15ull) >> (64 - slot_count_bits);
+    }
+
+    Array<Utf16String, slot_count> m_strings;
+    Array<u64, slot_count> m_last_code_units {};
+    // NB: These point into the strings, which keep them alive. A slot that holds no string yet, or one that is not
+    //     stored at one byte per code unit, has no code units, which no string looked up here has.
+    Array<ReadonlyBytes, slot_count> m_code_units {};
 };
 
 // What the scanner of the fragment fast path made of some markup: the operations that build its nodes. The markup
@@ -1646,42 +1672,45 @@ public:
     {
         auto& document = context.document();
         auto registry = look_up_a_custom_element_registry(context);
+        // OPTIMIZATION: What the registry gives each element is found once.
+        auto new_element_registry = DOM::new_element_registry(document, registry);
+        // OPTIMIZATION: Elements with the same attributes share one attribute list, which the document keeps for them.
+        auto* shared_element_data_cache = document.shared_element_data_cache_for_parser();
         GC::RootVector<GC::Ref<DOM::Node>, 32> parents;
         // OPTIMIZATION: Each parent is an element made here, which takes any child and is not connected, and each node is
-        //               new and has no parent, so the node is linked without checking those. Inserting the top-level
-        //               nodes runs the insertion steps for every node.
+        //               new and has no parent or children yet, so the node is linked without checking those, and
+        //               without the steps of linking it that can do nothing for a tree no one has seen. Inserting the
+        //               top-level nodes runs the insertion steps for every node.
         auto append = [&](GC::Ref<DOM::Node> node) {
             if (parents.is_empty())
                 top_level_nodes.append(node);
             else
-                DOM::RustFFI::rust_dom_insert_child(parents.last().ptr(), node.ptr(), nullptr);
+                DOM::RustFFI::rust_dom_append_new_child_for_parser(parents.last().ptr(), node.ptr());
         };
 
         auto& whitespace_strings = newline_then_spaces_strings();
         RecentLongStrings recent_long_strings;
 
-        // OPTIMIZATION: Markup repeats a few tag names, so the element interface for each one is found once.
-        struct KnownTag {
-            decltype(RustFfiHtmlFragmentOperation::tag_name) raw_name;
+        // OPTIMIZATION: Markup repeats a few tag names, so the element interface for each one is found once. The scanner
+        //               numbers the tag names of the fragment, and an element is made from the interface with the
+        //               number of its tag name.
+        ReadonlySpan<size_t> tag_names { m_scan.tag_names, m_scan.tag_name_count };
+        Vector<Optional<DOM::HTMLElementInterface>, 8> tag_interfaces;
+        tag_interfaces.ensure_capacity(tag_names.size());
+        for (auto raw_name : tag_names) {
+            auto local_name = Utf16FlyString::from_raw(raw_name);
+            // NB: The scanner takes no custom element names, which all hold a hyphen. One that it took regardless would
+            //     get its definition looked up.
             Optional<DOM::HTMLElementInterface> interface;
-        };
-        Vector<KnownTag, 8> known_tags;
-        auto create_element = [&](decltype(RustFfiHtmlFragmentOperation::tag_name) raw_name) -> GC::Ref<DOM::Element> {
-            auto index = known_tags.find_first_index_if([&](auto const& known_tag) { return known_tag.raw_name == raw_name; });
-            if (!index.has_value()) {
-                auto local_name = Utf16FlyString::from_raw(raw_name);
-                // NB: The scanner takes no custom element names, which all hold a hyphen. One that it took regardless
-                //     would get its definition looked up.
-                Optional<DOM::HTMLElementInterface> interface;
-                if (!local_name.view().contains('-'))
-                    interface = DOM::html_element_interface_for(local_name);
-                index = known_tags.size();
-                known_tags.append({ raw_name, move(interface) });
-            }
-            auto const& interface = known_tags[*index].interface;
+            if (!local_name.view().contains('-'))
+                interface = DOM::html_element_interface_for(local_name);
+            tag_interfaces.unchecked_append(move(interface));
+        }
+        auto create_element = [&](u8 tag_slot) -> GC::Ref<DOM::Element> {
+            auto const& interface = tag_interfaces[tag_slot];
             if (!interface.has_value())
-                return MUST(DOM::create_element(document, Utf16FlyString::from_raw(raw_name), Namespace::HTML, {}, {}, false, registry));
-            return DOM::create_uncustomized_html_element(document, *interface, registry);
+                return MUST(DOM::create_element(document, Utf16FlyString::from_raw(tag_names[tag_slot]), Namespace::HTML, {}, {}, false, registry));
+            return DOM::create_uncustomized_html_element(document, *interface, new_element_registry);
         };
         // OPTIMIZATION: Markup repeats a few attribute names too, so the qualified name of each one is found once.
         struct KnownAttributeName {
@@ -1691,17 +1720,24 @@ public:
             DOM::QualifiedName qualified_name;
         };
         Vector<KnownAttributeName, 8> known_attribute_names;
-        auto qualified_attribute_name = [&](RustFfiHtmlFragmentAttribute const& attribute) -> DOM::QualifiedName {
+        Vector<DOM::QualifiedName, 4> unknown_attribute_names;
+        // NB: The parts of the name given back live until unknown_attribute_names is cleared.
+        auto qualified_attribute_name = [&](RustFfiHtmlFragmentAttribute const& attribute) -> DOM::QualifiedName::Impl* {
             for (auto const& known : known_attribute_names) {
                 if (attribute.known_name != 0 ? known.known_name == attribute.known_name : (known.known_name == 0 && names_are_equal(known.name_start, known.name_length, attribute.name_start, attribute.name_length)))
-                    return known.qualified_name;
+                    return const_cast<DOM::QualifiedName::Impl*>(known.qualified_name.identity());
             }
             DOM::QualifiedName qualified_name { attribute_name(attribute), {}, {} };
+            auto* parts = const_cast<DOM::QualifiedName::Impl*>(qualified_name.identity());
             // NB: Markup with more names than this is rare, and its other names are found for each attribute.
             if (known_attribute_names.size() < 16)
-                known_attribute_names.append({ attribute.known_name, attribute.name_start, attribute.name_length, qualified_name });
-            return qualified_name;
+                known_attribute_names.append({ attribute.known_name, attribute.name_start, attribute.name_length, move(qualified_name) });
+            else
+                unknown_attribute_names.append(move(qualified_name));
+            return parts;
         };
+        Vector<DOM::QualifiedName::Impl*, 8> attribute_names;
+        Vector<size_t, 8> attribute_values;
 
         ReadonlySpan<RustFfiHtmlFragmentOperation> operations { m_scan.operations, m_scan.operation_count };
         ReadonlySpan<RustFfiHtmlFragmentAttribute> attributes { m_scan.attributes, m_scan.attribute_count };
@@ -1709,27 +1745,37 @@ public:
             switch (operation.kind) {
             case RustFfiHtmlFragmentOperationKind::OpenElement:
             case RustFfiHtmlFragmentOperationKind::AppendVoidElement: {
-                auto element = create_element(operation.tag_name);
+                auto element = create_element(operation.tag_slot);
                 if (operation.length > 0) {
                     // OPTIMIZATION: An input element leaves the steps for its checked and value attributes to the reset
                     //               algorithm, which runs below. The scanner only takes the Text and Checkbox states.
                     auto* input_element = as_if<HTMLInputElement>(*element);
                     if (input_element)
                         input_element->set_parser_is_appending_attributes(HTMLInputElement::ParserIsAppendingAttributes::Yes);
-                    element->ensure_attribute_capacity(operation.length);
+                    attribute_names.clear_with_capacity();
+                    attribute_values.clear_with_capacity();
                     for (auto const& attribute : attributes.slice(operation.start, operation.length)) {
                         auto is_ascii = attribute.value_is_ascii ? IsKnownToBeASCII::Yes : IsKnownToBeASCII::No;
                         auto value = with_code_units(attribute.value_start, attribute.value_length, [&](auto code_units) {
                             return recent_long_strings.find_or_make(code_units, [&] { return utf16_string_from_span(code_units, is_ascii); });
                         });
-                        element->append_attribute(qualified_attribute_name(attribute), move(value));
+                        attribute_names.append(qualified_attribute_name(attribute));
+                        attribute_values.append(move(value).into_raw());
                     }
+                    // OPTIMIZATION: The element is new and has no parent yet, and no script runs until it is inserted,
+                    //               so the steps for the change that can do nothing for it are left out. All of its
+                    //               attributes are appended in one call, which makes its list with room for them at
+                    //               once. The names are held here for the call.
+                    DOM::RustFFI::rust_dom_append_attributes_to_new_element(element.ptr(), attribute_names.data(), attribute_values.data(), attribute_values.size(), shared_element_data_cache);
+                    unknown_attribute_names.clear_with_capacity();
                     if (input_element)
                         input_element->set_parser_is_appending_attributes(HTMLInputElement::ParserIsAppendingAttributes::No);
                 }
                 auto& html_element = as<HTMLElement>(*element);
+                // OPTIMIZATION: The element is new, not connected and not styled, so the reset skips the steps that
+                //               can do nothing for it.
                 if (html_element.is_form_associated_element() && html_element.is_resettable())
-                    DOM::RustFFI::rust_html_run_reset_algorithm(&html_element);
+                    DOM::RustFFI::rust_html_run_reset_algorithm_of_new_element(&html_element);
                 append(element);
                 if (operation.kind == RustFfiHtmlFragmentOperationKind::OpenElement)
                     parents.append(element);
@@ -1739,13 +1785,21 @@ public:
                 parents.take_last();
                 break;
             case RustFfiHtmlFragmentOperationKind::AppendText: {
-                auto is_ascii = operation.is_ascii ? IsKnownToBeASCII::Yes : IsKnownToBeASCII::No;
-                auto data = with_code_units(operation.start, operation.length, [&](auto code_units) -> Utf16String {
-                    if (is_newline_then_spaces(code_units))
-                        return newline_then_spaces_string(whitespace_strings, code_units.size());
-                    return recent_long_strings.find_or_make(code_units, [&] { return utf16_string_from_span(code_units, is_ascii); });
-                });
-                append(DOM::Text::create(document, move(data)));
+                auto data = [&]() -> Utf16String {
+                    // NB: The scanner marks a run of a newline followed by spaces, so the text is not compared with one
+                    //     here.
+                    if (operation.is_newline_then_spaces && operation.length > 1 && operation.length < newline_then_spaces_table_size)
+                        return newline_then_spaces_string(whitespace_strings, operation.length);
+                    auto is_ascii = operation.is_ascii ? IsKnownToBeASCII::Yes : IsKnownToBeASCII::No;
+                    return with_code_units(operation.start, operation.length, [&](auto code_units) {
+                        return recent_long_strings.find_or_make(code_units, [&] { return utf16_string_from_span(code_units, is_ascii); });
+                    });
+                }();
+                // OPTIMIZATION: Text in an element is made and appended to it in one call.
+                if (parents.is_empty())
+                    top_level_nodes.append(DOM::Text::create(document, move(data)));
+                else
+                    DOM::RustFFI::rust_dom_append_new_text_for_parser(parents.last().ptr(), move(data).into_raw());
                 break;
             }
             }
@@ -1937,7 +1991,6 @@ WebIDL::ExceptionOr<GC::Ref<DOM::DocumentFragment>> HTMLParser::parse_html_fragm
     //               tree-builder state, while all output nodes are created for their final document. This avoids
     //               initializing a complete Document for every fragment.
     auto parser = GC::Heap::the().allocate<HTMLParser>(*document, scripting_mode, input, FragmentParser::Yes);
-    parser->initialize(context_document.relevant_settings_object().realm());
     parser->set_allow_declarative_shadow_roots(allow_declarative_shadow_roots);
     parser->m_context_element = context;
 
@@ -2085,13 +2138,13 @@ WebIDL::ExceptionOr<GC::Ref<DOM::DocumentFragment>> HTMLParser::parse_html_fragm
 GC::Ref<HTMLParser> HTMLParser::create_for_scripting(DOM::Document& document)
 {
     auto scripting_mode = document.is_scripting_enabled() ? ParserScriptingMode::Normal : ParserScriptingMode::Disabled;
-    return document.relevant_settings_object().realm().create<HTMLParser>(document, scripting_mode, ScriptCreatedParser::Yes, EncodingConfidence::Irrelevant);
+    return GC::Heap::the().allocate<HTMLParser>(document, scripting_mode, ScriptCreatedParser::Yes, EncodingConfidence::Irrelevant);
 }
 
 GC::Ref<HTMLParser> HTMLParser::create_with_open_input_stream(DOM::Document& document, EncodingConfidence encoding_confidence)
 {
     auto scripting_mode = document.is_scripting_enabled() ? ParserScriptingMode::Normal : ParserScriptingMode::Disabled;
-    return document.relevant_settings_object().realm().create<HTMLParser>(document, scripting_mode, ScriptCreatedParser::No, encoding_confidence);
+    return GC::Heap::the().allocate<HTMLParser>(document, scripting_mode, ScriptCreatedParser::No, encoding_confidence);
 }
 
 GC::Ref<HTMLParser> HTMLParser::create_with_uncertain_encoding(DOM::Document& document, ReadonlyBytes input, Optional<MimeSniff::MimeType> maybe_mime_type)
@@ -2099,21 +2152,21 @@ GC::Ref<HTMLParser> HTMLParser::create_with_uncertain_encoding(DOM::Document& do
     auto scripting_mode = document.is_scripting_enabled() ? ParserScriptingMode::Normal : ParserScriptingMode::Disabled;
 
     if (document.has_encoding())
-        return document.relevant_settings_object().realm().create<HTMLParser>(document, scripting_mode, input, document.encoding().value().to_byte_string(), EncodingConfidence::Certain);
+        return GC::Heap::the().allocate<HTMLParser>(document, scripting_mode, input, document.encoding().value().to_byte_string(), EncodingConfidence::Certain);
 
     auto [encoding, confidence] = run_encoding_sniffing_algorithm(document, input, maybe_mime_type);
     dbgln_if(HTML_PARSER_DEBUG, "The encoding sniffing algorithm returned encoding '{}'", encoding);
-    return document.relevant_settings_object().realm().create<HTMLParser>(document, scripting_mode, input, encoding, confidence);
+    return GC::Heap::the().allocate<HTMLParser>(document, scripting_mode, input, encoding, confidence);
 }
 
 GC::Ref<HTMLParser> HTMLParser::create_from_byte_string(DOM::Document& document, StringView input, ParserScriptingMode scripting_mode, StringView encoding)
 {
-    return document.relevant_settings_object().realm().create<HTMLParser>(document, scripting_mode, input, encoding, EncodingConfidence::Certain);
+    return GC::Heap::the().allocate<HTMLParser>(document, scripting_mode, input, encoding, EncodingConfidence::Certain);
 }
 
 GC::Ref<HTMLParser> HTMLParser::create_for_decoded_string(DOM::Document& document, Utf16View input, ParserScriptingMode scripting_mode, Utf16View encoding)
 {
-    return document.relevant_settings_object().realm().create<HTMLParser>(document, scripting_mode, input, encoding, EncodingConfidence::Irrelevant);
+    return GC::Heap::the().allocate<HTMLParser>(document, scripting_mode, input, encoding, EncodingConfidence::Irrelevant);
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm

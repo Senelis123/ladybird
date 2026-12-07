@@ -14,8 +14,6 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Runtime/Date.h>
-#include <LibJS/Runtime/Promise.h>
 #include <LibMedia/MediaSupport.h>
 #include <LibMedia/PlaybackDebugInfo.h>
 #include <LibMedia/Sinks/AudioOutputFactory.h>
@@ -61,6 +59,7 @@
 #include <LibWeb/HTML/VideoTrack.h>
 #include <LibWeb/HTML/VideoTrackList.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Layout/Node.h>
@@ -80,9 +79,9 @@ namespace Web::HTML {
 
 // NB: The media elements are not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLMediaElement) == 784);
-static_assert(sizeof(HTMLAudioElement) == 784);
-static_assert(sizeof(HTMLSourceElement) == 320);
+static_assert(sizeof(HTMLMediaElement) == 648);
+static_assert(sizeof(HTMLAudioElement) == 648);
+static_assert(sizeof(HTMLSourceElement) == 184);
 #endif
 
 // The tasks that the element queues for its text tracks.
@@ -262,7 +261,7 @@ struct HTMLMediaElement::RemoteFetchData {
 
 static HighResolutionTime::DOMHighResTimeStamp event_time_stamp_for_element(HTMLElement& element)
 {
-    return HighResolutionTime::current_high_resolution_time(relevant_global_object(element));
+    return HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element));
 }
 
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
@@ -677,7 +676,7 @@ bool HTMLMediaElement::rust_media_step(DOM::Node* node, DOM::RustFFI::MediaStep 
         return self.fetch_source_candidate();
     case Step::FireErrorAtSourceCandidate: {
         auto& candidate = *self.m_media_core.source_candidate;
-        candidate.dispatch_event(DOM::Event::create(HTML::relevant_global_object(candidate), HTML::EventNames::error));
+        candidate.dispatch_event(DOM::Event::create(HTML::relevant_settings_object(candidate), HTML::EventNames::error));
         return false;
     }
     case Step::TimeMarchesOn:
@@ -740,7 +739,7 @@ bool HTMLMediaElement::rust_media_step(DOM::Node* node, DOM::RustFFI::MediaStep 
     }
     case Step::FirePauseAndRejectPendingPlayPromisesForEndedPlayback: {
         auto promises = self.take_pending_play_promises();
-        self.dispatch_event(DOM::Event::create(HTML::relevant_global_object(self), HTML::EventNames::pause));
+        self.dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::pause));
         self.reject_pending_play_promises<WebIDL::AbortError>(promises, "Media playback has ended"_utf16);
         return false;
     }
@@ -751,7 +750,7 @@ bool HTMLMediaElement::rust_media_step(DOM::Node* node, DOM::RustFFI::MediaStep 
         self.set_error(nullptr);
         return false;
     case Step::FireChangeAtTextTracks:
-        self.m_text_tracks->event_target()->dispatch_event(DOM::Event::create(HTML::relevant_global_object(self), HTML::EventNames::change));
+        self.m_text_tracks->event_target()->dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::change));
         return false;
     case Step::FireEvent:
         self.dispatch_event(create_event_for_element(self, event_name_of_media_task(static_cast<DOM::RustFFI::MediaTask>(argument))));
@@ -936,7 +935,7 @@ void HTMLMediaElement::rust_queue_media_element_task(DOM::Node* node, DOM::RustF
             self.dispatch_time_update_event();
 
             // 2. Fire an event named pause at the element.
-            self.dispatch_event(DOM::Event::create(HTML::relevant_global_object(self), HTML::EventNames::pause));
+            self.dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::pause));
 
             // 3. Reject pending play promises with promises and an "AbortError" DOMException.
             self.reject_pending_play_promises<WebIDL::AbortError>(promises, "Media playback was paused"_utf16);
@@ -951,7 +950,7 @@ void HTMLMediaElement::rust_queue_media_element_task(DOM::Node* node, DOM::RustF
             self.set_official_playback_position(starting_position);
 
             // 1. Fire an event named playing at the element.
-            self.dispatch_event(DOM::Event::create(HTML::relevant_global_object(self), HTML::EventNames::playing));
+            self.dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::playing));
 
             // 2. Resolve pending play promises with promises.
             self.resolve_pending_play_promises(promises);
@@ -986,7 +985,7 @@ void HTMLMediaElement::rust_queue_media_element_task(DOM::Node* node, DOM::RustF
         return;
     default:
         self.queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(task), [](auto task, HTMLMediaElement& self) {
-            self.dispatch_event(DOM::Event::create(HTML::relevant_global_object(self), event_name_of_media_task(task)));
+            self.dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), event_name_of_media_task(task)));
         }));
         return;
     }
@@ -1497,7 +1496,7 @@ void HTMLMediaElement::update_download_suspension()
         if (!self.m_remote_fetch_data || self.m_remote_fetch_data->id != fetch_data_id || !self.m_remote_fetch_data->download_is_suspended)
             return;
         self.set_network_state(NetworkState::Idle);
-        self.dispatch_event(DOM::Event::create(HTML::relevant_global_object(self), HTML::EventNames::suspend));
+        self.dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::suspend));
     }),
         Task::Retention::KeptUntilRunnable);
 
@@ -1531,8 +1530,6 @@ void HTMLMediaElement::load_remote_resource(ByteRange const& byte_range)
 
 void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range, u32 fetch_generation)
 {
-    auto& realm = HTML::relevant_realm(*this);
-
     auto const& url_record = m_remote_fetch_data->url_record;
 
     if (!m_playback_manager)
@@ -1594,7 +1591,8 @@ void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range
         response = response->unsafe_response();
 
         // 1. Let global be the media element's node document's relevant global object.
-        auto& global = HTML::relevant_realm(*self).global_object();
+        // NB: The task destination of a read is the relevant settings object of global.
+        auto& global_settings_object = HTML::relevant_settings_object(*self);
 
         if (auto accept_ranges = response->header_list()->extract_header_list_values("Accept-Ranges"sv); accept_ranges.template has<Vector<ByteString>>())
             fetch_data->accepts_byte_ranges = accept_ranges.template get<Vector<ByteString>>().contains([](auto const& units) { return units == "bytes"sv; });
@@ -1663,7 +1661,7 @@ void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range
         // 5. Otherwise, incrementally read response's body given updateMedia, processEndOfMedia, an empty algorithm, and global.
 
         // AD-HOC: We need to pass a non-empty error algorithm in order to invoke the requisite steps.
-        auto process_body_error = GC::create_function(self->heap(), GC::captures(GC::Weak(self), fetch_generation), [](auto& weak_self, auto& fetch_generation, JS::Value) {
+        auto process_body_error = GC::create_function(self->heap(), GC::captures(GC::Weak(self), fetch_generation), [](auto& weak_self, auto& fetch_generation, Streams::StreamError) {
             if (!weak_self)
                 return;
             if (fetch_generation != weak_self->m_current_fetch_generation)
@@ -1679,10 +1677,10 @@ void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range
             return;
         }
 
-        response->body()->incrementally_read(HTML::relevant_realm(*self), update_media, process_end_of_media, process_body_error, GC::Ref { global });
+        response->body()->incrementally_read(HTML::relevant_settings_object(*self), update_media, process_end_of_media, process_body_error, GC::Ref { global_settings_object });
     });
 
-    m_remote_fetch_data->fetch_controller = Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    m_remote_fetch_data->fetch_controller = Fetch::Fetching::fetch(HTML::relevant_settings_object(*this), request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
@@ -2264,7 +2262,7 @@ void HTMLMediaElement::on_audio_track_added(Media::Track const& track)
         audio_track->set_enabled(true);
 
     // 7. Fire an event named addtrack at this AudioTrackList object, using TrackEvent, with the track attribute initialized to the new AudioTrack object.
-    auto event = create_track_event(relevant_realm(*this), EventNames::addtrack, audio_track);
+    auto event = create_track_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)), EventNames::addtrack, audio_track);
     m_audio_tracks->event_target()->dispatch_event(event);
 }
 
@@ -2302,7 +2300,7 @@ void HTMLMediaElement::on_video_track_added(Media::Track const& track)
         video_track->set_selected(true);
 
     // 7. Fire an event named addtrack at this VideoTrackList object, using TrackEvent, with the track attribute initialized to the new VideoTrack object.
-    auto event = create_track_event(relevant_realm(*this), HTML::EventNames::addtrack, video_track);
+    auto event = create_track_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)), HTML::EventNames::addtrack, video_track);
     m_video_tracks->event_target()->dispatch_event(event);
 }
 
@@ -2324,7 +2322,7 @@ void HTMLMediaElement::on_media_stream_track_added(Media::Track const& track, Ut
         //     manager's preferred track is not asked about, as a stream's tracks can leave before they are added.
         if (m_video_tracks->selected_index() == -1)
             video_track->set_selected(true);
-        m_video_tracks->event_target()->dispatch_event(create_track_event(relevant_realm(*this), EventNames::addtrack, video_track));
+        m_video_tracks->event_target()->dispatch_event(create_track_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)), EventNames::addtrack, video_track));
         update_media_stream_ready_state();
         return;
     }
@@ -2335,7 +2333,7 @@ void HTMLMediaElement::on_media_stream_track_added(Media::Track const& track, Ut
     m_audio_tracks->add_track(audio_track);
     audio_track->set_enabled(true);
 
-    m_audio_tracks->event_target()->dispatch_event(create_track_event(relevant_realm(*this), EventNames::addtrack, audio_track));
+    m_audio_tracks->event_target()->dispatch_event(create_track_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)), EventNames::addtrack, audio_track));
     update_media_stream_ready_state();
 }
 
@@ -2410,7 +2408,7 @@ void HTMLMediaElement::on_media_stream_track_removed(u64 track_identifier)
             // 2. Fire an event named removetrack at the media element's aforementioned AudioTrackList or VideoTrackList
             //    object, using TrackEvent, with the track attribute initialized to the AudioTrack or VideoTrack object
             //    representing the track.
-            self.m_video_tracks->event_target()->dispatch_event(create_track_event(relevant_realm(self), EventNames::removetrack, GC::Ref { *video_track }));
+            self.m_video_tracks->event_target()->dispatch_event(create_track_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self)), EventNames::removetrack, GC::Ref { *video_track }));
 
             // NB: Like other browsers, the element goes on to show another of the stream's video tracks, rather than
             //     none.
@@ -2430,7 +2428,7 @@ void HTMLMediaElement::on_media_stream_track_removed(u64 track_identifier)
             return;
         }
         self.remove_audio_track(*audio_track);
-        self.m_audio_tracks->event_target()->dispatch_event(create_track_event(relevant_realm(self), EventNames::removetrack, GC::Ref { *audio_track }));
+        self.m_audio_tracks->event_target()->dispatch_event(create_track_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self)), EventNames::removetrack, GC::Ref { *audio_track }));
     }),
         Task::Retention::KeptUntilRunnable);
 }
@@ -2997,7 +2995,7 @@ void web_html_media_element_queue_text_track_event_task(HTMLMediaElement& elemen
         GC::Ref track = *static_cast<TextTrack*>(other);
         element.queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(task, event_target, track), [](auto& task, auto& target, auto& track, HTMLMediaElement& self) {
             auto const& name = task == TextTrackEventTask::AddTrack ? HTML::EventNames::addtrack : HTML::EventNames::removetrack;
-            target->dispatch_event(create_track_event(HTML::relevant_realm(self), name, track));
+            target->dispatch_event(create_track_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self)), name, track));
         }));
         return;
     }
@@ -3005,9 +3003,9 @@ void web_html_media_element_queue_text_track_event_task(HTMLMediaElement& elemen
     element.queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(task, event_target, track_element), [](auto& task, auto& target, auto& track_element, HTMLMediaElement& self) {
         auto const& name = task == TextTrackEventTask::Enter ? HTML::EventNames::enter : task == TextTrackEventTask::Exit ? HTML::EventNames::exit
                                                                                                                           : HTML::EventNames::cuechange;
-        target->dispatch_event(DOM::Event::create(HTML::relevant_global_object(self), name));
+        target->dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), name));
         if (track_element)
-            track_element->dispatch_event(DOM::Event::create(HTML::relevant_global_object(self), HTML::EventNames::cuechange));
+            track_element->dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::cuechange));
     }));
 }
 

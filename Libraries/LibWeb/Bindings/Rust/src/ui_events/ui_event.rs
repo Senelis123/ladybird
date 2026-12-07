@@ -26,25 +26,25 @@ mod members {
     use core::ptr::NonNull;
 
     use ak::Utf16String;
-    use libjs_rust::api::{Gc, Object};
     use libweb_rust::dom::bindings::{self as dom_bindings, EventBoolean};
 
     use super::UIEventInit;
-    use crate::bindings::conversions::{CppInterface, window_proxy_cell};
+    use crate::bindings::conversions::{CppInterface, window_proxy_cell, window_proxy_object};
     use crate::bindings::dom_event::DomEvent;
+    use crate::bindings::event_target::current_high_resolution_time;
     use crate::bindings::interface::ConstructedCppCell;
     use crate::bindings::{CallContext, WebIdlResult};
 
     unsafe extern "C" {
         #[allow(clippy::too_many_arguments, reason = "the members of the dictionary pass one by one")]
         fn web_ui_events_ui_event_create_for_constructor(
-            realm: *mut c_void,
             r#type: usize,
             bubbles: bool,
             cancelable: bool,
             composed: bool,
             view: *mut c_void,
             detail: i32,
+            time_stamp: f64,
         ) -> *mut c_void;
         fn web_ui_events_ui_event_view(event: *mut c_void) -> *mut c_void;
         fn web_ui_events_ui_event_which(event: *mut c_void) -> u32;
@@ -70,9 +70,8 @@ mod members {
         // NB: C++ keeps the view, and the bindings convert it to the WindowProxy of the realm of the call.
         // SAFETY: The event is a live UIEvent.
         let view = unsafe { web_ui_events_ui_event_view(event(this).as_ptr()) };
-        // SAFETY: C++ returns the live object of the WindowProxy of the event, or null.
-        Ok(NonNull::new(view.cast::<Object>())
-            .map(|object| unsafe { CppInterface::from_wrapper(Gc::from_non_null(object)) }))
+        // SAFETY: C++ returns the live WindowProxy of the event, or null.
+        Ok(unsafe { window_proxy_object(view) })
     }
 
     /// https://w3c.github.io/uievents/#dom-uievent-detail
@@ -133,17 +132,18 @@ mod members {
         //    eventInitDict.
         // 2. Initialize event’s type attribute to type.
         // 3. Return event.
-        // NB: C++ runs the steps, in the current realm.
-        // SAFETY: The realm and the view are live, and the call borrows the type.
+        // NB: C++ runs the steps, given the current high resolution time of the current realm.
+        let time_stamp = current_high_resolution_time(cx.realm());
+        // SAFETY: The view is live, and the call borrows the type.
         let event = unsafe {
             web_ui_events_ui_event_create_for_constructor(
-                cx.realm().as_ptr().cast(),
                 r#type.raw_identity(),
                 event_init_dict.parent.bubbles,
                 event_init_dict.parent.cancelable,
                 event_init_dict.parent.composed,
                 event_init_dict.view.map_or(core::ptr::null_mut(), window_proxy_cell),
                 event_init_dict.detail,
+                time_stamp,
             )
         };
         Ok(ConstructedCppCell(

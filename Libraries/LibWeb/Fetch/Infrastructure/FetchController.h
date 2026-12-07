@@ -17,8 +17,6 @@
 #include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
@@ -45,13 +43,14 @@ public:
     [[nodiscard]] WeakPtr<FetchControllerRegistry> const& registry() const { return m_registry; }
     [[nodiscard]] FetchControlBlock& control_block() const { return *m_control_block; }
 
-    void set_report_timing_steps(GC::Ref<GC::Function<void(JS::Object&)>> report_timing_steps);
+    // NB: The report timing steps are given the relevant settings object of the global object.
+    void set_report_timing_steps(GC::Ref<GC::Function<void(HTML::EnvironmentSettingsObject&)>> report_timing_steps);
 
     [[nodiscard]] State state() const { return m_control_block->state(); }
     [[nodiscard]] RefPtr<FetchTimingInfo> full_timing_info() const { return m_control_block->full_timing_info(); }
 
     [[nodiscard]] bool has_report_timing_steps() const { return m_report_timing_steps != nullptr; }
-    void report_timing(JS::Object&) const;
+    void report_timing(HTML::EnvironmentSettingsObject&) const;
 
     void resolve_network_interception(Engine::ContinuationId, Engine::NetworkDecision);
 
@@ -63,7 +62,7 @@ public:
     // https://fetch.spec.whatwg.org/#fetch-controller-abort
     // NB: Aborts the controller without an error. The Rust bindings run the steps, given the realm to create the
     //     fallback error in.
-    void abort(JS::Realm&);
+    void abort(HTML::EnvironmentSettingsObject&);
     // Step 1 of aborting the controller, for the Rust bindings.
     void set_state_to_aborted();
     Optional<HTML::IPCSerializationRecord> const& serialized_abort_reason() const { return m_serialized_abort_reason; }
@@ -79,13 +78,16 @@ public:
     // The request the controller's fetch params were created with.
     [[nodiscard]] NonnullRefPtr<Request> request() const;
 
-    // The realm that started the fetch.
+    // The realm that started the fetch, which the response's body streams are created in. It may be that of another
+    // world than the main one, which a settings object does not tell apart.
     void set_realm(JS::Realm& realm) { m_realm = realm; }
     [[nodiscard]] JS::Realm& realm() const
     {
         VERIFY(m_realm);
         return *m_realm;
     }
+    // The settings object of the principal realm of the realm that started the fetch.
+    [[nodiscard]] HTML::EnvironmentSettingsObject& settings_object() const;
 
     // AD-HOC: Whether the preload whose response the fetch consumes reports its own timing to Resource Timing.
     [[nodiscard]] bool preload_reports_timing() const { return m_preload_reports_timing; }
@@ -149,7 +151,7 @@ private:
     // https://fetch.spec.whatwg.org/#fetch-controller-report-timing-steps
     // report timing steps (default null)
     //    Null or an algorithm accepting a global object.
-    GC::Ptr<GC::Function<void(JS::Object&)>> m_report_timing_steps;
+    GC::Ptr<GC::Function<void(HTML::EnvironmentSettingsObject&)>> m_report_timing_steps;
 
     struct AwaitedEndOfBody {
         Engine::DeliveryId delivery_id;

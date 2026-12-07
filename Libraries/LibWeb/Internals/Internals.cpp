@@ -29,17 +29,8 @@
 #include <LibGfx/Cursor.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/ArrayBuffer.h>
 #include <LibJS/Runtime/Date.h>
-#include <LibJS/Runtime/Environment.h>
-#include <LibJS/Runtime/Error.h>
-#include <LibJS/Runtime/Intrinsics.h>
-#include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/VM.h>
-#include <LibJS/Runtime/ValueInlines.h>
 #include <LibMedia/Demuxer.h>
 #include <LibMedia/DemuxerRegistry.h>
 #include <LibMedia/IncrementallyPopulatedStream.h>
@@ -47,6 +38,7 @@
 #include <LibMediaCodecs/CodedFrame.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Animations/RecordHandles.h>
+#include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/Internals.h>
 #include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
@@ -138,6 +130,7 @@
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/StyleValueRustFFI.h>
 #include <LibWeb/WebDriver/Actions.h>
+#include <LibWeb/WebDriver/ElementReference.h>
 #include <LibWeb/WebDriver/InputState.h>
 #include <LibWeb/WebDriver/JSON.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
@@ -208,6 +201,26 @@ void Internals::visit_edges(GC::Cell::Visitor& visitor)
     if (m_devtools_object_table.has_value())
         m_devtools_object_table->visit_edges(visitor);
     m_devtools_logged_objects.visit_edges(visitor);
+    for (auto& it : m_world_realm_execution_contexts)
+        it.value->visit_edges(visitor);
+}
+
+JS::ExecutionContext& Internals::world_realm_execution_context(Utf16String const& world_name)
+{
+    if (auto it = m_world_realm_execution_contexts.find(world_name); it != m_world_realm_execution_contexts.end())
+        return *it->value;
+
+    auto& window = this->window();
+    auto& principal_realm = window.principal_realm();
+    auto wrapper_world = heap().allocate<Bindings::WrapperWorld>(Bindings::WrapperWorld::Type::Extension);
+    auto execution_context = Bindings::create_a_new_javascript_realm(HTML::principal_realm_settings_object(principal_realm).agent_cluster_cross_origin_isolation_mode(), window, window.browsing_context(), wrapper_world);
+    auto& realm = *execution_context->realm();
+    realm.set_host_defined(realm.heap().allocate<Bindings::HostDefined>(*wrapper_world, principal_realm));
+    Bindings::cache_global_object_wrapper(realm);
+    MUST(Bindings::initialize_window_web_interfaces(window, realm));
+    auto& realm_execution_context = *execution_context;
+    m_world_realm_execution_contexts.set(world_name, move(execution_context));
+    return realm_execution_context;
 }
 
 void Internals::signal_test_is_done(Utf16String const& text)
@@ -358,18 +371,17 @@ void Internals::send_mismatched_visual_context_tree_update_to_compositor()
 // https://web-platform-tests.org/writing-tests/reftests.html#components-of-a-reftest
 WebIDL::ExceptionOr<void> Internals::load_reference_test_metadata()
 {
-    auto& vm = window().principal_realm().vm();
     auto& page = this->page();
 
     auto local_root = local_root_of(window());
     auto document = local_root ? local_root->active_document() : nullptr;
     if (!document)
-        return vm.throw_completion<JS::InternalError>("No active document available"_utf16);
+        return WebIDL::OperationError::create("No active document available"_utf16);
 
     JsonObject metadata;
 
     // Collect all <link rel="match"> and <link rel="mismatch"> references.
-    auto collect_references = [&vm, &document](StringView type) -> WebIDL::ExceptionOr<JsonArray> {
+    auto collect_references = [&document](StringView type) -> WebIDL::ExceptionOr<JsonArray> {
         JsonArray references;
         auto reference_nodes = TRY(document->query_selector_all(Utf16String::formatted("link[rel={}]", type)));
         for (size_t i = 0; i < reference_nodes->length(); ++i) {
@@ -377,7 +389,7 @@ WebIDL::ExceptionOr<void> Internals::load_reference_test_metadata()
             auto href = as<DOM::Element>(reference_node)->get_attribute_value(HTML::AttributeNames::href);
             auto url = document->encoding_parse_url(href);
             if (!url.has_value())
-                return vm.throw_completion<JS::InternalError>(Utf16String::formatted("Failed to construct URL for '{}'", href));
+                return WebIDL::OperationError::create(Utf16String::formatted("Failed to construct URL for '{}'", href));
             references.must_append(url->to_string());
         }
         return references;
@@ -447,7 +459,7 @@ static void collect_garbage_from_the_outermost_event_loop_turn(MoveCells move_ce
             collect_garbage_from_the_outermost_event_loop_turn(move_cells, move(promise));
             return;
         }
-        auto& realm = WebIDL::promise_realm(*promise);
+        auto& realm = WebIDL::promise_relevant_settings_object(*promise).realm();
         HTML::TemporaryExecutionContext execution_context { realm };
         auto& heap = realm.vm().heap();
         if (move_cells == MoveCells::Yes)
@@ -462,39 +474,6 @@ static void collect_garbage_from_the_outermost_event_loop_turn(MoveCells move_ce
 WebIDL::UnsignedLongLong Internals::discard_decoded_image_frames()
 {
     return HTML::BitmapDecodedImageData::discard_all_discardable_frames();
-}
-
-WebIDL::ExceptionOr<void> Internals::mark_as_garbage(Utf16String const& variable_name)
-{
-    auto& vm = window().principal_realm().vm();
-    auto variable_name_fly = Utf16FlyString::from_utf16(variable_name.utf16_view());
-
-    // This helper is intentionally limited to real environment bindings. It cannot
-    // find values that the bytecode generator stored only in optimized locals.
-    // In native functions we don't have a lexical environment so get the outer via the execution stack.
-    auto outer_environment = vm.last_execution_context_matching([&](auto* execution_context) {
-        return execution_context->lexical_environment != nullptr;
-    });
-    if (!outer_environment.has_value())
-        return vm.throw_completion<JS::ReferenceError>(JS::ErrorType::UnknownIdentifier, variable_name_fly);
-
-    auto environment = TRY(vm.resolve_binding(variable_name_fly, JS::Strict::No, outer_environment.value()->lexical_environment));
-    if (!environment)
-        return vm.throw_completion<JS::ReferenceError>(JS::ErrorType::UnknownIdentifier, variable_name_fly);
-    auto value = TRY(environment->get_binding_value(vm, variable_name_fly, false));
-
-    if (!JS::can_be_held_weakly(value))
-        return vm.throw_completion<JS::TypeError>(JS::ErrorType::CannotBeHeldWeakly, value);
-
-    TRY(environment->set_mutable_binding(vm, variable_name_fly, JS::js_undefined(), false));
-    (void)TRY(environment->delete_binding(vm, variable_name_fly));
-    vm.heap().uproot_cell(&value.as_cell());
-    // A wrapper's wrappable is a cell of its own, so a stale stack word that points at it could still keep it alive.
-    if (value.is_object()) {
-        if (auto* platform_object = Bindings::as_platform_object(value.as_object()); platform_object && platform_object->wrappable())
-            vm.heap().uproot_cell(platform_object->wrappable().ptr());
-    }
-    return {};
 }
 
 bool Internals::has_completed_initial_paint() const
@@ -532,28 +511,10 @@ WebIDL::ExceptionOr<Utf16String> Internals::set_time_zone(Utf16String const& tim
     auto current_time_zone = Core::TimeZone::current_time_zone();
 
     if (auto result = Core::TimeZone::set_current_time_zone(time_zone); result.is_error())
-        return window().principal_realm().vm().throw_completion<JS::InternalError>(Utf16String::formatted("Could not set time zone: {}", result.error()));
+        return WebIDL::OperationError::create(Utf16String::formatted("Could not set time zone: {}", result.error()));
 
     JS::clear_system_time_zone_cache();
     return current_time_zone;
-}
-
-bool Internals::wrapper_is_preserved(JS::Object& object)
-{
-    auto* platform_object = Bindings::as_platform_object(object);
-    if (!platform_object)
-        return false;
-    return Bindings::wrapper_is_preserved(*platform_object);
-}
-
-bool Internals::has_pending_activity(JS::Object& object, GC::Ptr<DOM::Document> document)
-{
-    auto* target = Bindings::impl_from<DOM::EventTarget>(&object);
-    if (!target)
-        return false;
-    if (document)
-        return document->window() && document->window()->has_pending_activity(*target);
-    return HTML::relevant_window_or_worker_global_scope(object).has_pending_activity(*target);
 }
 
 WebIDL::UnsignedLongLong Internals::message_port_pending_outgoing_message_count(HTML::MessagePort& port)
@@ -589,7 +550,7 @@ bool Internals::message_ports_are_directly_entangled(HTML::MessagePort& first, H
 GC::Ref<XHR::XMLHttpRequest> Internals::create_xml_http_request_for_document(DOM::Document& document)
 {
     VERIFY(document.window());
-    return XHR::XMLHttpRequest::create(document.window()->principal_realm());
+    return XHR::XMLHttpRequest::create(document.window()->relevant_settings_object());
 }
 
 Optional<Painting::HitTestResult> Internals::hit_test(double x, double y)
@@ -802,7 +763,7 @@ void Internals::send_mouse_events_through_ui_process(Vector<Web::MouseEvent> eve
             if (--unhandled_events->count != 0)
                 return;
             HTML::TemporaryExecutionContext execution_context { realm };
-            WebIDL::resolve_promise(realm, promise);
+            WebIDL::resolve_promise(promise);
         }));
     }
 }
@@ -851,8 +812,10 @@ void Internals::perform_actions(Utf16String const& json, GC::Ref<WebIDL::Promise
         return;
     }
     auto& input_state = WebDriver::get_input_state(*window().navigable()->top_level_traversable());
-    WebDriver::ActionsOptions options;
-    options.is_element_origin = [](JsonValue const&) { return false; };
+    WebDriver::ActionsOptions options {
+        .is_element_origin = &WebDriver::represents_a_web_element,
+        .get_element_origin = &WebDriver::get_web_element_origin,
+    };
     auto actions = WebDriver::extract_an_action_sequence(input_state, value.release_value(), options);
     if (actions.is_error()) {
         reject(actions.error().message);
@@ -868,7 +831,53 @@ void Internals::perform_actions(Utf16String const& json, GC::Ref<WebIDL::Promise
             if (response.is_error())
                 WebIDL::reject_promise(promise, Utf16String::from_utf8(response.error().message));
             else
-                WebIDL::resolve_promise(realm, promise);
+                WebIDL::resolve_promise(promise);
+            if (self.m_pending_action_test_result.has_value()) {
+                auto text = self.m_pending_action_test_result.release_value();
+                self.signal_test_is_done(text);
+            }
+        }));
+    if (m_actions_running)
+        m_actions_executor = GC::make_root(executor);
+}
+
+String Internals::web_element_reference(DOM::Element& element)
+{
+    return WebDriver::get_or_create_a_web_element_reference(*window().associated_document().browsing_context(), element);
+}
+
+// https://w3c.github.io/webdriver/#release-actions
+void Internals::release_actions(GC::Ref<WebIDL::Promise> promise)
+{
+    auto& realm = window().principal_realm();
+    if (m_actions_running) {
+        WebIDL::reject_promise(promise, "An action sequence is already running"_utf16);
+        return;
+    }
+    GC::Ref top_level_traversable = *window().navigable()->top_level_traversable();
+    auto& input_state = WebDriver::get_input_state(top_level_traversable);
+
+    // 6. Let undo actions be input state's input cancel list in reverse order.
+    auto undo_actions = input_state.input_cancel_list;
+    undo_actions.reverse();
+
+    // 7. Try to dispatch actions with input state, undo actions, current browsing context, and actions options.
+    WebDriver::ActionsOptions options;
+    options.is_element_origin = [](JsonValue const&) { return false; };
+    m_actions_running = true;
+    auto executor = WebDriver::dispatch_actions(input_state, { move(undo_actions) }, *window().associated_document().browsing_context(), options,
+        GC::create_function(heap(), GC::captures(*this, promise, realm, top_level_traversable), [](auto& self, auto& promise, auto& realm, auto& top_level_traversable, WebDriver::Response response) {
+            HTML::TemporaryExecutionContext context { realm };
+            self.m_actions_running = false;
+            self.m_actions_executor = {};
+
+            // 8. Reset the input state with session and session's current top-level browsing context.
+            WebDriver::reset_input_state(top_level_traversable);
+
+            if (response.is_error())
+                WebIDL::reject_promise(promise, Utf16String::from_utf8(response.error().message));
+            else
+                WebIDL::resolve_promise(promise);
             if (self.m_pending_action_test_result.has_value()) {
                 auto text = self.m_pending_action_test_result.release_value();
                 self.signal_test_is_done(text);
@@ -1059,12 +1068,12 @@ void Internals::wheel(GC::Ref<WebIDL::Promise> promise, double x, double y, doub
         if (&navigable.page() == &page && !navigable.has_been_destroyed())
             navigable.wait_for_wheel_scrolls(scroll_promises);
     }
-    auto& realm = window().principal_realm();
-    auto resolve = GC::create_function(GC::Heap::the(), GC::captures(realm, promise), [](auto& realm, auto& promise) {
-        HTML::TemporaryExecutionContext execution_context { realm };
-        WebIDL::resolve_promise(realm, promise);
+    auto& settings_object = window().relevant_settings_object();
+    auto resolve = GC::create_function(GC::Heap::the(), GC::captures(settings_object, promise), [](auto& settings_object, auto& promise) {
+        HTML::TemporaryExecutionContext execution_context { settings_object };
+        WebIDL::resolve_promise(promise);
     });
-    WebIDL::wait_for_all(realm, scroll_promises, resolve, resolve);
+    WebIDL::wait_for_all(settings_object, scroll_promises, resolve, resolve);
 }
 
 void Internals::wheel(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase phase, Bindings::WheelTicks const& ticks, GC::Ref<WebIDL::Promise> promise)
@@ -1413,20 +1422,20 @@ void Internals::load_url(Utf16String const& url_string)
 }
 
 // Defined in Bindings/Rust/src/internals/internal_animation_timeline.rs.
-extern "C" void* web_internal_animation_timeline_create(JSVM*, DOM::Document*);
+extern "C" void* web_internal_animation_timeline_create(DOM::Document*);
 
 GC::Ref<InternalAnimationTimeline> Internals::create_internal_animation_timeline()
 {
-    auto* cell = web_internal_animation_timeline_create(JS::HostABI::vm_to_abi(JS::VM::the()), &window().associated_document());
+    auto* cell = web_internal_animation_timeline_create(&window().associated_document());
     return static_cast<InternalAnimationTimeline&>(*static_cast<Bindings::RustInterfaceCell*>(cell));
 }
 
 WebIDL::ExceptionOr<void> Internals::simulate_drag_start(double x, double y, Utf16String const& name, Utf16String const& contents)
 {
-    auto contents_utf8 = TRY_OR_THROW_OOM(vm(), contents.utf16_view().to_utf8());
+    auto contents_utf8 = MUST(contents.utf16_view().to_utf8());
 
     Vector<HTML::SelectedFile> files;
-    files.empend(name, TRY_OR_THROW_OOM(vm(), ByteBuffer::copy(contents_utf8.bytes())));
+    files.empend(name, MUST(ByteBuffer::copy(contents_utf8.bytes())));
 
     auto& page = this->page();
 
@@ -1503,13 +1512,6 @@ bool Internals::set_http_memory_cache_enabled(bool enabled)
     return was_enabled;
 }
 
-bool Internals::functions_share_code(JS::Value a, JS::Value b)
-{
-    if (!a.is_function() || !b.is_function())
-        return false;
-    return JS::functions_share_code(vm(), a.as_function(), b.as_function());
-}
-
 bool Internals::compiled_script_cache_contains(Utf16String const& url)
 {
     auto parsed_url = DOMURL::parse(url);
@@ -1566,7 +1568,7 @@ void Internals::simulate_worker_request_server_connection_loss()
 
 WebIDL::ExceptionOr<void> Internals::send_bad_ipc_message_for_testing(Utf16String const& kind)
 {
-    auto kind_utf8 = TRY_OR_THROW_OOM(window().principal_realm().vm(), kind.utf16_view().to_utf8());
+    auto kind_utf8 = MUST(kind.utf16_view().to_utf8());
     if (kind_utf8 != "cookie-request-unknown-page-id"sv)
         return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = Utf16String::formatted("Unknown bad IPC message kind: '{}'", kind) };
 
@@ -1589,13 +1591,13 @@ WebIDL::ExceptionOr<void> Internals::set_content_blockers(Utf16String const& pat
         return IterationDecision::Continue;
     });
     auto patterns = patterns_builder.to_string();
-    auto patterns_utf8 = TRY_OR_THROW_OOM(window().principal_realm().vm(), patterns.utf16_view().to_utf8());
+    auto patterns_utf8 = MUST(patterns.utf16_view().to_utf8());
 
     auto& blocker = ContentBlocker::the();
     auto had_cosmetic_rules = blocker.has_cosmetic_rules();
     auto result = blocker.set_rules_from_bytes(patterns_utf8.bytes());
     if (result.is_error())
-        return window().principal_realm().vm().throw_completion<JS::InternalError>(Utf16String::formatted("Could not set content blockers: {}", result.error()));
+        return WebIDL::OperationError::create(Utf16String::formatted("Could not set content blockers: {}", result.error()));
 
     if (had_cosmetic_rules || blocker.has_cosmetic_rules())
         page().invalidate_user_style();
@@ -1605,14 +1607,14 @@ WebIDL::ExceptionOr<void> Internals::set_content_blockers(Utf16String const& pat
 
 WebIDL::ExceptionOr<void> Internals::set_site_compatibility_data(Utf16String const& source)
 {
-    auto source_utf8 = TRY_OR_THROW_OOM(window().principal_realm().vm(), source.utf16_view().to_utf8());
+    auto source_utf8 = MUST(source.utf16_view().to_utf8());
     auto json = JsonValue::from_string(source_utf8);
     if (json.is_error())
-        return window().principal_realm().vm().throw_completion<JS::InternalError>("Could not parse site compatibility data"_utf16);
+        return WebIDL::OperationError::create("Could not parse site compatibility data"_utf16);
 
     auto data = SiteCompatibilityData::from_json(json.value());
     if (data.is_error())
-        return window().principal_realm().vm().throw_completion<JS::InternalError>(Utf16String::formatted("Could not set site compatibility data: {}", data.error()));
+        return WebIDL::OperationError::create(Utf16String::formatted("Could not set site compatibility data: {}", data.error()));
 
     Web::set_site_compatibility_data(data.release_value());
     page().client().page_did_set_site_compatibility_data_for_testing(json.value());
@@ -1994,7 +1996,7 @@ void Internals::set_https_echo_server_port(u16 const port)
 
 WebIDL::ExceptionOr<void> Internals::set_hsts_policy(Utf16String const& domain, u64 max_age, bool include_sub_domains)
 {
-    auto domain_utf8 = TRY_OR_THROW_OOM(vm(), domain.utf16_view().to_utf8());
+    auto domain_utf8 = MUST(domain.utf16_view().to_utf8());
 
     // NB: Clamp to i64::max so AK::Duration::from_seconds cannot overflow, mirroring the HSTS header parser.
     auto clamped_seconds = AK::min<u64>(max_age, NumericLimits<i64>::max());
@@ -2007,7 +2009,7 @@ WebIDL::ExceptionOr<void> Internals::set_hsts_policy(Utf16String const& domain, 
 
 WebIDL::ExceptionOr<void> Internals::ingest_hsts_header(Utf16String const& url, Utf16String const& header_value)
 {
-    auto url_utf8 = TRY_OR_THROW_OOM(vm(), url.utf16_view().to_utf8());
+    auto url_utf8 = MUST(url.utf16_view().to_utf8());
     auto parsed_url = URL::Parser::basic_parse(url_utf8);
     if (!parsed_url.has_value())
         return {};
@@ -2019,7 +2021,7 @@ WebIDL::ExceptionOr<void> Internals::ingest_hsts_header(Utf16String const& url, 
     if (!parsed_url->host().has_value() || !parsed_url->host()->is_domain())
         return {};
 
-    auto header_value_utf8 = TRY_OR_THROW_OOM(vm(), header_value.utf16_view().to_utf8());
+    auto header_value_utf8 = MUST(header_value.utf16_view().to_utf8());
     auto parsed_policy = HTTP::HSTS::parse_header(header_value_utf8);
     if (!parsed_policy.has_value())
         return {};
@@ -2034,14 +2036,14 @@ GC::Ref<WebIDL::Promise> Internals::is_known_hsts_host(Utf16String const& domain
     auto promise = WebIDL::create_promise_for(window());
     auto domain_utf8 = domain.to_utf8();
     if (ResourceLoader::is_preloaded_hsts_host(domain_utf8)) {
-        WebIDL::resolve_promise(realm, promise, JS::Value(true));
+        WebIDL::resolve_promise_with_boolean(promise, true);
         return promise;
     }
 
     auto network_isolation_key = Fetch::Fetching::determine_the_network_partition_key(window().associated_document().relevant_settings_object());
     ResourceLoader::the().look_up_known_hsts_host(network_isolation_key, domain_utf8, [realm = GC::make_root(realm), promise = GC::make_root(promise)](bool is_known_hsts_host) {
         HTML::TemporaryExecutionContext execution_context { *realm };
-        WebIDL::resolve_promise(*realm, *promise, JS::Value(is_known_hsts_host));
+        WebIDL::resolve_promise_with_boolean(*promise, is_known_hsts_host);
     });
     return promise;
 }
@@ -2619,19 +2621,6 @@ Vector<String> Internals::documents_in_this_process()
     return urls;
 }
 
-bool Internals::is_in_realm_of_destroyed_document(JS::Object& object)
-{
-    // An object in the empty realm, such as the WindowProxy of a navigable that another process hosts, is in the realm
-    // of no document.
-    if (&HTML::relevant_realm(object) == &object.vm().empty_realm())
-        return false;
-
-    auto* window = HTML::window_from_global_object(HTML::relevant_global_object(object));
-    if (!window)
-        return false;
-    return window->associated_document().has_been_destroyed();
-}
-
 void Internals::close_tab_through_ui_process()
 {
     window().associated_document().page().client().close_tab_for_testing();
@@ -2798,10 +2787,10 @@ static GC::Ref<WebIDL::Promise> apply_snapshot_then_resolve(HTML::Window& window
     auto promise = WebIDL::create_promise_for(window);
     if (snapshot.has_value())
         PermissionsAPI::PermissionStore::the().apply_snapshot(snapshot.release_value());
-    HTML::queue_global_task(HTML::Task::Source::Permissions, window.associated_document().relevant_settings_object().global_object(), GC::create_function(window.heap(), GC::captures(window, promise), [](auto& window, auto& promise) {
+    HTML::queue_global_task(HTML::Task::Source::Permissions, window.associated_document().relevant_settings_object(), GC::create_function(window.heap(), GC::captures(window, promise), [](auto& window, auto& promise) {
         auto& realm = window.principal_realm();
         HTML::TemporaryExecutionContext execution_context { realm };
-        WebIDL::resolve_promise(realm, promise);
+        WebIDL::resolve_promise(promise);
     }));
     return promise;
 }
@@ -2931,50 +2920,14 @@ GC::Ref<WebIDL::Promise> Internals::wait_for_media_session_artwork()
     return promise;
 }
 
-struct MediaSessionActionDetails {
-    Optional<double> seek_offset;
-    Optional<double> seek_time;
-    Optional<bool> fast_seek;
-};
-
-// The members of a MediaSessionActionDetails dictionary that the details have, converted as the dictionary converts them.
-static WebIDL::ExceptionOr<MediaSessionActionDetails> media_session_action_details(HTML::Window& window, GC::Ptr<JS::Object> details)
+void Internals::trigger_media_session_action(Bindings::MediaSessionAction action, Bindings::InternalMediaSessionActionDetails const& details)
 {
-    MediaSessionActionDetails converted;
-    if (!details)
-        return converted;
-    auto& vm = window.vm();
-    auto seek_offset = TRY(details->get("seekOffset"_utf16_fly_string));
-    auto seek_time = TRY(details->get("seekTime"_utf16_fly_string));
-    auto fast_seek = TRY(details->get("fastSeek"_utf16_fly_string));
-    if (!fast_seek.is_undefined())
-        converted.fast_seek = fast_seek.to_boolean();
-    auto to_double = [&](JS::Value value, Optional<double>& member) -> WebIDL::ExceptionOr<void> {
-        if (value.is_undefined())
-            return {};
-        auto number = TRY(value.to_double(vm));
-        if (!isfinite(number))
-            return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "MediaSessionActionDetails member is not a finite number"_utf16 };
-        member = number;
-        return {};
-    };
-    TRY(to_double(seek_offset, converted.seek_offset));
-    TRY(to_double(seek_time, converted.seek_time));
-    return converted;
+    window().page().handle_media_session_action(action, details.seek_offset, details.seek_time, details.fast_seek);
 }
 
-WebIDL::ExceptionOr<void> Internals::trigger_media_session_action(Bindings::MediaSessionAction action, GC::Ptr<JS::Object> details)
+void Internals::trigger_now_playing_action_for_testing(Bindings::MediaSessionAction action, Bindings::InternalMediaSessionActionDetails const& details)
 {
-    auto converted = TRY(media_session_action_details(window(), details));
-    window().page().handle_media_session_action(action, converted.seek_offset, converted.seek_time, converted.fast_seek);
-    return {};
-}
-
-WebIDL::ExceptionOr<void> Internals::trigger_now_playing_action_for_testing(Bindings::MediaSessionAction action, GC::Ptr<JS::Object> details)
-{
-    auto converted = TRY(media_session_action_details(window(), details));
-    window().page().client().page_did_trigger_now_playing_action_for_testing(action, converted.seek_offset, converted.seek_time, converted.fast_seek);
-    return {};
+    window().page().client().page_did_trigger_now_playing_action_for_testing(action, details.seek_offset, details.seek_time, details.fast_seek);
 }
 
 static JsonValue media_session_state_report(Optional<Web::MediaSession::MediaSessionState> const& state)
@@ -3508,6 +3461,11 @@ void Internals::force_parallel_layout()
     Layout::RustFFI::render_state_force_parallel_layout(window().associated_document().layout_node_arena().host());
 }
 
+void Internals::verify_reused_layouts()
+{
+    Layout::RustFFI::render_state_verify_reused_layouts(window().associated_document().layout_node_arena().host());
+}
+
 // The bytes of the objects script sees of an animation and of its associated effect, beside their records. Defined in
 // Bindings/Rust/src/animations/animation.rs.
 extern "C" size_t web_animation_object_memory_size(Animations::RustFFI::AnimationCell const*);
@@ -4018,28 +3976,14 @@ void Internals::set_hidden_document_intensive_timer_throttling(double wake_up_in
     window().set_hidden_document_intensive_timer_throttling({}, wake_up_interval, grace_period_once_loaded, grace_period_while_loading);
 }
 
-WebIDL::UnsignedLongLong Internals::active_timer_count(JS::Object& object)
+size_t Internals::active_timer_count(HTML::Window& window)
 {
-    if (auto* window_proxy = HTML::WindowProxy::from_object(object)) {
-        if (auto window = window_proxy->window())
-            return window->active_timer_count({});
-        return 0;
-    }
-    if (auto* window = HTML::window_from_global_object(object))
-        return window->active_timer_count({});
-    return 0;
+    return window.active_timer_count({});
 }
 
-Vector<WebIDL::Long> Internals::active_timer_ids(JS::Object& object)
+Vector<i32> Internals::active_timer_ids(HTML::Window& window)
 {
-    if (auto* window_proxy = HTML::WindowProxy::from_object(object)) {
-        if (auto window = window_proxy->window())
-            return window->active_timer_ids({});
-        return {};
-    }
-    if (auto* window = HTML::window_from_global_object(object))
-        return window->active_timer_ids({});
-    return {};
+    return window.active_timer_ids({});
 }
 
 WebIDL::UnsignedLongLong Internals::task_queue_length()
@@ -4068,7 +4012,7 @@ WebIDL::ExceptionOr<JsonObject> Internals::image_animation_state_for_url(Utf16St
 {
     auto& document = window().associated_document();
     auto parsed_url = document.encoding_parse_url(url);
-    auto url_utf8 = TRY_OR_THROW_OOM(vm(), url.utf16_view().to_utf8());
+    auto url_utf8 = MUST(url.utf16_view().to_utf8());
     if (!parsed_url.has_value())
         return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = Utf16String::formatted("Invalid URL: '{}'", url_utf8) };
 
@@ -4157,10 +4101,10 @@ GC::Ref<Streams::ReadableStream> Internals::create_stream_pulling_from_bytes(Str
         }
         if (remaining.is_empty())
             stream->close();
-        return WebIDL::create_resolved_promise(*realm);
+        return WebIDL::create_resolved_promise_for(HTML::principal_realm_settings_object(*realm));
     });
 
-    stream->set_up_with_byte_reading_support(realm, pull_algorithm);
+    stream->set_up_with_byte_reading_support(pull_algorithm);
     return stream;
 }
 
@@ -4450,6 +4394,53 @@ FlatPtr web_internals_devtools_grip(Internals&, JSValue);
 FlatPtr web_internals_devtools_properties(Internals&, JSValue);
 FlatPtr web_internals_devtools_log(Internals&, JSValue const* arguments, size_t count);
 FlatPtr web_internals_devtools_log_table(Internals&, JSValue table_data);
+JS::ExecutionContext* web_internals_world_realm_execution_context(Internals&, FlatPtr world_name);
+bool web_internals_has_pending_activity(Bindings::Wrappable&, DOM::Document*, Bindings::Wrappable& relevant_global);
+HTML::Window* web_internals_window_of(HTML::WindowProxy*, Bindings::Wrappable*);
+bool web_internals_window_has_destroyed_document(Bindings::Wrappable&);
+u64 web_internals_active_timer_count(Internals&, HTML::Window&);
+size_t web_internals_active_timer_ids(Internals&, HTML::Window&, i32* ids, size_t capacity);
+}
+
+JS::ExecutionContext* web_internals_world_realm_execution_context(Internals& internals, FlatPtr world_name)
+{
+    return &internals.world_realm_execution_context(Utf16String::from_raw(world_name));
+}
+
+bool web_internals_has_pending_activity(Bindings::Wrappable& wrappable, DOM::Document* document, Bindings::Wrappable& relevant_global)
+{
+    auto* target = as_if<DOM::EventTarget>(wrappable);
+    if (!target)
+        return false;
+    if (document)
+        return document->window() && document->window()->has_pending_activity(*target);
+    return HTML::relevant_window_or_worker_global_scope(as<DOM::EventTarget>(relevant_global)).has_pending_activity(*target);
+}
+
+HTML::Window* web_internals_window_of(HTML::WindowProxy* window_proxy, Bindings::Wrappable* wrappable)
+{
+    if (window_proxy)
+        return window_proxy->window().ptr();
+    return wrappable ? as_if<HTML::Window>(*wrappable) : nullptr;
+}
+
+bool web_internals_window_has_destroyed_document(Bindings::Wrappable& global)
+{
+    auto* window = as_if<HTML::Window>(global);
+    return window && window->associated_document().has_been_destroyed();
+}
+
+u64 web_internals_active_timer_count(Internals& internals, HTML::Window& window)
+{
+    return internals.active_timer_count(window);
+}
+
+size_t web_internals_active_timer_ids(Internals& internals, HTML::Window& window, i32* ids, size_t capacity)
+{
+    auto active_timer_ids = internals.active_timer_ids(window);
+    for (size_t index = 0; index < min(capacity, active_timer_ids.size()); ++index)
+        ids[index] = active_timer_ids[index];
+    return active_timer_ids.size();
 }
 
 extern "C" {

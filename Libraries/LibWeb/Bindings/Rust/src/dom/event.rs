@@ -27,8 +27,10 @@ mod members {
     use libweb_rust::dom::bindings::{self as dom_bindings, EventBoolean, EventCell, EventTargetCell};
 
     use super::EventInit;
+    use crate::bindings::conversions::window_proxy_in_realm;
     use crate::bindings::dom_event::DomEvent;
     use crate::bindings::dom_node::wrap_wrappable;
+    use crate::bindings::event_target::current_high_resolution_time;
     use crate::bindings::interface::ConstructedCppCell;
     use crate::bindings::{CallContext, WebIdlResult};
 
@@ -43,7 +45,7 @@ mod members {
         SetReturnValue = 4,
     }
 
-    /// The values of an event that web_dom_event_window_value() converts a Window to a JS value for.
+    /// The values of an event that web_dom_event_window_proxy() finds the WindowProxy of a Window for.
     #[derive(Clone, Copy)]
     #[repr(u8)]
     enum EventWindowValue {
@@ -53,16 +55,16 @@ mod members {
 
     unsafe extern "C" {
         fn web_dom_event_create_for_constructor(
-            realm: *mut c_void,
             r#type: usize,
             bubbles: bool,
             cancelable: bool,
             composed: bool,
+            time_stamp: f64,
         ) -> *mut c_void;
         fn web_dom_event_type(event: *mut c_void) -> usize;
         fn web_dom_event_time_stamp(event: *mut c_void) -> f64;
         fn web_dom_event_steps(event: *mut c_void, which: EventSteps, value: bool);
-        fn web_dom_event_window_value(window: *mut c_void, realm: *mut c_void, which: EventWindowValue) -> *mut c_void;
+        fn web_dom_event_window_proxy(window: *mut c_void, which: EventWindowValue) -> *mut c_void;
         fn web_dom_event_init_event(event: *mut c_void, r#type: usize, bubbles: bool, cancelable: bool);
     }
 
@@ -77,7 +79,8 @@ mod members {
     }
 
     /// An event target as the bindings of Event convert it to a JS value in the realm of the call context: a Window
-    /// as the WindowProxy of its browsing context, which C++ finds.
+    /// as the WindowProxy of its browsing context, which C++ finds, and every other event target, a Window without a
+    /// WindowProxy among them, as its wrapper.
     ///
     /// # Safety
     ///
@@ -89,12 +92,13 @@ mod members {
     ) -> Gc<Object> {
         // SAFETY: Guaranteed by the caller, and the bindings run on the main thread.
         if unsafe { dom_bindings::event_target_is_window(target.as_ref()) } {
-            // SAFETY: The Window and the realm are live.
-            let object =
-                unsafe { web_dom_event_window_value(target.as_ptr().cast(), cx.realm().as_ptr().cast(), which) };
-            let object = NonNull::new(object.cast::<Object>()).expect("a Window has a JS value");
-            // SAFETY: LibWeb returns a live object.
-            return unsafe { Gc::from_non_null(object) };
+            // SAFETY: The Window is live, and LibWeb returns a live WindowProxy or null, which the object that scripts of
+            //         the realm of the call see for it stands for.
+            if let Some(window_proxy) =
+                unsafe { window_proxy_in_realm(cx, web_dom_event_window_proxy(target.as_ptr().cast(), which)) }
+            {
+                return window_proxy.wrapper();
+            }
         }
         // SAFETY: An event target is a live Bindings::GCAllocatedWrappable.
         unsafe { wrap_wrappable(cx, target.cast()) }
@@ -251,15 +255,16 @@ mod members {
         //    eventInitDict.
         // 2. Initialize event’s type attribute to type.
         // 3. Return event.
-        // NB: C++ runs the steps, in the current realm.
-        // SAFETY: The realm is live, and the call borrows the type.
+        // NB: C++ runs the steps, given the current high resolution time of the current realm.
+        let time_stamp = current_high_resolution_time(cx.realm());
+        // SAFETY: The call borrows the type.
         let event = unsafe {
             web_dom_event_create_for_constructor(
-                cx.realm().as_ptr().cast(),
                 r#type.raw_identity(),
                 event_init_dict.bubbles,
                 event_init_dict.cancelable,
                 event_init_dict.composed,
+                time_stamp,
             )
         };
         Ok(ConstructedCppCell(

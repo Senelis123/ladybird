@@ -83,17 +83,13 @@ protected:
     Utf16FlyString m_message;
 };
 
-#define __ENUMERATE(ErrorName)                                                      \
-    class ErrorName final {                                                         \
-    public:                                                                         \
-        static GC::Ref<DOMException> create(Utf16String const& message)             \
-        {                                                                           \
-            return DOMException::create(#ErrorName##_utf16_fly_string, message);    \
-        }                                                                           \
-        static GC::Ref<DOMException> create(JS::Realm&, Utf16String const& message) \
-        {                                                                           \
-            return DOMException::create(#ErrorName##_utf16_fly_string, message);    \
-        }                                                                           \
+#define __ENUMERATE(ErrorName)                                                   \
+    class ErrorName final {                                                      \
+    public:                                                                      \
+        static GC::Ref<DOMException> create(Utf16String const& message)          \
+        {                                                                        \
+            return DOMException::create(#ErrorName##_utf16_fly_string, message); \
+        }                                                                        \
     };
 ENUMERATE_DOM_EXCEPTION_ERROR_NAMES
 #undef __ENUMERATE
@@ -103,12 +99,6 @@ ENUMERATE_DOM_EXCEPTION_ERROR_NAMES
 namespace Web {
 
 WEB_API JS::Completion throw_completion(JS::Realm&, GC::Ref<WebIDL::DOMException> exception);
-
-}
-
-namespace Web::Bindings {
-
-WEB_API WebIDL::DOMException* dom_exception_from_object(JS::Object&);
 
 }
 

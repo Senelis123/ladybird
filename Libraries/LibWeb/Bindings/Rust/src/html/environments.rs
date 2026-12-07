@@ -12,14 +12,16 @@
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ExecutionContext, Gc, GcRefCell, Realm, ScriptOrModule, Trace, Vm,
 };
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
+use crate::bindings::environment_settings_object::{
+    CppEnvironmentSettingsObject, current_settings_object, settings_object_of_realm,
+};
 use crate::html::microtask_queue::{EventLoopOfAgent, Microtask, perform_a_microtask_checkpoint};
 
 unsafe extern "C" {
@@ -43,6 +45,9 @@ pub(crate) struct AgentData {
     //     room for one.
     #[gc(untraced = "the execution contexts are on the execution context stack, which the VM traces")]
     skip_when_determining_incumbent_counters: RefCell<Vec<(NonNull<ExecutionContext>, u32)>>,
+    /// The hashes of the date strings that the agent logged it could not parse, see diagnostic_hooks.rs.
+    #[gc(untraced)]
+    pub(crate) logged_unrecognized_date_string_hashes: RefCell<HashSet<u64>>,
 }
 
 static AGENT_DATA_CLASS: EmbedderClass<AgentData> = EmbedderClass::new("HTMLScriptingAgentData");
@@ -285,9 +290,17 @@ pub extern "C" fn web_html_incumbent_settings_object() -> *mut c_void {
     incumbent_settings_object(vm).as_ptr()
 }
 
-/// entry_realm(), for C++.
+/// entry_settings_object(), for C++: https://html.spec.whatwg.org/multipage/webappapis.html#entry-settings-object
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_entry_realm() -> *mut c_void {
+pub extern "C" fn web_html_entry_settings_object() -> *mut c_void {
     let vm = Vm::of_this_thread();
-    entry_realm(vm).as_ptr().cast()
+    // Then, the entry settings object is the environment settings object of the entry realm.
+    settings_object_of_realm(vm, entry_realm(vm)).as_ptr()
+}
+
+/// current_settings_object(), for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_current_settings_object() -> *mut c_void {
+    let vm = Vm::of_this_thread();
+    current_settings_object(vm).as_ptr()
 }

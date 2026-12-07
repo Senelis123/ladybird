@@ -71,8 +71,6 @@ public:
 
     virtual ~WorkerGlobalScope() override;
 
-    JS::Realm& realm() const;
-
     // ^WindowOrWorkerGlobalScopeMixin
     virtual DOM::EventTarget& this_impl() override { return *this; }
     virtual DOM::EventTarget const& this_impl() const override { return *this; }
@@ -87,7 +85,9 @@ public:
 
     GC::Ref<WorkerLocation> location() const;
     GC::Ref<WorkerNavigator> navigator() const;
-    WebIDL::ExceptionOr<void> import_scripts(Vector<Utf16String> const& urls, PerformTheFetchHook = nullptr);
+    // NB: The Rust bindings run each classic script with rethrow errors set to true. run_classic_script returns false if
+    //     the script rethrew an exception, which aborts these steps and which the bindings then rethrow.
+    WebIDL::ExceptionOr<void> import_scripts(Vector<Utf16String> const& urls, Function<bool(ClassicScript&)> const& run_classic_script, PerformTheFetchHook = nullptr);
 
     GC::Ref<CSS::FontFaceSet> fonts();
 

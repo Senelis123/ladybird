@@ -350,7 +350,7 @@ using PolicyControlledFeature = PermissionsPolicy::PolicyControlledFeature;
 
 // NB: libweb_rust allocates, traces and destroys every document, and makes the prefix of each, over which C++
 //     constructs the rest, see Rust/src/dom/node_objects.rs.
-class WEB_API Document
+class WEB_API AK_COMPACT_EMPTY_BASES Document
     : public ParentNode
     , public HTML::GlobalEventHandlers {
     WEB_WRAPPABLE(Document, ParentNode);
@@ -364,7 +364,7 @@ public:
     static WebIDL::ExceptionOr<GC::Ref<Document>> create_and_initialize(Type, Utf16FlyString content_type, HTML::NavigationParams const&, RefPtr<Fetch::Engine::NetworkTransportHandle> inline_content_body_delivery = {});
 
     [[nodiscard]] static GC::Ref<Document> create(Page&, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const& url = URL::about_blank());
-    [[nodiscard]] static GC::Ref<Document> create_for_constructor(JS::Object&);
+    [[nodiscard]] static GC::Ref<Document> create_for_constructor(HTML::Window&);
     [[nodiscard]] static GC::Ref<Document> create_for_fragment_parsing(Page&, GC::Ref<EventTarget> relevant_global_event_target);
     // NB: The animations of the document die when it is swept, not when it is finalized, so that the finalizer of
     //     another dead cell can still reach them.
@@ -382,6 +382,9 @@ public:
     // The stamp of the last change to an attribute of the given type of an element whose node document this is, which
     // libweb_rust takes (see Rust/src/dom/collection.rs), for the collections whose filters read it.
     u64 collection_attribute_version(u8 attribute_type) const { return m_document_core.collection_attribute_versions[attribute_type - 1]; }
+
+    // The version counters of the document's tree, see Node::dom_tree_version().
+    RustFFI::TreeVersions const& tree_versions() const { return m_tree_versions; }
 
     // Whether something but the document's mutation observers hears of every mutation in it: an assistive technology,
     // the document's translator or DevTools. libweb_rust reads it as well.
@@ -763,6 +766,10 @@ public:
     bool in_quirks_mode() const { return m_quirks_mode == QuirksMode::Yes; }
 
     CSS::RustInlineStyleBlocks& inline_style_blocks() { return m_inline_style_blocks; }
+
+    // The attribute lists that the elements a parser makes for the document share, which the document keeps while a
+    // parser uses them, see Rust/src/dom/attributes.rs.
+    void* shared_element_data_cache_for_parser();
     bool in_limited_quirks_mode() const { return m_quirks_mode == QuirksMode::Limited; }
     void set_quirks_mode(QuirksMode);
 
@@ -783,8 +790,9 @@ public:
 
     // Whether an element of the kind has ever connected. Neither is cleared, so a document that never
     // held one can skip the removal-time bookkeeping that only such an element makes necessary.
-    bool has_element_with_auto_directionality() const { return m_has_element_with_auto_directionality; }
-    void set_has_element_with_auto_directionality() { m_has_element_with_auto_directionality = true; }
+    // NB: The flag is in the document's core, where libweb_rust reads it.
+    bool has_element_with_auto_directionality() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY; }
+    void set_has_element_with_auto_directionality() { m_document_core.style_flags |= RustFFI::DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY; }
     bool has_form_or_fieldset_element() const { return m_has_form_or_fieldset_element; }
     void set_has_form_or_fieldset_element() { m_has_form_or_fieldset_element = true; }
 
@@ -1120,6 +1128,13 @@ public:
     void set_may_have_deferred_style_change_event(bool value)
     {
         auto flag = RustFFI::DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT;
+        m_document_core.style_flags = static_cast<u8>(value ? (m_document_core.style_flags | flag) : (m_document_core.style_flags & ~flag));
+    }
+    // Whether the style engine has noted arrivals it has yet to take in while no children wait in a display:none
+    // subtree, which libweb_rust reads before it runs the insertion steps of a connecting Text node.
+    void set_style_engine_notes_arrivals_without_waiting_children(bool value)
+    {
+        auto flag = RustFFI::DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN;
         m_document_core.style_flags = static_cast<u8>(value ? (m_document_core.style_flags | flag) : (m_document_core.style_flags & ~flag));
     }
     // Once the registrations changed, name again to the style engine what every environment an
@@ -1820,7 +1835,7 @@ public:
     void set_picture_in_picture_element(GC::Ptr<Element>);
     GC::Ptr<Element> retargeted_picture_in_picture_element() const;
     bool picture_in_picture_enabled() const;
-    GC::Ref<WebIDL::Promise> exit_picture_in_picture();
+    void exit_picture_in_picture(GC::Ref<WebIDL::Promise>);
 
     auto& script_blocking_style_sheet_set() { return m_script_blocking_style_sheet_set; }
     auto const& script_blocking_style_sheet_set() const { return m_script_blocking_style_sheet_set; }
@@ -1932,9 +1947,6 @@ private:
     void set_needs_repaint(InvalidateDisplayList = InvalidateDisplayList::PaintCommandsAndHitTestList);
     void request_frame_for_pending_repaint();
 
-    // ^HTML::GlobalEventHandlers
-    virtual GC::Ptr<EventTarget> global_event_handlers_to_event_target(Utf16FlyString const&) final { return *this; }
-
     virtual void finalize() override final;
 
     // The row the document's layout tree is rooted at. The tree build records it in the arena, so
@@ -2000,6 +2012,13 @@ private:
     WebIDL::ExceptionOr<RegistryAndIs> flatten_element_creation_options(ElementCreationOptions const&) const;
 
     void create_style_computer();
+
+    // The counters behind Node::dom_tree_version() and Node::character_data_version(), for the document's tree, whose
+    // layout libweb_rust defines (see Rust/src/dom/tree_version.rs), which reads and moves them in place.
+    // NB: In a union, so that Document(RustMadePrefix, ...) can leave it as libweb_rust made it.
+    union {
+        RustFFI::TreeVersions m_tree_versions;
+    };
 
     // The state of the document that libweb_rust's DOM algorithms read, whose layout libweb_rust defines (see
     // Rust/src/dom/node_core.rs), which reads it in place.
@@ -2087,6 +2106,11 @@ private:
     // The declaration blocks of the document's style attributes, by their text.
     CSS::RustInlineStyleBlocks m_inline_style_blocks;
 
+    void drop_shared_element_data_cache();
+    void* m_shared_element_data_cache { nullptr };
+    bool m_shared_element_data_cache_was_used { false };
+    RefPtr<Core::Timer> m_shared_element_data_cache_timer;
+
     // The MathML and SVG user-agent sheets decide nothing until the document holds an element in one
     // of those namespaces, so they are attached the first time one arrives. Once attached they stay:
     // a document that held one is likely to again, and every element pays for the flip.
@@ -2094,7 +2118,6 @@ private:
     bool m_decoded_svg_holds_foreign_content { false };
 
     bool m_needs_mathml_and_svg_user_agent_style_sheets { false };
-    bool m_has_element_with_auto_directionality { false };
     bool m_has_form_or_fieldset_element { false };
     SubtreeInsertionScope* m_subtree_insertion_scope { nullptr };
 

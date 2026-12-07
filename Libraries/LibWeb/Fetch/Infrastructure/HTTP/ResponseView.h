@@ -23,7 +23,7 @@ public:
     // body_view is the view of the body of record's unsafe response.
     [[nodiscard]] static GC::Ref<ResponseView> create(NonnullRefPtr<Response const> record, GC::Ptr<Body> body_view);
     // The body of record's unsafe response is null or bytes.
-    [[nodiscard]] static GC::Ref<ResponseView> create(JS::Realm&, NonnullRefPtr<Response const> record);
+    [[nodiscard]] static GC::Ref<ResponseView> create(HTML::EnvironmentSettingsObject&, NonnullRefPtr<Response const> record);
     [[nodiscard]] static GC::Ref<ResponseView> network_error(String message);
     [[nodiscard]] static GC::Ref<ResponseView> aborted_network_error();
 
@@ -55,7 +55,7 @@ public:
     [[nodiscard]] Optional<Response::NetworkTransport> const& network_transport() const { return m_record->network_transport(); }
 
     [[nodiscard]] GC::Ref<ResponseView> unsafe_response();
-    [[nodiscard]] GC::Ref<ResponseView> clone(JS::Realm&) const;
+    [[nodiscard]] GC::Ref<ResponseView> clone(HTML::EnvironmentSettingsObject&) const;
 
     void release_request_transfer_lease() const { m_record->release_request_transfer_lease(); }
     void resume_body_delivery() const { m_record->resume_body_delivery(); }

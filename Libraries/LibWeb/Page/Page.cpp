@@ -315,9 +315,9 @@ void Page::navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigab
         m_mouse_event_tracking_navigable = nullptr;
 }
 
-void Page::queue_screenshot_task(Optional<UniqueNodeID> node_id)
+void Page::queue_screenshot_task(Optional<UniqueNodeID> node_id, ScreenshotOrigin origin)
 {
-    m_screenshot_tasks.enqueue({ node_id });
+    m_screenshot_tasks.enqueue({ node_id, origin });
     local_traversable()->set_needs_repaint();
     client().request_frame();
 }
@@ -329,6 +329,10 @@ void Page::process_screenshot_requests()
         return;
     auto& client = this->client();
     auto navigable = local_traversable();
+    // The compositor measures a screenshot's origin from the viewport's corner, and these rects from the document's.
+    auto screenshot_origin = [&](DevicePixelRect const& rect) {
+        return (rect.location() - enclosing_device_rect(navigable->viewport_rect()).location()).to_type<int>();
+    };
     while (!m_screenshot_tasks.is_empty()) {
         auto task = m_screenshot_tasks.dequeue();
         if (task.node_id.has_value()) {
@@ -346,6 +350,10 @@ void Page::process_screenshot_requests()
                 continue;
             }
             auto rect = enclosing_device_rect(Painting::border_box_rect_of_fragments(*layout_node));
+            // The box's client rect is where it shows in the viewport, past every scroll that moves it (or none, for a
+            // fixed box).
+            auto client_rect = Painting::bounding_client_rect(*layout_node, Painting::viewport_mapping(layout_node->document()));
+            auto origin = enclosing_device_rect(client_rect).location().to_type<int>();
             auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
@@ -353,13 +361,14 @@ void Page::process_screenshot_requests()
             }
             auto bitmap = bitmap_or_error.release_value();
             HTML::PaintConfig paint_config { .canvas_fill_rect = rect.to_type<int>() };
-            navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
+            auto on_screenshot = [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            });
+            };
+            navigable->render_screenshot(bitmap, paint_config, move(on_screenshot), origin);
         } else {
             Layout::ForcedReadScope read { *navigable->active_document() };
             navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
@@ -367,6 +376,7 @@ void Page::process_screenshot_requests()
             VERIFY(layout_node && Painting::has_committed_box(*layout_node));
             auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node);
             auto rect = enclosing_device_rect(scrollable_overflow_rect.value());
+            auto origin = task.origin == ScreenshotOrigin::Viewport ? Gfx::IntPoint {} : screenshot_origin(rect);
             auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
@@ -374,13 +384,14 @@ void Page::process_screenshot_requests()
             }
             auto bitmap = bitmap_or_error.release_value();
             HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.to_type<int>() };
-            navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
+            auto on_screenshot = [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            });
+            };
+            navigable->render_screenshot(bitmap, paint_config, move(on_screenshot), origin);
         }
     }
 }
@@ -2063,7 +2074,7 @@ void Page::handle_media_session_action(Bindings::MediaSessionAction action, Opti
     auto document = m_active_media_session_tracker->active_document();
     if (!document)
         return;
-    HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_global_object(*document), GC::create_function(heap(), GC::captures(*this, action, seek_offset, seek_time, fast_seek), [](auto& page, auto action, auto seek_offset, auto seek_time, auto fast_seek) {
+    HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_settings_object(*document), GC::create_function(heap(), GC::captures(*this, action, seek_offset, seek_time, fast_seek), [](auto& page, auto action, auto seek_offset, auto seek_time, auto fast_seek) {
         page.active_media_session_tracker().handle_action(action, seek_offset, seek_time, fast_seek);
     }));
 }
@@ -2325,7 +2336,9 @@ void Page::toggle_media_picture_in_picture_state()
     HTML::TemporaryExecutionContext execution_context { document.relevant_settings_object() };
 
     // The request is the page's own, so a page that has changed since the menu opened can still reject it.
-    WebIDL::mark_promise_as_handled(video_element->request_picture_in_picture());
+    auto promise = WebIDL::create_promise_for(document.relevant_settings_object());
+    WebIDL::mark_promise_as_handled(promise);
+    video_element->request_picture_in_picture(promise);
 }
 
 void Page::toggle_media_controls_state()
@@ -2976,7 +2989,7 @@ void Page::process_pending_fullscreen_operations()
 
                         // 2. Reject promise with a TypeError exception and terminate these steps.
                         if (enter.promise)
-                            WebIDL::reject_promise(realm, *enter.promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::from_utf16(DOM::request_fullscreen_error_to_string(enter.error)) });
+                            WebIDL::reject_promise(*enter.promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::from_utf16(DOM::request_fullscreen_error_to_string(enter.error)) });
                         return true;
                     }
 

@@ -12,8 +12,8 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    ErrorKind, ErrorType, ForeignCellSlot, Gc, Object, PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm, call,
-    construct,
+    ErrorKind, ErrorType, ForeignCellSlot, Gc, MarkedVec, Object, PropertyKey, Realm, ThrowCompletionOr, Trace, Value,
+    Vm, call, construct,
 };
 
 use libweb_rust::dom::bindings as dom_bindings;
@@ -29,11 +29,12 @@ use crate::html::environments::{
 };
 
 unsafe extern "C" {
+    /// The wrapper of an object of an interface implemented in Rust in the wrapper world of the realm, see the
+    /// generated bindings.
+    fn web_rust_bindings_wrap(realm: *mut c_void, interface_name: u16, cell: *mut c_void) -> *mut c_void;
+
     /// A new WebIDL::CallbackType of the object, whose callback context is the incumbent settings object.
     fn web_bindings_create_callback_function(callable: *mut c_void, returns_promise: bool) -> *mut c_void;
-
-    /// The realm of the callback context of the WebIDL::CallbackType, https://webidl.spec.whatwg.org/#dfn-callback-context
-    fn web_bindings_callback_context_realm(callback: *mut c_void) -> *mut c_void;
 
     /// The associated realm of the WebIDL::CallbackType, https://webidl.spec.whatwg.org/#dfn-associated-realm
     fn web_bindings_callback_associated_realm(callback: *mut c_void) -> *mut c_void;
@@ -471,17 +472,6 @@ impl CallbackFunction {
         completion
     }
 
-    /// The realm of the callback context, https://webidl.spec.whatwg.org/#dfn-callback-context
-    pub(crate) fn callback_context_realm(&self) -> Gc<Realm> {
-        // SAFETY: The slot keeps the callback alive, and LibWeb returns the live realm of its callback context.
-        unsafe {
-            Gc::from_non_null(
-                NonNull::new(web_bindings_callback_context_realm(self.as_ptr()).cast())
-                    .expect("a callback context has a realm"),
-            )
-        }
-    }
-
     pub(crate) fn callback_realm(&self) -> Gc<Realm> {
         self.callback_object().shape().realm()
     }
@@ -639,47 +629,44 @@ impl PromiseCallbackFunction {
     }
 }
 
-/// Invokes the callback function, whose return type is a promise type, with the arguments, and with callback this value
-/// set to the this value unless it is empty, https://webidl.spec.whatwg.org/#invoke-a-callback-function, for C++.
-/// Returns the WebIDL::Promise that it returns, or one rejected with what it throws.
-///
-/// # Safety
-///
-/// `arguments` must point to `count` live values.
+/// Invokes the callback function, whose return type is a promise type, without arguments and without a callback this
+/// value, https://webidl.spec.whatwg.org/#invoke-a-callback-function, for C++. Returns the WebIDL::Promise that it
+/// returns, or one rejected with what it throws.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_webidl_invoke_promise_callback(
+pub extern "C" fn web_webidl_invoke_promise_callback_without_arguments(
     callback: &LentCppCell<cpp_class::CallbackType>,
-    this_value: Value,
-    arguments: *const Value,
-    count: usize,
 ) -> *mut c_void {
     let vm = Vm::of_this_thread();
     let callback = PromiseCallbackFunction::from_lent(callback);
-    // SAFETY: Guaranteed by the caller.
-    let arguments = unsafe { ak::slice_from_raw_parts(arguments, count) };
-    let this_value = (!this_value.is_empty()).then_some(this_value);
-    callback.invoke(vm, this_value, arguments).as_ptr().cast()
+    callback.invoke(vm, None, &[]).as_ptr().cast()
 }
 
-/// Invokes the callback function with the arguments and "report", and with callback this value set to the this value
-/// unless it is empty, https://webidl.spec.whatwg.org/#invoke-a-callback-function, for C++.
-///
-/// # Safety
-///
-/// `callback` must be a callback function, and `arguments` must point to `count` live values.
+/// Invokes the callback function with « the wrapper of an object of an interface implemented in Rust, whose
+/// Web::Bindings::InterfaceName is `interface_name`, in the wrapper world of the associated realm of the callback, or
+/// null if there is no object » and "report", https://webidl.spec.whatwg.org/#invoke-a-callback-function, for C++.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_webidl_invoke_callback_and_report(
+pub extern "C" fn web_webidl_invoke_callback_with_rust_interface_object_and_report(
     callback: &LentCppCell<cpp_class::CallbackType>,
-    this_value: Value,
-    arguments: *const Value,
-    count: usize,
+    interface_name: u16,
+    cell: Option<NonNull<c_void>>,
 ) {
     let vm = Vm::of_this_thread();
     let callback = CallbackFunction::from_lent(callback);
-    // SAFETY: Guaranteed by the caller.
-    let arguments = unsafe { ak::slice_from_raw_parts(arguments, count) };
-    let this_value = (!this_value.is_empty()).then_some(this_value);
-    let _ = callback
-        .0
-        .invoke_with_exception_behavior(vm, this_value, arguments, ExceptionBehavior::Report);
+    let argument = match cell {
+        Some(cell) => {
+            // NB: The argument is converted in the associated realm of the callback, as invoking a callback function
+            //     converts its arguments there, which is the realm of the world of the callback.
+            let realm = callback.associated_realm();
+            // SAFETY: The realm is live, and C++ lends the live cell of an object of the interface.
+            let wrapper = unsafe { web_rust_bindings_wrap(realm.as_ptr().cast(), interface_name, cell.as_ptr()) };
+            let wrapper =
+                NonNull::new(wrapper.cast::<Object>()).expect("the bindings return the wrapper of the object");
+            // SAFETY: The bindings return a live wrapper.
+            Value::from_object(unsafe { Gc::from_non_null(wrapper) })
+        }
+        None => Value::NULL,
+    };
+    let arguments = MarkedVec::new(vm);
+    arguments.push(argument);
+    callback.invoke_and_report(vm, &arguments.to_vec());
 }

@@ -3047,7 +3047,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "LibGC/Member.h".to_string(),
         "LibGC/Ptr.h".to_string(),
         "LibWeb/CSS/StyleEngineIdentifiers.h".to_string(),
-        "LibWeb/DOM/AttributeList.h".to_string(),
+        "LibWeb/DOM/ElementData.h".to_string(),
         "LibWeb/DOM/ClassNames.h".to_string(),
         "LibWeb/DOM/CppNodeFlags.h".to_string(),
         "LibWeb/DOM/NodeClassId.h".to_string(),
@@ -3057,7 +3057,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ];
     dom_config.export.include = vec![
         "NodeCore".to_string(),
-        "ParentNodeCore".to_string(),
+        "TreeVersions".to_string(),
         "CharacterDataCore".to_string(),
         "TextCore".to_string(),
         "ProcessingInstructionCore".to_string(),
@@ -3161,7 +3161,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("QualifiedNameImpl", "Web::DOM::QualifiedName::Impl"),
         ("OptionalFlyStringField", "AK::Optional<AK::Utf16FlyString>"),
         ("ClassNamesField", "Web::DOM::ClassNames"),
-        ("AttributeListField", "Web::DOM::AttributeList"),
+        ("ElementDataField", "Web::DOM::ElementData"),
         ("StringField", "AK::Utf16String"),
         ("FlyStringField", "AK::Utf16FlyString"),
         ("MoveScope", "Web::DOM::MoveScope"),
@@ -3172,6 +3172,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("CollectionCell", "Web::Bindings::GCAllocatedWrappable"),
         // NB: The visitor LibGC hands visit_edges(), which C++ passes as the GCVisitor of LibGC/CAPI.h.
         ("GCVisitor", "::GCVisitor"),
+        // NB: The declarations of an element's style attribute, which its data keeps, as the value parser header
+        //     declares them.
+        ("DeclarationBlock", "Web::CSS::Parser::ValueParserFFI::DeclarationBlock"),
     ] {
         dom_config.export.exclude.push(rust_name.to_string());
         dom_config
@@ -3189,7 +3192,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     //     the table above.
     dom_config.export.exclude.push("ladybird_input_type_facts".to_string());
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; }",
+        "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }",
     );
     generate_ffi_header_strict(
         dom_config,
@@ -3260,6 +3263,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/microsyntaxes.rs"),
             manifest_dir.join("src/html/text_directive.rs"),
             manifest_dir.join("src/html/data_list.rs"),
+            manifest_dir.join("src/html/details.rs"),
             manifest_dir.join("src/html/dialog.rs"),
             manifest_dir.join("src/html/focus.rs"),
             manifest_dir.join("src/html/form_controls.rs"),

@@ -101,7 +101,7 @@ enum OptionTarget {
     ExposeJitTesting,
 }
 
-const ARGS_PARSER: ArgsParser<OptionTarget> = ArgsParser {
+const ARGS_PARSER: ArgsParser<'static, OptionTarget> = ArgsParser {
     general_help: Some("This is a JavaScript interpreter."),
     options: &[
         option("Parse only", "parse-only", Some(b'p'), OptionTarget::ParseOnly),
@@ -186,6 +186,7 @@ const ARGS_PARSER: ArgsParser<OptionTarget> = ArgsParser {
     positional_arguments: &[PositionalArgument {
         name: "scripts",
         help_string: "Path to script files",
+        required: false,
         variadic: true,
     }],
 };
@@ -1175,18 +1176,20 @@ fn write_error_string(error: &io::Error) -> String {
 }
 
 /// How AK formats the Error of a failed system call: "<syscall>: <strerror> (errno=<code>)".
-pub(crate) fn system_error_string(syscall: &str, error: &io::Error) -> String {
+pub fn system_error_string(syscall: &str, error: &io::Error) -> String {
     match error.raw_os_error() {
-        Some(code) => {
-            let message = io::Error::from_raw_os_error(code).to_string();
-            let message = message
-                .strip_suffix(&format!(" (os error {code})"))
-                .unwrap_or(&message)
-                .to_string();
-            format!("{syscall}: {message} (errno={code})")
-        }
+        Some(code) => format!("{syscall}: {} (errno={code})", error_code_to_string(code)),
         None => error.to_string(),
     }
+}
+
+/// The strerror message of an error code, as AK's error_code_to_string() gives it.
+pub fn error_code_to_string(code: i32) -> String {
+    let message = io::Error::from_raw_os_error(code).to_string();
+    message
+        .strip_suffix(&format!(" (os error {code})"))
+        .unwrap_or(&message)
+        .to_string()
 }
 
 /// Opens a file and reads it to its end, failing with what Core::File reports for the call that failed: the open, or

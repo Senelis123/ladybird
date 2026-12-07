@@ -861,7 +861,7 @@ bool BrowserWindow::has_chrome_in_titlebar()
     return use_native_macos_window_controls() || uses_client_side_decorations();
 }
 
-Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location)
+Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location, Optional<SessionStore::ReopenedTab> reopened)
 {
     cancel_window_close_preflight();
 
@@ -901,22 +901,22 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocat
     else if (location.kind() == TabLocation::Kind::AfterCurrentTab)
         m_background_tabs_from_current_tab.append(tab);
 
-    initialize_tab(tab);
+    initialize_tab(tab, AK::move(reopened));
 
     return *tab;
 }
 
-void BrowserWindow::initialize_tab(Tab* tab)
+void BrowserWindow::initialize_tab(Tab* tab, Optional<SessionStore::ReopenedTab> reopened)
 {
     if (m_session_window_id.has_value() && !tab->session_tab_id().has_value()) {
         auto insertion_index = tab_index(tab);
         SessionStore::TabOpened opened {
             .window_id = m_session_window_id,
-            .initial_url = {},
+            .initial_url = reopened.has_value() ? reopened->active_url : URL::URL {},
             .insertion_index = insertion_index >= 0 ? Optional<i64> { insertion_index } : Optional<i64> {},
             .is_active = m_current_tab == tab ? SessionStore::IsActive::Yes : SessionStore::IsActive::No,
         };
-        auto session_tab_id = session().tab_opened(AK::move(opened));
+        auto session_tab_id = session().tab_opened(AK::move(opened), AK::move(reopened));
         if (session_tab_id.is_error())
             dbgln("Unable to register the new tab with the session store: {}", session_tab_id.error());
         else
@@ -943,12 +943,19 @@ void BrowserWindow::initialize_tab(Tab* tab)
 
 void BrowserWindow::initialize_tab_view(Tab* tab)
 {
-    QObject::connect(&tab->view(), &WebContentView::urls_dropped, this, [this](auto& urls) {
-        VERIFY(urls.size());
-        m_current_tab->view().load_from_user_input(ak_url_from_qurl(urls[0]));
+    QObject::connect(&tab->view(), &WebContentView::urls_dropped, this, [this](auto& dropped_urls) {
+        Vector<URL::URL> urls;
+        for (auto const& dropped_url : dropped_urls) {
+            if (auto url = ak_url_from_qurl(dropped_url); url.has_value())
+                urls.append(url.release_value());
+        }
+        if (urls.is_empty())
+            return;
 
-        for (qsizetype i = 1; i < urls.size(); ++i) {
-            auto url = ak_url_from_qurl(urls[i]);
+        m_current_tab->view().load_from_user_input(urls[0]);
+
+        for (size_t i = 1; i < urls.size(); ++i) {
+            auto const& url = urls[i];
             if (WebView::is_url_handled_internally(url))
                 new_tab_from_url(url, Web::HTML::ActivateTab::No, TabLocation::end());
             else
@@ -1213,6 +1220,8 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         };
         if (auto result = session().tab_closed(AK::move(closed)); result.is_error())
             dbgln("Unable to record the closed tab in the session store: {}", result.error());
+        // NB: The view may still report its history until it's deleted, and reopening the tab reuses its id.
+        tab->clear_session_tab_id();
     }
     Application::the().update_reopen_recently_closed_actions();
     tab->deleteLater();
@@ -2474,6 +2483,8 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
         };
         if (auto result = session().window_closing(AK::move(closing)); result.is_error())
             dbgln("Unable to record the closing window in the session store: {}", result.error());
+        for (int i = 0; i < m_tabs_container->count(); ++i)
+            m_tabs_container->tab(i)->clear_session_tab_id();
         Application::the().update_reopen_recently_closed_actions();
     }
 }

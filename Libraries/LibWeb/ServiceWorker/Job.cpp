@@ -33,7 +33,7 @@ namespace Web::ServiceWorker {
 
 static void run_job(JobQueue&);
 static void finish_job(GC::Ref<Job>);
-static void resolve_job_promise(GC::Ref<Job>, Optional<Registration const&>, JS::Value = JS::js_null());
+static void resolve_job_promise(GC::Ref<Job>, Optional<Registration const&>);
 template<typename Error>
 static void reject_job_promise(GC::Ref<Job>, Utf16String message);
 static void register_(GC::Ref<Job>);
@@ -253,12 +253,11 @@ static GC::Ref<Fetch::Infrastructure::FetchController> fetch_job_script(Job cons
     });
 
     // FIXME: Soft-Update has no client
-    auto& realm = job.client->realm();
-    auto fetch_controller = Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    auto fetch_controller = Fetch::Fetching::fetch(*job.client, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 
     // AD-HOC: Stopping a fetch does not guarantee that its consume-body steps run, so the stop completes the script
     //         fetch as with a network error.
-    fetch_controller->set_stop_steps(GC::create_function(realm.heap(), GC::captures(consume_body), [](auto& consume_body) {
+    fetch_controller->set_stop_steps(GC::create_function(GC::Heap::the(), GC::captures(consume_body), [](auto& consume_body) {
         consume_body->run(Fetch::Infrastructure::ResponseView::network_error("Service Worker script fetch was stopped"_string), Empty {});
     }));
     return fetch_controller;
@@ -273,7 +272,7 @@ static void update(GC::Ref<Job> job)
     // 2. If registration is null, then:
     if (!registration.has_value()) {
         // 1. Invoke Reject Job Promise with job and TypeError.
-        reject_job_promise<JS::TypeError>(job, "Service Worker registration not found on update"_utf16);
+        reject_job_promise<WebIDL::SimpleException>(job, "Service Worker registration not found on update"_utf16);
 
         // 2. Invoke Finish Job with job and abort these steps.
         finish_job(job);
@@ -286,7 +285,7 @@ static void update(GC::Ref<Job> job)
     // 4. If job’s job type is update, and newestWorker is not null and its script url does not equal job’s script url, then:
     if (job->job_type == Job::Type::Update && newest_worker != nullptr && newest_worker->script_url != job->script_url) {
         // 1. Invoke Reject Job Promise with job and TypeError.
-        reject_job_promise<JS::TypeError>(job, "Service Worker script URL mismatch on update"_utf16);
+        reject_job_promise<WebIDL::SimpleException>(job, "Service Worker script URL mismatch on update"_utf16);
 
         // 2. Invoke Finish Job with job and abort these steps.
         finish_job(job);
@@ -511,7 +510,7 @@ static void update(GC::Ref<Job> job)
         // FIXME: Reject async modules
         if (!script) {
             // 1. Invoke Reject Job Promise with job and TypeError.
-            reject_job_promise<JS::TypeError>(job, "Service Worker script is not a valid module"_utf16);
+            reject_job_promise<WebIDL::SimpleException>(job, "Service Worker script is not a valid module"_utf16);
 
             // 2. If newestWorker is null, then remove registration map[(registration’s storage key, serialized scopeURL)].
             if (newest_worker == nullptr)
@@ -546,10 +545,9 @@ static void update(GC::Ref<Job> job)
         // 16. If runResult is failure or an abrupt completion, then:
         // 17. Else, invoke Install algorithm with job, worker, and registration as its arguments.
         if (job->client) {
-            auto& vm = JS::VM::the();
             auto& realm = job->client->realm();
             auto context = HTML::TemporaryExecutionContext(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            WebIDL::reject_promise(*job->job_promise, vm.throw_completion<JS::InternalError>(JS::ErrorType::NotImplemented, "Run Service Worker"_utf16).value());
+            WebIDL::reject_promise_with_not_implemented_error(*job->job_promise, "Run Service Worker"_utf16);
             finish_job(job);
         }
     });
@@ -577,7 +575,7 @@ static void unregister(GC::Ref<Job> job)
     if (job->client) {
         auto& realm = job->client->realm();
         auto context = HTML::TemporaryExecutionContext(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-        WebIDL::reject_promise(*job->job_promise, realm.vm().throw_completion<JS::InternalError>(JS::ErrorType::NotImplemented, "Service Worker unregistration"_utf16).value());
+        WebIDL::reject_promise_with_not_implemented_error(*job->job_promise, "Service Worker unregistration"_utf16);
         finish_job(job);
     }
 }
@@ -641,12 +639,12 @@ static void finish_job(GC::Ref<Job> job)
 }
 
 // https://w3c.github.io/ServiceWorker/#resolve-job-promise-algorithm
-static void resolve_job_promise(GC::Ref<Job> job, Optional<Registration const&>, JS::Value value)
+static void resolve_job_promise(GC::Ref<Job> job, Optional<Registration const&>)
 {
     // 1. If job’s client is not null, queue a task, on job’s client's responsible event loop using the DOM manipulation task source, to run the following substeps:
     if (job->client) {
         auto& realm = job->client->realm();
-        HTML::queue_a_task(HTML::Task::Source::DOMManipulation, job->client->responsible_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(realm, job, value), [](auto& realm, auto& job, auto& value) {
+        HTML::queue_a_task(HTML::Task::Source::DOMManipulation, job->client->responsible_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(realm, job), [](auto& realm, auto& job) {
             HTML::TemporaryExecutionContext const context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
             // FIXME: Resolve to a ServiceWorkerRegistration platform object
             // 1. Let convertedValue be null.
@@ -654,7 +652,7 @@ static void resolve_job_promise(GC::Ref<Job> job, Optional<Registration const&>,
             //    getting the service worker registration object that represents value in job’s client.
             // 3. Else, set convertedValue to value, in job’s client's Realm.
             // 4. Resolve job’s job promise with convertedValue.
-            WebIDL::resolve_promise(*job->job_promise, value);
+            WebIDL::resolve_promise_with_null(*job->job_promise);
         }));
     }
 
@@ -667,7 +665,7 @@ static void resolve_job_promise(GC::Ref<Job> job, Optional<Registration const&>,
         // 2. Queue a task, on equivalentJob’s client's responsible event loop using the DOM manipulation task source,
         //    to run the following substeps:
         auto& realm = equivalent_job->client->realm();
-        HTML::queue_a_task(HTML::Task::Source::DOMManipulation, equivalent_job->client->responsible_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(realm, equivalent_job, value), [](auto& realm, auto& equivalent_job, auto& value) {
+        HTML::queue_a_task(HTML::Task::Source::DOMManipulation, equivalent_job->client->responsible_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(realm, equivalent_job), [](auto& realm, auto& equivalent_job) {
             HTML::TemporaryExecutionContext const context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
             // FIXME: Resolve to a ServiceWorkerRegistration platform object
             // 1. Let convertedValue be null.
@@ -675,22 +673,26 @@ static void resolve_job_promise(GC::Ref<Job> job, Optional<Registration const&>,
             //    getting the service worker registration object that represents value in equivalentJob’s client.
             // 3. Else, set convertedValue to value, in equivalentJob’s client's Realm.
             // 4. Resolve equivalentJob’s job promise with convertedValue.
-            WebIDL::resolve_promise(*equivalent_job->job_promise, value);
+            WebIDL::resolve_promise_with_null(*equivalent_job->job_promise);
         }));
     }
 }
 
 // https://w3c.github.io/ServiceWorker/#reject-job-promise-algorithm
+// NB: Error is the DOMException type to reject the job promise with, or SimpleException for a TypeError.
 template<typename Error>
 static void reject_job_promise(GC::Ref<Job> job, Utf16String message)
 {
     // 1. If job’s client is not null, queue a task, on job’s client's responsible event loop using the DOM manipulation task source,
     //    to reject job’s job promise with a new exception with errorData and a user agent-defined message, in job’s client's Realm.
     if (job->client) {
-        auto& realm = job->client->realm();
-        HTML::queue_a_task(HTML::Task::Source::DOMManipulation, job->client->responsible_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(realm, job, message), [](auto& realm, auto& job, auto& message) {
-            HTML::TemporaryExecutionContext const context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            WebIDL::reject_promise(*job->job_promise, Error::create(realm, message));
+        auto& client = *job->client;
+        HTML::queue_a_task(HTML::Task::Source::DOMManipulation, client.responsible_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(client, job, message), [](auto& client, auto& job, auto& message) {
+            HTML::TemporaryExecutionContext const context(client, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+            if constexpr (IsSame<Error, WebIDL::SimpleException>)
+                WebIDL::reject_promise(*job->job_promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, message });
+            else
+                WebIDL::reject_promise(*job->job_promise, Error::create(message));
         }));
     }
 
@@ -703,10 +705,13 @@ static void reject_job_promise(GC::Ref<Job> job, Utf16String message)
         // 2. Queue a task, on equivalentJob’s client's responsible event loop using the DOM manipulation task source,
         //    to reject equivalentJob’s job promise with a new exception with errorData and a user agent-defined message,
         //    in equivalentJob’s client's Realm.
-        auto& realm = equivalent_job->client->realm();
-        HTML::queue_a_task(HTML::Task::Source::DOMManipulation, equivalent_job->client->responsible_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(realm, equivalent_job, message), [](auto& realm, auto& equivalent_job, auto& message) {
-            HTML::TemporaryExecutionContext const context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            WebIDL::reject_promise(*equivalent_job->job_promise, Error::create(realm, message));
+        auto& client = *equivalent_job->client;
+        HTML::queue_a_task(HTML::Task::Source::DOMManipulation, client.responsible_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(client, equivalent_job, message), [](auto& client, auto& equivalent_job, auto& message) {
+            HTML::TemporaryExecutionContext const context(client, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+            if constexpr (IsSame<Error, WebIDL::SimpleException>)
+                WebIDL::reject_promise(*equivalent_job->job_promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, message });
+            else
+                WebIDL::reject_promise(*equivalent_job->job_promise, Error::create(message));
         }));
     }
 }

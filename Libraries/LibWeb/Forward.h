@@ -175,7 +175,6 @@ class MediaStreamTrack;
 
 namespace Web::WebRTC {
 
-class RTCCertificate;
 class RTCDataChannel;
 class RTCEncodedAudioFrame;
 class RTCEncodedVideoFrame;
@@ -767,7 +766,6 @@ class WindowEnvironmentSettingsObject;
 class WindowProxy;
 class Worker;
 class WorkerAgentParent;
-class WorkerDebugConsoleClient;
 class WorkerEnvironmentSettingsObject;
 class WorkerGlobalScope;
 class Worklet;
@@ -874,7 +872,6 @@ class MediaSession;
 namespace Web::MediaSourceExtensions {
 
 class MediaSource;
-class MediaSourceHandle;
 
 }
 
@@ -985,7 +982,6 @@ namespace Web::Streams {
 class ReadableStream;
 class ReadableStreamDefaultReader;
 class ReadRequest;
-class TransformStream;
 class WritableStream;
 
 }

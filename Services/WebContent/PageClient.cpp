@@ -400,7 +400,7 @@ void PageClient::report_navigation_response_violation(Web::HTML::CrossProcessId 
     auto* navigable = as_if<Web::HTML::LocalNavigable>(page().navigable_with_id(navigable_id).ptr());
     if (!navigable || navigable->has_been_destroyed() || !navigable->active_window())
         return;
-    Web::ContentSecurityPolicy::report_a_navigation_response_violation(Web::HTML::relevant_realm(*navigable->active_window()), policy, directive, move(resource));
+    Web::ContentSecurityPolicy::report_a_navigation_response_violation(navigable->active_window()->relevant_settings_object(), policy, directive, move(resource));
 }
 
 void PageClient::changing_navigable_history_job_reached_population(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationSourceSnapshot active_document_source_snapshot_params)
@@ -456,6 +456,12 @@ void PageClient::set_ongoing_navigation(Web::HTML::CrossProcessId navigable_id, 
 {
     if (auto* navigable = as_if<Web::HTML::LocalNavigable>(page().navigable_with_id(navigable_id).ptr()))
         navigable->adopt_navigation_started_in_ui_process(move(navigation_id));
+}
+
+void PageClient::adopt_held_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
+{
+    if (auto* navigable = as_if<Web::HTML::LocalNavigable>(page().navigable_with_id(navigable_id).ptr()))
+        navigable->adopt_navigation_held_in_ui_process(move(navigation_id));
 }
 
 void PageClient::navigate_to_a_fragment(Web::HTML::CrossProcessId navigable_id, URL::URL const& url, Web::HTML::HistoryHandlingBehavior history_handling, Web::HTML::UserNavigationInvolvement user_involvement, Utf16String navigation_id)
@@ -1833,7 +1839,7 @@ void PageClient::did_delete_all_cookies(u64 request_id)
     auto promise = maybe_promise.release_value();
     auto& realm = promise->promise()->shape().realm();
     Web::HTML::TemporaryExecutionContext execution_context { realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-    Web::WebIDL::resolve_promise(realm, promise);
+    Web::WebIDL::resolve_promise(promise);
 }
 
 void PageClient::page_did_lose_request_server_connection(Optional<Utf16String> const& top_level_site)
@@ -2913,9 +2919,9 @@ void PageClient::run_javascript(StringView js_source)
     auto script = Web::HTML::ClassicScript::create("(client connection run_javascript)", script_source, settings, move(base_url));
 
     // Let evaluationStatus be the result of running the classic script script.
-    auto evaluation_status = script->run();
+    auto completed_normally = script->run();
 
-    if (evaluation_status.is_error())
+    if (!completed_normally)
         dbgln("Exception :(");
 }
 
@@ -3071,9 +3077,9 @@ Web::Compositor::CompositorHost const* PageClient::compositor_host() const
     return m_owner.compositor_host();
 }
 
-void PageClient::queue_screenshot_task(Optional<Web::UniqueNodeID> node_id)
+void PageClient::queue_screenshot_task(Optional<Web::UniqueNodeID> node_id, Web::ScreenshotOrigin origin)
 {
-    page().queue_screenshot_task(node_id);
+    page().queue_screenshot_task(node_id, origin);
 }
 
 }

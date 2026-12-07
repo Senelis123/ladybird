@@ -856,6 +856,47 @@
         ]
     },
     {
+        "name": "glCopyTexSubImage3D",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "zoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            }
+        ]
+    },
+    {
         "name": "glCreateProgram",
         "return": "GLuint",
         "category": "gen"
@@ -5024,6 +5065,7 @@
     {
         "name": "TexImage2DFromBitmap",
         "category": "builtin-command",
+        "carries_frame": true,
         "wire_command": [
             {
                 "type": "GLenum",
@@ -5074,6 +5116,7 @@
     {
         "name": "TexSubImage2DFromBitmap",
         "category": "builtin-command",
+        "carries_frame": true,
         "wire_command": [
             {
                 "type": "GLenum",
@@ -5128,6 +5171,7 @@
     {
         "name": "TexImage3DFromBitmap",
         "category": "builtin-command",
+        "carries_frame": true,
         "wire_command": [
             {
                 "type": "GLenum",
@@ -5182,6 +5226,7 @@
     {
         "name": "TexSubImage3DFromBitmap",
         "category": "builtin-command",
+        "carries_frame": true,
         "wire_command": [
             {
                 "type": "GLenum",

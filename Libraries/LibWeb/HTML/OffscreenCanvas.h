@@ -38,6 +38,7 @@ public:
     virtual ~OffscreenCanvas() override;
 
     JS::Object& relevant_global_object() const;
+    EnvironmentSettingsObject& relevant_settings_object() const;
 
     virtual GC::Ptr<Bindings::Wrappable> relevant_global_impl() const override { return m_global_object; }
 
@@ -74,6 +75,7 @@ public:
     virtual void did_change_canvas_content() override;
 
     WebIDL::ExceptionOr<GC::Ref<ImageBitmap>> transfer_to_image_bitmap();
+    void convert_to_blob(Optional<Bindings::ImageEncodeOptions> const&, GC::Ref<WebIDL::Promise>);
 
     void set_placeholder_link(Compositor::PlaceholderCanvasLink);
     void commit_to_placeholder();

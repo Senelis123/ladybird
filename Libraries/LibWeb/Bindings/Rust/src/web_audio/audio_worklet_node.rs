@@ -35,6 +35,7 @@ use super::audio_worklet_processor::AudioWorkletProcessor;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::interface::{
@@ -132,7 +133,7 @@ unsafe extern "C" {
         descriptor: unsafe extern "C" fn(*mut c_void, usize, f32, f32, f32, AutomationRate),
     ) -> bool;
     fn web_audio_worklet_global_scope(worklet: *mut c_void) -> *mut c_void;
-    fn web_audio_worklet_scope_realm(scope: *mut c_void) -> *mut c_void;
+    fn web_audio_worklet_scope_settings_object(scope: *mut c_void) -> *mut c_void;
     fn web_audio_worklet_processor_constructor(scope: *mut c_void, name: usize) -> *mut c_void;
     fn web_audio_worklet_set_pending_data(
         scope: *mut c_void,
@@ -141,7 +142,19 @@ unsafe extern "C" {
     );
     fn web_audio_worklet_clear_pending_data(scope: *mut c_void);
     fn web_audio_worklet_set_current_frame(scope: *mut c_void, current_frame: u64);
-    fn web_audio_worklet_queue_processor_error(node: *mut c_void, target: *mut c_void, global: *mut c_void, error: u64);
+    /// Queues a task to fire a processorerror event with the message at the target. Lends the message for the call.
+    fn web_audio_worklet_queue_processor_error(
+        node: *mut c_void,
+        target: *mut c_void,
+        global: *mut c_void,
+        message: usize,
+    );
+}
+
+/// The realm of the AudioWorkletGlobalScope, which is the realm of its settings object.
+fn worklet_scope_realm(scope: &CppCell) -> Gc<Realm> {
+    // SAFETY: The AudioWorkletGlobalScope is live, and LibWeb returns its live settings object.
+    unsafe { CppEnvironmentSettingsObject::from_raw(web_audio_worklet_scope_settings_object(scope.as_ptr())) }.realm()
 }
 
 struct PumpClient {
@@ -244,8 +257,7 @@ impl AudioWorkletNode {
             }
         }
         let scope = unsafe { CppCell::from_raw(web_audio_worklet_global_scope(worklet.as_ptr())) };
-        let worklet_realm: Gc<Realm> =
-            unsafe { Gc::from_non_null(NonNull::new(web_audio_worklet_scope_realm(scope.as_ptr()).cast()).unwrap()) };
+        let worklet_realm = worklet_scope_realm(&scope);
 
         // 2. Let node be this value; initialize node's AudioNode base with context and options.
         let parameter_map = AudioParamMap::create(vm);
@@ -506,8 +518,7 @@ impl AudioWorkletNode {
         // 4. Let deserializedPort be the result of StructuredDeserialize(serializedPort, the current Realm).
         // 5. Let deserializedOptions be the result of StructuredDeserialize(serializedOptions, the current Realm).
         // NB: The queued task carries the construction data with the port and options already deserialized.
-        let worklet_realm: Gc<Realm> =
-            unsafe { Gc::from_non_null(NonNull::new(web_audio_worklet_scope_realm(scope.as_ptr()).cast()).unwrap()) };
+        let worklet_realm = worklet_scope_realm(scope);
         with_temporary_execution_context_and_callbacks(worklet_realm, || {
             // 6. Let processorCtor be the result of looking up processorName on the AudioWorkletGlobalScope’s node name to processor constructor map.
             // NB: registerProcessor() checked that the processor constructor is a constructor.
@@ -579,9 +590,7 @@ impl AudioWorkletNode {
             return;
         }
 
-        let realm: Gc<Realm> = unsafe {
-            Gc::from_non_null(NonNull::new(web_audio_worklet_scope_realm(self.scope.as_ptr()).cast()).unwrap())
-        };
+        let realm = worklet_scope_realm(&self.scope);
 
         // Keep one execution context for the batch so its microtask checkpoint runs after all available quanta.
         with_temporary_execution_context_and_callbacks(realm, || {
@@ -811,12 +820,13 @@ impl AudioWorkletNode {
         // https://webaudio.github.io/web-audio-api/#dom-audioworkletnode-onprocessorerror
         // "...the processor will queue a task to fire an event named processorerror using ErrorEvent at the
         //  associated AudioWorkletNode."
+        let message = error.to_utf16_string_without_side_effects();
         unsafe {
             web_audio_worklet_queue_processor_error(
                 cell_into_abi(self.this()),
                 self.node.event_target().as_ptr(),
                 self.node.context_value().global_event_target().as_ptr(),
-                error.to_raw(),
+                message.raw_identity(),
             );
         };
     }

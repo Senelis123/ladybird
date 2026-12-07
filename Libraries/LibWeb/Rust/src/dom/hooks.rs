@@ -1016,6 +1016,9 @@ pub enum InputStep {
     /// Updates what shows the checkedness of the target, which just changed to the flag: its style, its accessibility
     /// data and its painting.
     CheckednessChanged,
+    /// CheckednessChanged for a target that the fragment parser just made and has not inserted yet, which is not
+    /// connected and has no style and no box, so that only its accessibility data can show its checkedness.
+    CheckednessOfNewElementChanged,
     /// Updates what shows the indeterminateness of the target, which just changed to the flag: its style, its
     /// accessibility data and its painting.
     IndeterminatenessChanged,
@@ -1037,6 +1040,9 @@ pub enum InputStep {
     ForgetUndoHistory,
     /// Shows or hides the decorations of the text input of the target, which follow its relevant value.
     UpdateTextInputDecorations,
+    /// Makes the text node of the editor of the target, a text input, where it has an editor but no text node yet, so
+    /// that the node can hold the raw text that is about to be written.
+    EnsureTextNode,
     /// Whether the value of the target parses as a URL.
     ValueParsesAsAURL,
     /// Whether the target shows the fields of a date and time control.
@@ -1701,6 +1707,13 @@ pub enum DetailsStep {
     /// tree, the slot that takes the summary, whose next sibling is the slot that takes the other children.
     /// https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
     CreateShadowTree,
+    /// Gives the slot of the internal shadow tree that takes the summary the default summary, which it does not have
+    /// yet, and gives the tree the style element that styles the default summary.
+    /// https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
+    CreateDefaultSummary,
+    /// Has the element prepared for style computation, which gives it its default summary if it still needs one then,
+    /// as it has no summary element child and no default summary.
+    DefaultSummaryMayBeNeeded,
     /// Has the slot of the internal shadow tree that takes the other children show them where the flag is true, the
     /// element being open, and hide them otherwise.
     UpdateShadowTreeStyle,
@@ -2231,6 +2244,9 @@ pub enum DialogStep {
     /// Has the style engine restyle the element, whose open attribute was set where the flag is true, and removed
     /// otherwise, and the elements whose style depends on it.
     OpenStateChanged,
+    /// Updates the inertness that a modal dialog blocking the element's node document gives, as the element's is modal
+    /// flag changed to the flag, once the top layer of the document is up to date with it.
+    BlockingChanged,
     /// Queues an element task on the user interaction task source given the element to fire an event named close at it.
     QueueCloseEventTask,
 }

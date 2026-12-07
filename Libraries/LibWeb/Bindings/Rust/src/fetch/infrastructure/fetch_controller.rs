@@ -8,22 +8,23 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Object, Realm, Root, Trace, Value, Vm};
+use libjs_rust::api::{Gc, Realm, Root, Trace, Value, Vm};
 
 use crate::bindings::Exception;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::promise::exception_value;
 use crate::html::structured_serialize::cpp::IPCSerializationRecord;
 use crate::html::structured_serialize::exports::structured_serialize_to_ipc_writer;
 
 unsafe extern "C" {
-    fn web_fetch_controller_create(global_object: *mut c_void) -> *mut c_void;
+    fn web_fetch_controller_create() -> *mut c_void;
     fn web_fetch_controller_terminate(controller: *mut c_void);
     fn web_fetch_controller_set_state_to_aborted(controller: *mut c_void);
     fn web_fetch_controller_reset_serialized_abort_reason(controller: *mut c_void) -> *mut c_void;
     fn web_fetch_controller_stop_request(controller: *mut c_void);
     fn web_fetch_controller_has_report_timing_steps(controller: *mut c_void) -> bool;
-    fn web_fetch_controller_report_timing(controller: *mut c_void, global_object: *mut c_void);
+    fn web_fetch_controller_report_timing(controller: *mut c_void, global_settings_object: *mut c_void);
 }
 
 /// https://fetch.spec.whatwg.org/#fetch-controller
@@ -37,9 +38,9 @@ impl PartialEq for CppFetchController {
 }
 
 impl CppFetchController {
-    pub(crate) fn create(global_object: Gc<Object>) -> Self {
-        // SAFETY: The global object is live, and LibWeb returns a new, live fetch controller.
-        Self(unsafe { CppCell::from_raw(web_fetch_controller_create(global_object.as_ptr().cast())) })
+    pub(crate) fn create() -> Self {
+        // SAFETY: LibWeb returns a new, live fetch controller.
+        Self(unsafe { CppCell::from_raw(web_fetch_controller_create()) })
     }
 
     pub(crate) fn from_lent(controller: &LentCppCell<cpp_class::FetchController>) -> Self {
@@ -117,10 +118,11 @@ impl CppFetchController {
         unsafe { web_fetch_controller_has_report_timing_steps(self.as_ptr()) }
     }
 
-    /// https://fetch.spec.whatwg.org/#finalize-and-report-timing
-    pub(crate) fn report_timing(&self, global_object: Gc<Object>) {
-        // SAFETY: The fetch controller and the global object are live.
-        unsafe { web_fetch_controller_report_timing(self.as_ptr(), global_object.as_ptr().cast()) };
+    /// https://fetch.spec.whatwg.org/#finalize-and-report-timing, given the relevant settings object of the global
+    /// object.
+    pub(crate) fn report_timing(&self, global_settings_object: &CppEnvironmentSettingsObject) {
+        // SAFETY: The fetch controller and the settings object are live.
+        unsafe { web_fetch_controller_report_timing(self.as_ptr(), global_settings_object.as_ptr()) };
     }
 }
 

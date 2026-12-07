@@ -53,7 +53,7 @@
 namespace Web::HTML {
 
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLLinkElement) == 448);
+static_assert(sizeof(HTMLLinkElement) == 312);
 #endif
 
 // https://html.spec.whatwg.org/multipage/images.html#select-an-image-source-from-a-source-set
@@ -69,7 +69,7 @@ static double device_pixel_ratio_of(EnvironmentSettingsObject& environment)
 
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
-    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
+    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
 }
 
 HTMLLinkElement::HTMLLinkElement(DOM::RustMadePrefix prefix)
@@ -530,7 +530,7 @@ void HTMLLinkElement::default_fetch_and_process_linked_resource(u64 fetch_genera
         self.process_linked_resource(success, response, origin_clean, successful_body_bytes);
     });
 
-    m_fetch_controller = Fetch::Fetching::fetch(HTML::relevant_realm(*this), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    m_fetch_controller = Fetch::Fetching::fetch(HTML::relevant_settings_object(*this), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 
     // AD-HOC: A stopped fetch, such as one of a document that was stopped, never processes its response. Stop blocking
     //         scripts, rendering and the load event on it then, as if the user agent had given up on loading it.
@@ -719,7 +719,7 @@ void HTMLLinkElement::fetch_and_process_linked_modulepreload_resource()
         // 2. Fire an event named load at el.
         link_element->dispatch_event(create_event_for_element(*link_element, HTML::EventNames::load));
     });
-    fetch_modulepreload_module_script_graph(relevant_realm(*this), *url, *destination, settings_object, options, on_complete);
+    fetch_modulepreload_module_script_graph(*url, *destination, settings_object, options, on_complete);
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#link-type-prefetch:fetch-and-process-the-linked-resource-2
@@ -763,7 +763,7 @@ void HTMLLinkElement::fetch_and_process_linked_prefetch_resource()
     // 7. The user agent should fetch request, with processResponseConsumeBody set to processPrefetchResponse. User
     //    agents may delay the fetching of request to prioritize other requests that are necessary for the current
     //    document.
-    m_fetch_controller = Fetch::Fetching::fetch(HTML::relevant_realm(*this), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    m_fetch_controller = Fetch::Fetching::fetch(HTML::relevant_settings_object(*this), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#linked-resource-fetch-setup-steps
@@ -921,7 +921,6 @@ static bool type_matches_destination(Utf16View type, Optional<Fetch::Infrastruct
 // https://html.spec.whatwg.org/multipage/links.html#preload
 void HTMLLinkElement::preload(LinkProcessingOptions& options, GC::Ptr<GC::Function<void(Fetch::Infrastructure::Response&)>> process_response)
 {
-    auto& realm = options.environment->realm();
     // 1. If options's type doesn't match options's destination, then return.
     if (!type_matches_destination(options.type, options.destination))
         return;
@@ -968,7 +967,7 @@ void HTMLLinkElement::preload(LinkProcessingOptions& options, GC::Ptr<GC::Functi
 
     // 10. Let reportTiming given a Document document be to report timing for controller given document's relevant global object.
     auto report_timing = GC::create_function(GC::Heap::the(), GC::captures(controller_holder), [](auto& controller_holder, DOM::Document const& document) {
-        controller_holder->controller()->report_timing(relevant_global_object(document));
+        controller_holder->controller()->report_timing(relevant_settings_object(document));
     });
 
     // 11. Set controller to the result of fetching request, with processResponseConsumeBody set to the following steps
@@ -1015,7 +1014,7 @@ void HTMLLinkElement::preload(LinkProcessingOptions& options, GC::Ptr<GC::Functi
             process_response->function()(response);
     });
 
-    auto controller = Fetch::Fetching::fetch(realm, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    auto controller = Fetch::Fetching::fetch(*options.environment, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
     controller_holder->set_controller(controller);
     entry->controller = controller;
 
@@ -1067,7 +1066,7 @@ void HTMLLinkElement::modulepreload(LinkProcessingOptions const& options)
     };
 
     auto on_complete = GC::create_function(GC::Heap::the(), [](GC::Ptr<Script>) { });
-    fetch_modulepreload_module_script_graph(settings_object.realm(), *url, *options.destination, settings_object, script_fetch_options, on_complete);
+    fetch_modulepreload_module_script_graph(*url, *options.destination, settings_object, script_fetch_options, on_complete);
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#extract-links-from-headers
@@ -1595,7 +1594,6 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
     if (document->page().client().is_headless())
         return;
 
-    auto& realm = document->relevant_settings_object().realm();
     // In the absence of a link with the icon keyword, for Document objects whose URL's scheme is an HTTP(S) scheme,
     // user agents may instead run these steps in parallel:
     if (document->has_active_favicon())
@@ -1636,9 +1634,6 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
     // 2. Fetch request, with processResponse set to the following steps given response response:
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
     fetch_algorithms_input.process_response = GC::create_function(GC::Heap::the(), GC::captures(document, request), [](auto& document, auto& request, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
-        auto& realm = document->relevant_settings_object().realm();
-        auto global = GC::Ref { realm.global_object() };
-
         auto mime_type = Fetch::Infrastructure::extract_mime_type(response->header_list());
 
         auto process_body = GC::create_function(GC::Heap::the(), GC::captures(document, request, mime_type), [](auto& document, auto& request, auto& mime_type, ByteBuffer body) {
@@ -1649,7 +1644,7 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
                         navigable->page().client().page_did_change_favicon(*favicon);
                 }));
         });
-        auto process_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) {
+        auto process_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) {
         });
 
         // Check for failed favicon response
@@ -1659,10 +1654,10 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
 
         // 1. Use response's unsafe response as an icon as if it had been declared using the icon keyword.
         if (auto body = response->unsafe_response()->body())
-            body->fully_read(realm, process_body, process_body_error, global);
+            body->fully_read(document->relevant_settings_object(), process_body, process_body_error, GC::Ref { document->relevant_settings_object() });
     });
 
-    Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    Fetch::Fetching::fetch(document->relevant_settings_object(), request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
 
 bool HTMLLinkElement::should_fetch_and_process_resource_type() const

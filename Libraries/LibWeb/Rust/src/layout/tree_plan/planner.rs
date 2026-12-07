@@ -485,7 +485,7 @@ impl SubtreePlan {
 
     /// Gives up the plan before anything of it is committed: the rows it put in free slots of the arena leave them free
     /// again. Answers the free slots of the arena, for the caller to give back.
-    pub(crate) fn discard(mut self) -> crate::fork_vec::ForkVec<u32> {
+    pub(crate) fn discard(mut self) -> (crate::fork_vec::ForkVec<u32>, usize) {
         let (_, reused) = self.take_rows();
         let claims = self.tree.claims();
         for rows in &reused {
@@ -2689,6 +2689,20 @@ impl<'a> Planner<'a> {
             // NB: The box of an SVG resource a graphics element references is built again with the element's list.
             let in_unit_list = std::mem::take(&mut self.in_unit_list);
             self.plan_svg_resources(element, node, *svg_attributes);
+            self.in_unit_list = in_unit_list;
+        } else if self.engine.element_adjustment_facts(element) & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT != 0
+            && let Some(clip_path) = self
+                .arena
+                .element_by_svg_reference(element, svg_attributes.clip_path_reference_atom)
+                .filter(|&resolved| {
+                    self.engine.element_adjustment_facts(resolved) & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT
+                        != 0
+                })
+        {
+            // NB: A <clipPath> is clipped by the clipping path its own clip-path references.
+            //     https://drafts.fxtf.org/css-masking/#ClipPathElement
+            let in_unit_list = std::mem::take(&mut self.in_unit_list);
+            self.plan_svg_mask_or_clip_path(element, node, clip_path);
             self.in_unit_list = in_unit_list;
         }
         if can_have_children && !children_are_discarded && !self.has_svg_root && !plans_window {

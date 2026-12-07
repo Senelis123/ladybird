@@ -10,7 +10,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{Gc, MarkedVec, Object, Trace, Value, Vm};
+use libjs_rust::api::{MarkedVec, Trace, Value, Vm};
 use liburl_rust::origin::{Host, Origin};
 use liburl_rust::{FfiOrigin, FfiUrlHost, Url};
 use libweb_rust::dom::bindings::{
@@ -21,6 +21,7 @@ use libweb_rust::dom::node::NodeCell;
 use libweb_rust::web_animations::TimelineRecordRef;
 
 use super::document_or_shadow_root::{NodeCollection, node_collection};
+use super::fragment_directive::FragmentDirective;
 use super::node::node_of;
 pub(crate) use super::node::{
     append, child_element_count, first_element_child, get_element_by_id, last_element_child, prepend, replace_children,
@@ -32,15 +33,16 @@ use crate::animations::animation_timeline::{AnyAnimationTimeline, timeline_objec
 use crate::animations::document_or_shadow_root;
 use crate::animations::document_timeline::DocumentTimeline;
 use crate::bindings::callback::{CallbackInterface, CallbackInterfaceObject};
-use crate::bindings::conversions::{CppInterface, UsvString, window_proxy_in_realm};
+use crate::bindings::conversions::{CppInterface, UsvString, window_proxy_in_realm, window_proxy_object};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class, vm_of_cell};
 use crate::bindings::dom_node::{
     DomNode, check_validity, dom_exception, hook_exception, kept_collection, validate_and_extract_exception,
     wrapped_cpp_object,
 };
 use crate::bindings::dom_range::DomRange;
+use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
-use crate::bindings::promise::{WebIdlPromise, promise_from_abi};
+use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::css::font_face_set::FontFaceSet;
 use crate::html::custom_element_registry::CustomElementRegistry;
@@ -55,7 +57,7 @@ use crate::x_path::x_path_expression::XPathExpression;
 use crate::x_path::x_path_result::XPathResult;
 
 unsafe extern "C" {
-    fn web_dom_document_create_for_constructor(realm: *mut c_void) -> *mut c_void;
+    fn web_dom_document_create_for_constructor(window: *mut c_void) -> *mut c_void;
     fn web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(
         host_suffix_string: usize,
         original_host: *const FfiUrlHost,
@@ -845,7 +847,7 @@ unsafe extern "C" {
     ) -> bool;
     fn web_dom_document_run(document: *mut c_void, steps: DocumentSteps);
     fn web_dom_document_exit_fullscreen(document: *mut c_void, promise: *mut c_void);
-    fn web_dom_document_exit_picture_in_picture(document: *mut c_void) -> *mut c_void;
+    fn web_dom_document_exit_picture_in_picture(document: *mut c_void, promise: *mut c_void);
 }
 
 /// The string of the document, which C++ keeps.
@@ -1028,8 +1030,11 @@ pub(crate) fn compat_mode(this: &DomNode, _: &mut CallContext) -> WebIdlResult<U
 }
 
 /// https://wicg.github.io/scroll-to-text-fragment/#dom-document-fragmentdirective
-pub(crate) fn fragment_directive(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
-    Ok(document_object(this, cx, DocumentObject::FragmentDirective).expect("a document has a FragmentDirective"))
+pub(crate) fn fragment_directive(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Ref<FragmentDirective>> {
+    // SAFETY: The node is a live document, which keeps its FragmentDirective.
+    let fragment_directive = unsafe { web_dom_document_object(document_ptr(this), DocumentObject::FragmentDirective) };
+    // SAFETY: LibWeb returns the cell of a live FragmentDirective.
+    Ok(unsafe { cell_from_abi(fragment_directive) })
 }
 
 /// https://html.spec.whatwg.org/multipage/browsers.html#dom-document-domain
@@ -1079,9 +1084,8 @@ pub(crate) fn default_view(this: &DomNode, _: &mut CallContext) -> WebIdlResult<
     // NB: The conversion to a JS value finds the object that scripts of the realm of the call see for the WindowProxy.
     // SAFETY: The node is a live document.
     let window_proxy = unsafe { web_dom_document_default_view(document_ptr(this)) };
-    // SAFETY: LibWeb returns null or the live object of a WindowProxy.
-    Ok(NonNull::new(window_proxy.cast::<Object>())
-        .map(|window_proxy| unsafe { CppInterface::from_wrapper(Gc::from_non_null(window_proxy)) }))
+    // SAFETY: LibWeb returns null or a live WindowProxy.
+    Ok(unsafe { window_proxy_object(window_proxy) })
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#designMode
@@ -1439,9 +1443,10 @@ pub(crate) fn webkit_exit_fullscreen(this: &DomNode, _: &mut CallContext) -> Web
 }
 
 /// https://w3c.github.io/picture-in-picture/#dom-document-exitpictureinpicture
-pub(crate) fn exit_picture_in_picture(this: &DomNode, _: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
-    // SAFETY: The node is a live document, and LibWeb returns a live promise.
-    Ok(unsafe { promise_from_abi(web_dom_document_exit_picture_in_picture(document_ptr(this))) })
+pub(crate) fn exit_picture_in_picture(this: &DomNode, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    // SAFETY: The node is a live document, and the promise is live.
+    unsafe { web_dom_document_exit_picture_in_picture(document_ptr(this), promise.as_ptr().cast()) };
+    Ok(())
 }
 
 /// https://w3c.github.io/selection-api/#dom-document-getselection
@@ -1460,8 +1465,10 @@ pub(crate) fn construct(cx: &mut CallContext) -> WebIdlResult<DomNode> {
     // The new Document() constructor steps are to set this’s origin to the origin of current global object’s
     // associated Document.
     // NB: C++ creates the document, with the Window of the current realm as its relevant global object.
-    // SAFETY: The realm is live, and its global object is a Window, as Document is exposed only to Window.
-    let document = unsafe { web_dom_document_create_for_constructor(cx.realm().as_ptr().cast()) };
+    let window = window_from_global_object(cx.realm().global_object())
+        .expect("Document is exposed only to Window, so the current global object is a Window");
+    // SAFETY: The Window is live.
+    let document = unsafe { web_dom_document_create_for_constructor(window.as_ptr()) };
     // SAFETY: LibWeb returns a live Document.
     Ok(unsafe { DomNode::from_ptr(document) }.expect("LibWeb creates the document"))
 }
