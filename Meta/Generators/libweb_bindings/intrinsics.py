@@ -12,6 +12,9 @@ from typing import TextIO
 from Generators.libweb_bindings.context import GenerationContext
 from Generators.libweb_bindings.cpp_types import fully_qualified_name_for_interface
 from Generators.libweb_bindings.cpp_types import implementation_header_for_interface
+from Generators.libweb_bindings.intrinsic_objects import ensure_constructor
+from Generators.libweb_bindings.intrinsic_objects import ensure_namespace
+from Generators.libweb_bindings.intrinsic_objects import ensure_prototype
 from Generators.libweb_bindings.named_and_indexed_properties import create_named_properties_object_function_name
 from Generators.libweb_bindings.named_and_indexed_properties import interface_supports_named_properties
 from Generators.libweb_bindings.named_and_indexed_properties import named_properties_object_name
@@ -49,6 +52,7 @@ class InterfaceSets:
     window_exposed: List[Interface] = field(default_factory=list)
     dedicated_worker_exposed: List[Interface] = field(default_factory=list)
     shared_worker_exposed: List[Interface] = field(default_factory=list)
+    service_worker_exposed: List[Interface] = field(default_factory=list)
     audio_worklet_exposed: List[Interface] = field(default_factory=list)
 
     def add_interface(self, interface: Interface) -> None:
@@ -68,6 +72,9 @@ class InterfaceSets:
 
         if "SharedWorker" in exposures:
             self.shared_worker_exposed.append(interface)
+
+        if "ServiceWorker" in exposures:
+            self.service_worker_exposed.append(interface)
 
         # "Worklet" is the union of all worklet global scope types; AudioWorklet is the only one we have.
         if "AudioWorklet" in exposures or "Worklet" in exposures:
@@ -181,11 +188,11 @@ def interface_prototype_has_immutable_prototype(interface: Interface) -> bool:
 #     constructor".
 def interface_prototype_host_class(interface: Interface) -> str:
     flags = "JS_HOST_CLASS_IMMUTABLE_PROTOTYPE" if interface_prototype_has_immutable_prototype(interface) else "0"
-    return f'JS::make_host_class(JS_HOST_CLASS_OBJECT, "{interface.name}"sv, &interface_prototype_object_parent_host_class, nullptr, &metadata, {flags})'
+    return f'JS::make_host_class(JS_HOST_CLASS_OBJECT, "{interface.name}"sv, &web_bindings_interface_prototype_object_parent_host_class, nullptr, &metadata, {flags})'
 
 
 def interface_constructor_host_class(name: str, metadata_variable: str) -> str:
-    return f'JS::make_host_class(JS_HOST_CLASS_FUNCTION, "{name}"sv, &interface_constructor_parent_host_class, &interface_constructor_hooks, &{metadata_variable}, JS_HOST_CLASS_HAS_CONSTRUCTOR)'
+    return f'JS::make_host_class(JS_HOST_CLASS_FUNCTION, "{name}"sv, &web_bindings_interface_constructor_parent_host_class, &web_bindings_interface_object_hooks, &{metadata_variable}, JS_HOST_CLASS_HAS_CONSTRUCTOR)'
 
 
 def lookup_legacy_constructor(interface: Interface) -> Optional[LegacyConstructor]:
@@ -208,6 +215,12 @@ def write_intrinsic_definitions_header(out: TextIO, interface_sets: InterfaceSet
 #include <AK/Types.h>
 #include <LibJS/HostObjectABI.h>
 
+namespace Web::HTML {
+
+struct EnvironmentSettingsObject;
+
+}
+
 namespace Web::Bindings {
 
 enum class InterfaceName : u16 {
@@ -221,7 +234,7 @@ enum class InterfaceName : u16 {
     out.write(
         """};
 
-bool is_exposed(InterfaceName, JS::Realm const&);
+bool is_exposed(InterfaceName, HTML::EnvironmentSettingsObject&);
 """
     )
     write_ensure_web_prototype_declaration(out)
@@ -248,6 +261,7 @@ def write_intrinsic_definitions_implementation(
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/SharedWorkerGlobalScope.h>
 #include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
 #include <LibWeb/WebAudio/AudioWorkletGlobalScope.h>
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 """
@@ -269,39 +283,44 @@ namespace Web::Bindings {
     write_global_exposed_switch(out, "window", interface_sets.window_exposed)
     write_global_exposed_switch(out, "dedicated_worker", interface_sets.dedicated_worker_exposed)
     write_global_exposed_switch(out, "shared_worker", interface_sets.shared_worker_exposed)
+    write_global_exposed_switch(out, "service_worker", interface_sets.service_worker_exposed)
     write_global_exposed_switch(out, "audio_worklet", interface_sets.audio_worklet_exposed)
 
     out.write(
         """
 // An interface, callback interface, namespace, or member construct is exposed in a given realm realm if the following steps return true:
-bool is_exposed(InterfaceName name, JS::Realm const& realm)
+// NB: The realm is the principal realm of the settings object: what these steps read is the same in every world.
+bool is_exposed(InterfaceName name, HTML::EnvironmentSettingsObject& settings)
 {
-    auto const& global_object = realm.global_object();
+    auto const& global_object = settings.global_object_impl();
 
     // 1. If construct’s exposure set is not *, and realm.[[GlobalObject]] does not implement an interface that is in construct’s exposure set, then return false.
-    if (window_from_global_object(global_object)) {
+    if (is<HTML::Window>(global_object)) {
        if (!is_window_exposed(name))
            return false;
-    } else if (impl_from<HTML::DedicatedWorkerGlobalScope>(&global_object)) {
+    } else if (is<HTML::DedicatedWorkerGlobalScope>(global_object)) {
        if (!is_dedicated_worker_exposed(name))
            return false;
-    } else if (impl_from<HTML::SharedWorkerGlobalScope>(&global_object)) {
+    } else if (is<HTML::SharedWorkerGlobalScope>(global_object)) {
         if (!is_shared_worker_exposed(name))
             return false;
-    } else if (impl_from<WebAudio::AudioWorkletGlobalScope>(&global_object)) {
+    } else if (is<ServiceWorker::ServiceWorkerGlobalScope>(global_object)) {
+        if (!is_service_worker_exposed(name))
+            return false;
+    } else if (is<WebAudio::AudioWorkletGlobalScope>(global_object)) {
         if (!is_audio_worklet_exposed(name))
             return false;
     } else {
-        TODO(); // FIXME: ServiceWorkerGlobalScope and non-audio WorkletGlobalScopes.
+        TODO(); // FIXME: Non-audio WorkletGlobalScopes.
     }
 
     // 2. If realm’s settings object is not a secure context, and construct is conditionally exposed on
     //    [SecureContext], then return false.
-    if (is_secure_context_interface(name) && HTML::is_non_secure_context(principal_host_defined_environment_settings_object(realm)))
+    if (is_secure_context_interface(name) && HTML::is_non_secure_context(settings))
         return false;
 
     // AD-HOC: Do not expose experimental interfaces unless the global switch or a site-compatibility rule says so.
-    if (is_experimental_interface(name) && !HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(principal_host_defined_environment_settings_object(realm), experimental_interface_name(name)))
+    if (is_experimental_interface(name) && !HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(settings, experimental_interface_name(name)))
         return false;
 
     // AD-HOC: An interface only one engine has exists only while the navigator claims to be that engine.
@@ -448,12 +467,14 @@ def write_global_exposed_switch(out: TextIO, global_name: str, interfaces: List[
 def write_namespace_creation(out: TextIO, interface: Interface, interfaces: List[Interface]) -> None:
     out.write(
         f"""template<>
-void create_web_namespace<{interface.namespace_class}>(JS::Realm& realm)
+void create_web_namespace<{interface.namespace_class}>(void* raw_realm)
 {{
+    auto& realm = *static_cast<JS::Realm*>(raw_realm);
+
     // https://webidl.spec.whatwg.org/#namespace-object
     auto namespace_object = JS::Object::create(realm, realm.intrinsics().object_prototype());
     {interface.namespace_class}::initialize(realm, namespace_object);
-    remember_intrinsic(realm, IntrinsicKind::Namespace, "{interface.name}"_utf16_fly_string, *namespace_object);
+    web_bindings_set_intrinsic(raw_realm, IntrinsicKind::Namespace, "{interface.name}"_utf16_fly_string.raw_identity(), JS::HostABI::object_to_abi(namespace_object.ptr()));
 
     [[maybe_unused]] static constexpr u8 attr = JS::Attribute::Writable | JS::Attribute::Configurable;
 """
@@ -464,7 +485,7 @@ void create_web_namespace<{interface.namespace_class}>(JS::Realm& realm)
             continue
 
         out.write(
-            f"""    namespace_object->define_intrinsic_accessor("{owned_interface.name}"_utf16_fly_string, attr, [](auto& realm) -> JS::Value {{ return &Bindings::ensure_web_constructor<{owned_interface.prototype_class}>(realm, "{interface.name}.{owned_interface.name}"_utf16_fly_string); }});
+            f"""    namespace_object->define_intrinsic_accessor("{owned_interface.name}"_utf16_fly_string, attr, [](auto& realm) -> JS::Value {{ return &{ensure_constructor(owned_interface.prototype_class, f"{interface.name}.{owned_interface.name}")}; }});
 """
         )
 
@@ -474,25 +495,30 @@ void create_web_namespace<{interface.namespace_class}>(JS::Realm& realm)
     )
 
 
-# FIXME: The interface prototype objects and the interface objects of the interfaces implemented in Rust are still
-#        created by this generated C++, which only finds and remembers them through the Rust tables of the realm.
+def create_interface_objects_call(interface: Interface) -> str:
+    return f"""    web_bindings_create_interface_prototype_object_and_interface_object(&realm, metadata.prototype_host_class, metadata.constructor_host_class,
+        "{interface.name}"_utf16_fly_string.raw_identity(), "{interface.namespaced_name}"_utf16_fly_string.raw_identity(),
+        [](void* realm, JSObject* prototype) {{ {interface.prototype_class}::initialize(*static_cast<JS::Realm*>(realm), *JS::HostABI::object_from_abi(prototype)); }},
+        [](void* realm, JSObject* constructor) {{ {interface.constructor_class}::initialize(*static_cast<JS::Realm*>(realm), static_cast<JS::NativeFunction&>(*JS::HostABI::object_from_abi(constructor))); }});
+"""
+
+
+# FIXME: The Rust bindings create the interface prototype objects and the interface objects of the interfaces
+#        implemented in Rust when this generated C++ asks them to, and set them up through the initialize functions
+#        of its generated classes.
 def write_interface_creation(out: TextIO, interface: Interface) -> None:
     if interface.is_callback_interface:
         out.write(
             f"""template<>
-WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
+WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(void* raw_realm)
 {{
+    auto& realm = *static_cast<JS::Realm*>(raw_realm);
     static constexpr InterfaceObjectMetadata metadata {{
         .namespaced_name = "{interface.namespaced_name}"sv,
-        .utf16_name = "{interface.name}"sv,
-        .utf16_namespaced_name = "{interface.namespaced_name}"sv,
-        .initialize_constructor = &{interface.constructor_class}::initialize,
-        .initialize_prototype = &{interface.prototype_class}::initialize,
         .prototype_host_class = {interface_prototype_host_class(interface)},
         .constructor_host_class = {interface_constructor_host_class(interface.name, "metadata")},
     }};
-    create_web_prototype_and_constructor(realm, metadata);
-}}
+{create_interface_objects_call(interface)}}}
 """
         )
         return
@@ -505,18 +531,15 @@ WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(J
 
     out.write(
         f"""template<>
-WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
+WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(void* raw_realm)
 {{
+    auto& realm = *static_cast<JS::Realm*>(raw_realm);
 """
     )
 
     out.write(
         f"""    static constexpr InterfaceObjectMetadata metadata {{
         .namespaced_name = "{interface.namespaced_name}"sv,
-        .utf16_name = "{interface.name}"sv,
-        .utf16_namespaced_name = "{interface.namespaced_name}"sv,
-        .initialize_constructor = &{interface.constructor_class}::initialize,
-        .initialize_prototype = &{interface.prototype_class}::initialize,
         .construct = &{interface.constructor_class}::construct,
         .prototype_host_class = {interface_prototype_host_class(interface)},
         .constructor_host_class = {interface_constructor_host_class(interface.name, "metadata")},
@@ -529,11 +552,11 @@ WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(J
     if interface_supports_named_properties(interface):
         out.write(
             f"""    auto named_properties_object = {create_named_properties_object_function_name(interface)}(realm);
-    remember_intrinsic(realm, IntrinsicKind::Prototype, "{named_properties_object_name(interface)}"_utf16_fly_string, *named_properties_object);
+    web_bindings_set_intrinsic(raw_realm, IntrinsicKind::Prototype, "{named_properties_object_name(interface)}"_utf16_fly_string.raw_identity(), JS::HostABI::object_to_abi(named_properties_object.ptr()));
 """
         )
 
-    out.write("    create_web_prototype_and_constructor(realm, metadata);\n")
+    out.write(create_interface_objects_call(interface))
 
     legacy_constructor = lookup_legacy_constructor(interface)
     if legacy_constructor is not None:
@@ -543,17 +566,11 @@ WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(J
     // https://webidl.spec.whatwg.org/#legacy-factory-functions
     static constexpr InterfaceObjectMetadata legacy_factory_function_metadata {{
         .namespaced_name = "{legacy_constructor.name}"sv,
-        .utf16_name = "{legacy_constructor.name}"sv,
-        .utf16_namespaced_name = "{legacy_constructor.name}"sv,
-        .ensure_interface_prototype_object = [](JS::Realm& realm) -> JS::Object& {{ return Web::Bindings::ensure_web_prototype<{interface.prototype_class}>(realm, "{interface.namespaced_name}"_utf16_fly_string); }},
-        .construct = [](JS::HostFunction& constructor, JS::FunctionObject& new_target) -> JS::ThrowCompletionOr<GC::Ref<JS::Object>> {{
-            auto object = TRY(JS::HostABI::completion_from_abi<JS::Value>({legacy_constructor.entry_point}(JS::HostABI::object_to_abi(&constructor), JS::HostABI::object_to_abi(&new_target))));
-            return GC::Ref {{ object.as_object() }};
-        }},
-        .function_length = {legacy_constructor.length},
+        .construct = &{legacy_constructor.entry_point},
         .constructor_host_class = {interface_constructor_host_class(legacy_constructor.name, "legacy_factory_function_metadata")},
     }};
-    create_legacy_factory_function(realm, legacy_factory_function_metadata);
+    auto& legacy_factory_function_prototype = {ensure_prototype(interface.prototype_class, interface.namespaced_name)};
+    web_bindings_create_legacy_factory_function(&realm, legacy_factory_function_metadata.constructor_host_class, "{legacy_constructor.name}"_utf16_fly_string.raw_identity(), {legacy_constructor.length}, JS::HostABI::object_to_abi(&legacy_factory_function_prototype));
 """
         )
 
@@ -575,11 +592,12 @@ def write_iterator_prototype_creation(out: TextIO, interface: Interface) -> None
     for iterator_name, parent_prototype_intrinsic in iterator_prototypes:
         out.write(
             f"""template<>
-WEB_API void create_web_prototype_and_constructor<{iterator_name}Prototype>(JS::Realm& realm)
+WEB_API void create_web_prototype_and_constructor<{iterator_name}Prototype>(void* raw_realm)
 {{
+    auto& realm = *static_cast<JS::Realm*>(raw_realm);
     auto prototype = JS::Object::create(realm, realm.intrinsics().{parent_prototype_intrinsic}());
     {iterator_name}Prototype::initialize(realm, prototype);
-    remember_intrinsic(realm, IntrinsicKind::Prototype, "{iterator_name}"_utf16_fly_string, *prototype);
+    web_bindings_set_intrinsic(raw_realm, IntrinsicKind::Prototype, "{iterator_name}"_utf16_fly_string.raw_identity(), JS::HostABI::object_to_abi(prototype.ptr()));
 }}
 """
         )
@@ -604,7 +622,9 @@ void add_{snake_name}_exposed_interfaces(JS::Object&);
 def write_exposed_interface_implementation(out: TextIO, class_name: str, exposed_interfaces: List[Interface]) -> None:
     snake_name = title_case_to_snake_case(class_name)
     out.write(
-        f"""#include <LibJS/Runtime/Object.h>
+        f"""#include <LibJS/HostClassBuilder.h>
+#include <LibJS/Runtime/FunctionObject.h>
+#include <LibJS/Runtime/Object.h>
 #include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/{class_name}ExposedInterfaces.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -625,8 +645,8 @@ void add_{snake_name}_exposed_interfaces(JS::Object& global)
 {{
     static constexpr u8 attr = JS::Attribute::Writable | JS::Attribute::Configurable;
 
-    [[maybe_unused]] bool is_secure_context = HTML::is_secure_context(HTML::relevant_settings_object(global));
-    [[maybe_unused]] auto& global_settings = HTML::relevant_settings_object(global);
+    [[maybe_unused]] auto& global_settings = HTML::principal_realm_settings_object(global.shape().realm());
+    [[maybe_unused]] bool is_secure_context = HTML::is_secure_context(global_settings);
 """
     )
 
@@ -659,7 +679,7 @@ def write_interface_global_accessor(out: TextIO, class_name: str, interface: Int
 
     def write_constructor_accessor(name: str, constructor_name: str) -> None:
         out.write(
-            f'{indentation}global.define_intrinsic_accessor("{name}"_utf16_fly_string, attr, [](auto& realm) -> JS::Value {{ return &ensure_web_constructor<{interface.prototype_class}>(realm, "{constructor_name}"_utf16_fly_string); }});\n'
+            f'{indentation}global.define_intrinsic_accessor("{name}"_utf16_fly_string, attr, [](auto& realm) -> JS::Value {{ return &{ensure_constructor(interface.prototype_class, constructor_name)}; }});\n'
         )
 
     if "SecureContext" in interface.extended_attributes:
@@ -725,7 +745,7 @@ def write_interface_global_accessor(out: TextIO, class_name: str, interface: Int
 
 def write_namespace_global_accessor(out: TextIO, interface: Interface) -> None:
     out.write(
-        f"""    global.define_intrinsic_accessor("{interface.name}"_utf16_fly_string, attr, [](auto& realm) -> JS::Value {{ return &ensure_web_namespace<{interface.namespace_class}>(realm, "{interface.name}"_utf16_fly_string); }});
+        f"""    global.define_intrinsic_accessor("{interface.name}"_utf16_fly_string, attr, [](auto& realm) -> JS::Value {{ return &{ensure_namespace(interface.namespace_class, interface.name)}; }});
 """
     )
 

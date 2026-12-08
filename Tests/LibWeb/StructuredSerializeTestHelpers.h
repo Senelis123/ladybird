@@ -31,8 +31,8 @@
 #include <LibWeb/Bindings/IntrinsicDefinitions.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PredefinedColorSpace.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/Bindings/Testing.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Crypto/CryptoKey.h>
@@ -41,6 +41,7 @@
 #include <LibWeb/FileAPI/Blob.h>
 #include <LibWeb/Geometry/DOMPoint.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Platform/FontPlugin.h>
@@ -113,13 +114,37 @@ inline void append_storage_ascii_utf16(Vector<u8>& bytes, StringView ascii)
     bytes.append(ascii.bytes().data(), ascii.length());
 }
 
-// CryptoKey needs the principal realm below because it is [SecureContext].
+// A window for the tests, whose realm stays the current realm. CryptoKey needs the principal realm below because it
+// is [SecureContext].
+inline TestWindow& test_window()
+{
+    static auto& test_window = *new TestWindow { create_test_window() };
+    return test_window;
+}
+
 inline JS::Realm& test_realm()
 {
-    static GC::Root<JS::Realm> realm;
-    if (!realm)
-        realm = Web::Bindings::create_a_simple_javascript_realm();
-    return *realm;
+    return *test_window().realm;
+}
+
+inline Web::HTML::EnvironmentSettingsObject& test_settings()
+{
+    return test_window().window->relevant_settings_object();
+}
+
+// The wrapper of the object in the realm of the settings object, which the realm keeps.
+template<typename T>
+inline JS::Object& wrap_for_testing(Web::HTML::EnvironmentSettingsObject& settings_object, JS::Realm& realm, T& object)
+{
+    auto name = "wrapperForTesting"_utf16_fly_string;
+    Web::Bindings::define_global_for_testing(settings_object, name, object);
+    return MUST(realm.global_object().get(name)).as_object();
+}
+
+template<typename T>
+inline JS::Object& wrap_for_testing(T& object)
+{
+    return wrap_for_testing(test_settings(), test_realm(), object);
 }
 
 // A data holder as C++ carries it: the bytes and attachments that its writers added, then its channel ends, of which
@@ -202,16 +227,14 @@ template<typename T>
 requires(IsConvertible<T*, Web::Bindings::Wrappable*>)
 inline Web::HTML::StorageSerializationRecord storage_serialize(GC::Ref<T> object)
 {
-    auto& realm = test_realm();
-    auto& wrapper = Web::Bindings::wrap(realm, static_cast<Web::Bindings::Wrappable&>(*object));
+    auto& wrapper = wrap_for_testing(static_cast<Web::Bindings::Wrappable&>(*object));
     return MUST(structured_serialize_for_storage(JS::Value(&wrapper)));
 }
 
 template<Web::Bindings::RustInterfaceHandle T>
 inline Web::HTML::StorageSerializationRecord storage_serialize(GC::Ref<T> object)
 {
-    auto& realm = test_realm();
-    auto& wrapper = Web::Bindings::wrap(realm, *object);
+    auto& wrapper = wrap_for_testing(*object);
     return MUST(structured_serialize_for_storage(JS::Value(&wrapper)));
 }
 
@@ -219,16 +242,14 @@ template<typename T>
 requires(IsConvertible<T*, Web::Bindings::Wrappable*>)
 inline Web::HTML::IPCSerializationRecord structured_serialize(GC::Ref<T> object)
 {
-    auto& realm = test_realm();
-    auto& wrapper = Web::Bindings::wrap(realm, static_cast<Web::Bindings::Wrappable&>(*object));
+    auto& wrapper = wrap_for_testing(static_cast<Web::Bindings::Wrappable&>(*object));
     return MUST(structured_serialize(JS::Value(&wrapper)));
 }
 
 template<Web::Bindings::RustInterfaceHandle T>
 inline Web::HTML::IPCSerializationRecord structured_serialize(GC::Ref<T> object)
 {
-    auto& realm = test_realm();
-    auto& wrapper = Web::Bindings::wrap(realm, *object);
+    auto& wrapper = wrap_for_testing(*object);
     return MUST(structured_serialize(JS::Value(&wrapper)));
 }
 
@@ -407,13 +428,13 @@ inline Web::HTML::StorageSerializationRecord frozen_image_data_record(ReadonlyBy
 }
 
 // CryptoKey is [SecureContext], and WebAssembly module compilation consults Content Security Policy, so they need a principal realm.
-inline JS::Realm& principal_test_realm()
+inline TestWindow& principal_test_window()
 {
-    static GC::Root<JS::Realm> realm;
-    if (!realm) {
+    static TestWindow* principal_test_window;
+    if (!principal_test_window) {
         auto& vm = test_realm().vm();
         auto depth = vm.execution_context_stack().size();
-        realm = Web::Bindings::create_a_principal_javascript_realm();
+        principal_test_window = new TestWindow { create_test_window() };
         while (vm.execution_context_stack().size() > depth)
             vm.pop_execution_context();
 
@@ -421,18 +442,26 @@ inline JS::Realm& principal_test_realm()
         static Web::Platform::FontPlugin font_plugin { false };
         Web::Platform::FontPlugin::install(font_plugin);
 
-        auto* window = Web::HTML::window_from_global_object(realm->global_object());
-        VERIFY(window);
-
-        auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(*realm);
-        auto document = Web::DOM::Document::create(Web::Bindings::principal_host_defined_page(*realm), *window, settings.creation_url);
-        window->set_associated_document(document);
-        document->set_window(*window);
+        auto& window = *principal_test_window->window;
+        auto& settings = window.relevant_settings_object();
+        auto document = Web::DOM::Document::create(settings.page(), window, settings.creation_url);
+        window.set_associated_document(document);
+        document->set_window(window);
 
         // A FileSystemHandle is only deserialized in an environment of the origin that it was serialized in.
         document->set_origin(URL::Origin { "https"_string, URL::Host { "example.com"_string }, {} });
     }
-    return *realm;
+    return *principal_test_window;
+}
+
+inline JS::Realm& principal_test_realm()
+{
+    return *principal_test_window().realm;
+}
+
+inline Web::HTML::EnvironmentSettingsObject& principal_test_settings()
+{
+    return principal_test_window().window->relevant_settings_object();
 }
 
 // The origin of the principal realm, serialized.
@@ -476,17 +505,8 @@ inline Vector<FileSystemHandleGolden> file_system_handle_goldens()
 
 inline JS::ThrowCompletionOr<JS::Value> principal_storage_deserialize(Web::HTML::StorageSerializationRecord const& record)
 {
-    auto& realm = principal_test_realm();
-    auto& vm = realm.vm();
-    auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(realm);
-    auto depth = vm.execution_context_stack().size();
-    vm.push_execution_context(settings.realm_execution_context());
-
-    auto result = structured_deserialize(record, realm);
-
-    while (vm.execution_context_stack().size() > depth)
-        vm.pop_execution_context();
-    return result;
+    Web::HTML::TemporaryExecutionContext execution_context { principal_test_settings() };
+    return structured_deserialize(record, principal_test_realm());
 }
 
 // `declared_handle_size` lets tests overstate the raw ByteBuffer handle length.

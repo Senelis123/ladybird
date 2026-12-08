@@ -79,6 +79,8 @@ public:
     u32 network_body_pump_count() const;
     void gc_async(bool move_cells, GC::Ref<WebIDL::Promise>);
     WebIDL::UnsignedLongLong discard_decoded_image_frames();
+    String decoded_image_frame_size(DOM::Element&);
+    void set_delay_before_decoding_images_smaller(WebIDL::UnsignedLong milliseconds);
     WebIDL::UnsignedLongLong message_port_pending_outgoing_message_count(HTML::MessagePort&);
     bool html_collection_has_valid_cache(DOM::HTMLCollection&);
     void fail_next_message_port_transfer(HTML::MessagePort&);
@@ -90,6 +92,7 @@ public:
     void hit_test(double x, double y, void* context, WebDriver::JSONNodeSteps);
     void take_context_menu_request(void* context, WebDriver::JSONNodeSteps);
     bool select_word_for_dictionary_lookup(double x, double y);
+    void copy_context_menu_image();
     void toggle_media_context_menu_picture_in_picture();
     void set_media_context_menu_playback_rate(double);
 
@@ -157,7 +160,6 @@ public:
     Utf16String devtools_log(ReadonlySpan<JSValue> arguments);
     Utf16String devtools_logged_properties(u64 object_id);
     Utf16String devtools_log_table(JSValue table_data);
-    void set_long_stack_traces_enabled(bool);
     Optional<Vector<String>> complete_console_input(Utf16String const& input);
 
     void find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive, bool dim_page);
@@ -197,6 +199,9 @@ public:
     bool set_disk_cache_enabled_for_navigations(bool enabled);
     void simulate_request_server_connection_loss();
     void simulate_worker_request_server_connection_loss();
+    void terminate_service_worker(GC::Ref<ServiceWorker::ServiceWorker>);
+    void kill_service_worker_process(GC::Ref<ServiceWorker::ServiceWorker>);
+    void reload_stored_service_worker_registrations();
     WebIDL::ExceptionOr<void> send_bad_ipc_message_for_testing(Utf16String const& kind);
     WebIDL::ExceptionOr<void> set_content_blockers(Utf16String const& patterns);
     WebIDL::ExceptionOr<void> set_site_compatibility_data(Utf16String const& source);
@@ -296,7 +301,7 @@ public:
     void perform_per_test_cleanup();
 
     // The realm execution context of the realm that the window has in the world of the name, made on first use.
-    JS::ExecutionContext& world_realm_execution_context(Utf16String const& world_name);
+    GC::Ref<GC::Cell> world_realm_execution_context(Utf16String const& world_name);
 
     void set_highlighted_node(GC::Ptr<DOM::Node> node);
 
@@ -448,7 +453,7 @@ private:
     HashMap<i64, WebView::AccessibilityNodeData> m_accessibility_tracked_tree;
     String m_last_accessibility_change_size;
     // The realms that the window has in worlds other than the main one, which evaluateInWorld() made, by world name.
-    HashMap<Utf16String, NonnullOwnPtr<JS::ExecutionContext>> m_world_realm_execution_contexts;
+    HashMap<Utf16String, GC::Ref<GC::Cell>> m_world_realm_execution_contexts;
 };
 
 }

@@ -16,6 +16,7 @@
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibWeb/Bindings/CSS.h>
@@ -36,6 +37,7 @@
 #include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
+#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
@@ -61,6 +63,7 @@
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/Translation/DocumentTranslator.h>
 #include <LibWeb/WebIDL/Promise.h>
@@ -531,18 +534,38 @@ ChromeMetrics Page::chrome_metrics() const
     return ChromeMetrics { m_client->zoom_level() };
 }
 
+// https://w3c.github.io/pointerlock/#dfn-pointer-lock-state
+// NB: A locked pointer stays where it was locked, in the document of the pointer-lock target, whose event handler makes
+//     that target the target of the pointer's events. So the events of a locked pointer take the path of any other.
+Page::MousePointer Page::mouse_pointer(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position)
+{
+    if (auto locked_pointer = PointerLock::locked_pointer(*this); locked_pointer.has_value()) {
+        if (auto navigable = locked_pointer->target->document().navigable())
+            return { navigable->event_handler(), locked_pointer->visual_viewport_position, locked_pointer->screen_position };
+    }
+    return { root.event_handler(), device_to_css_point(position), device_to_css_point(screen_position) };
+}
+
 EventResult Page::handle_mouseup(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Optional<RemoteInputEventTarget>* remote_target)
 {
     // INTEROP: Releasing outside an iframe still ends selection and drag tracking in the child document where the
-    //          interaction began, while the mouseup event itself remains targeted at the document under the pointer.
+    //          interaction began, even when its mouseup went to another document.
     ScopeGuard reset_mouse_input_tracking = [&] {
+        // NB: A release while another button stays pressed leaves the press going, whose last release ends it. A primary
+        //     release still ends what only the primary button does, also where the mouseup could not reach.
+        if (buttons != 0) {
+            if (auto navigable = m_mouse_event_tracking_navigable; navigable && button == UIEvents::MouseButton::Primary)
+                navigable->event_handler().end_primary_press({});
+            return;
+        }
         if (auto navigable = m_mouse_event_tracking_navigable) {
             m_mouse_event_tracking_navigable = nullptr;
             navigable->event_handler().reset_mouse_input_tracking({});
         }
     };
     GC::Ptr<HTML::LocalNavigable> middle_button_scrolling_navigable = m_middle_button_scrolling_navigable.ptr();
-    auto result = root.event_handler().handle_mouseup(device_to_css_point(position), device_to_css_point(screen_position), button, buttons, modifiers, remote_target);
+    auto pointer = mouse_pointer(root, position, screen_position);
+    auto result = pointer.event_handler.handle_mouseup(pointer.position, pointer.screen_position, button, buttons, modifiers, remote_target);
     if (middle_button_scrolling_navigable && !middle_button_scrolling_navigable->has_been_destroyed())
         middle_button_scrolling_navigable->event_handler().end_middle_button_scroll_after_release_elsewhere({}, button);
     return result;
@@ -555,7 +578,8 @@ EventResult Page::handle_mouseup(DevicePixelPoint position, DevicePixelPoint scr
 
 EventResult Page::handle_mousedown(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, int click_count, Optional<Web::ScrollbarDraggedByCompositor> const& scrollbar_dragged_by_compositor, Optional<RemoteInputEventTarget>* remote_target)
 {
-    if (button == UIEvents::MouseButton::Primary) {
+    // NB: A primary press while another button is held continues that press, which keeps its tracking.
+    if (button == UIEvents::MouseButton::Primary && (buttons & ~button) == 0) {
         if (auto navigable = m_mouse_event_tracking_navigable)
             navigable->event_handler().reset_mouse_input_tracking({});
         m_mouse_event_tracking_navigable = nullptr;
@@ -564,7 +588,8 @@ EventResult Page::handle_mousedown(HTML::LocalNavigable& root, DevicePixelPoint 
     //     default actions there, so it can't start a scroll of its own.
     GC::Ptr<HTML::LocalNavigable> middle_button_scrolling_navigable = m_middle_button_scrolling_navigable.ptr();
     m_press_ends_a_middle_button_scroll = middle_button_scrolling_navigable && !middle_button_scrolling_navigable->has_been_destroyed();
-    auto result = root.event_handler().handle_mousedown(device_to_css_point(position), device_to_css_point(screen_position), button, buttons, modifiers, click_count, scrollbar_dragged_by_compositor, remote_target);
+    auto pointer = mouse_pointer(root, position, screen_position);
+    auto result = pointer.event_handler.handle_mousedown(pointer.position, pointer.screen_position, button, buttons, modifiers, click_count, scrollbar_dragged_by_compositor, remote_target);
     if (m_press_ends_a_middle_button_scroll && !middle_button_scrolling_navigable->has_been_destroyed())
         middle_button_scrolling_navigable->event_handler().end_middle_button_scroll_for_press({});
     m_press_ends_a_middle_button_scroll = false;
@@ -591,12 +616,27 @@ void Page::set_middle_button_scrolling_navigable(Badge<EventHandler>, GC::Ptr<HT
     m_middle_button_scrolling_navigable = navigable;
 }
 
+// NB: A pointer capture ends as the pointer is locked, as if the page released it.
+void Page::did_lock_pointer(DOM::Document& document)
+{
+    if (auto navigable = document.navigable())
+        navigable->event_handler().release_mouse_pointer_capture({});
+}
+
+// NB: The hover catches up with where the pointer rests, which it did not follow while the pointer was locked.
+void Page::did_unlock_pointer(DOM::Document& document)
+{
+    if (auto navigable = document.navigable())
+        navigable->local_root()->event_handler().note_hover_may_be_stale_after_pointer_lock({});
+}
+
 EventResult Page::handle_mousemove(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position, unsigned buttons, unsigned modifiers, Optional<RemoteInputEventTarget>* remote_target)
 {
     // A middle button scroll follows the pointer wherever it moves, whichever document the move goes to.
     if (auto navigable = m_middle_button_scrolling_navigable; navigable && !navigable->has_been_destroyed())
         navigable->event_handler().update_middle_button_scroll({}, device_to_css_point(screen_position));
-    return root.event_handler().handle_mousemove(device_to_css_point(position), device_to_css_point(screen_position), buttons, modifiers, remote_target);
+    auto pointer = mouse_pointer(root, position, screen_position);
+    return pointer.event_handler.handle_mousemove(pointer.position, pointer.screen_position, buttons, modifiers, remote_target);
 }
 
 EventResult Page::handle_mousemove(DevicePixelPoint position, DevicePixelPoint screen_position, unsigned buttons, unsigned modifiers)
@@ -656,7 +696,8 @@ UniqueNodeID Page::node_id_at_position(DevicePixelPoint position)
 
 EventResult Page::handle_mousewheel(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision wheel_delta_precision, Web::ScrollGesturePhase scroll_gesture_phase, bool async_scroll_performed_default_action, Optional<AsyncScrollOperation>* async_scroll_operation, Optional<RemoteInputEventTarget>* remote_target, Optional<Web::WheelGestureMark> wheel_gesture_mark)
 {
-    return root.event_handler().handle_mousewheel(device_to_css_point(position), device_to_css_point(screen_position), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, remote_target, wheel_gesture_mark);
+    auto pointer = mouse_pointer(root, position, screen_position);
+    return pointer.event_handler.handle_mousewheel(pointer.position, pointer.screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, remote_target, wheel_gesture_mark);
 }
 
 EventResult Page::handle_mousewheel(DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision wheel_delta_precision, Web::ScrollGesturePhase scroll_gesture_phase, bool async_scroll_performed_default_action, Optional<AsyncScrollOperation>* async_scroll_operation)
@@ -2247,6 +2288,27 @@ Optional<Page::ContextMenuRequest> Page::take_context_menu_request()
     return request;
 }
 
+void Page::copy_context_menu_image()
+{
+    if (!m_image_context_menu_element_id.has_value())
+        return;
+    auto* image_element = as_if<HTML::HTMLImageElement>(DOM::Node::from_unique_id(*m_image_context_menu_element_id));
+    if (!image_element)
+        return;
+    // NB: The copy holds the image's own pixels, which an image shown smaller than its natural size may only have once it
+    //     is decoded at its full size, so that waits until the copy is asked for.
+    auto frame = image_element->default_image_frame();
+    if (!frame.has_value())
+        return;
+    auto encoded = Gfx::PNGWriter::encode(*frame->bitmap_sharing_pixels());
+    if (encoded.is_error())
+        return;
+    Vector<Clipboard::SystemClipboardRepresentation> representations;
+    representations.empend("image/png"_string, ByteString { encoded.value().bytes() });
+    // NB: The user copies the image, not the page, so the copy is not attributed to it.
+    client().page_did_insert_clipboard_item({ move(representations) }, "unspecified"sv, {});
+}
+
 void Page::did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, CSSPixelPoint position, ByteString const& target, unsigned modifiers, MediaContextMenu const& menu, Optional<HTML::PreparedNavigationDescriptor> navigation)
 {
     m_media_context_menu_element_id = media_id;
@@ -2955,8 +3017,7 @@ void Page::process_pending_fullscreen_operations()
                 if (enter.container_chain == ContainerChain::InAnotherProcess)
                     return false;
 
-                auto& realm = HTML::relevant_realm(*enter.pending_doc);
-                HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+                HTML::TemporaryExecutionContext context(enter.pending_doc->relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
 
                 if (enter.container_chain == ContainerChain::NotStarted) {
                     // 8. If error is false, then resize pendingDoc's node navigable's top-level traversable's
@@ -3009,8 +3070,7 @@ void Page::process_pending_fullscreen_operations()
                 return true;
             },
             [&](PendingFullscreenExit& exit) -> bool {
-                auto& realm = HTML::relevant_realm(*exit.doc);
-                HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+                HTML::TemporaryExecutionContext context(exit.doc->relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
 
                 // https://fullscreen.spec.whatwg.org/#exit-fullscreen
 

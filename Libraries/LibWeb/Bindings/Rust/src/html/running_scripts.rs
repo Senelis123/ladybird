@@ -13,8 +13,8 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Environment, Gc, JSCompletion, OwnedExecutionContext, ScriptOrModule,
-    Throw, ThrowCompletionOr, Trace, Value, Vm, completion_into_abi, log_exception_if_enabled,
+    EmbedderCell, EmbedderClass, EmbedderValue, Environment, Gc, OwnedExecutionContext, ScriptOrModule, Throw,
+    ThrowCompletionOr, Trace, Value, Vm, log_exception_if_enabled,
 };
 
 use crate::bindings::cpp_cell::CppCell;
@@ -171,24 +171,6 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_string_result(
     true
 }
 
-/// run_a_classic_script(), for C++: runs the HTML::ClassicScript with rethrow errors set to false, with the lexical
-/// environment override, a live environment.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_run_a_classic_script_with_lexical_environment_override(
-    script: NonNull<c_void>,
-    lexical_environment_override: NonNull<c_void>,
-) -> JSCompletion {
-    let vm = Vm::of_this_thread();
-    // SAFETY: C++ passes a live environment.
-    let lexical_environment_override = unsafe { Gc::from_non_null(lexical_environment_override.cast::<Environment>()) };
-    completion_into_abi(run_a_classic_script(
-        vm,
-        script,
-        false,
-        Some(lexical_environment_override),
-    ))
-}
-
 // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
 fn run_a_module_script(vm: &Vm, script: NonNull<c_void>, prevent_error_reporting: bool) -> WebIdlPromise {
     // 1. Let settings be the settings object of script.
@@ -304,9 +286,9 @@ fn report_rejection_for_script(
 }
 
 /// run_a_module_script(), for C++: runs the HTML::ModuleScript, reporting the exception that its evaluation promise is
-/// rejected with unless `prevent_error_reporting` is true.
+/// rejected with unless `prevent_error_reporting` is true, and returns the evaluation promise.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_run_a_module_script(script: NonNull<c_void>, prevent_error_reporting: bool) {
+pub extern "C" fn web_html_run_a_module_script(script: NonNull<c_void>, prevent_error_reporting: bool) -> *mut c_void {
     let vm = Vm::of_this_thread();
-    run_a_module_script(vm, script, prevent_error_reporting);
+    run_a_module_script(vm, script, prevent_error_reporting).as_ptr().cast()
 }

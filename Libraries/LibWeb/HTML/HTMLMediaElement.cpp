@@ -1410,7 +1410,7 @@ void HTMLMediaElement::load_url_resource(URL::URL const& url_record, GC::Ref<GC:
         // 2. Let settingsObject be the media element's node document's relevant settings object.
         auto& settings_object = document().relevant_settings_object();
         // 3. Let global be the media element's node document's relevant global object.
-        auto const* global_window = window_from_global_object(relevant_global_object(document()));
+        auto const* global_window = as_if<Window>(*document().relevant_global_event_target());
         // 4. If all of the following conditions are true:
         if (
             // global is a Window object;
@@ -3042,10 +3042,8 @@ GC::RootVector<GC::Ref<WebIDL::Promise>> HTMLMediaElement::take_play_promises_he
 // https://html.spec.whatwg.org/multipage/media.html#resolve-pending-play-promises
 void HTMLMediaElement::resolve_pending_play_promises(ReadonlySpan<GC::Ref<WebIDL::Promise>> promises)
 {
-    auto& realm = HTML::relevant_realm(*this);
-
     // AD-HOC: An execution context is required for Promise resolving hooks.
-    TemporaryExecutionContext execution_context { realm };
+    TemporaryExecutionContext execution_context { relevant_settings_object(*this) };
 
     // To resolve pending play promises for a media element with a list of promises promises, the user agent
     // must resolve each promise in promises with undefined.
@@ -3056,10 +3054,8 @@ void HTMLMediaElement::resolve_pending_play_promises(ReadonlySpan<GC::Ref<WebIDL
 // https://html.spec.whatwg.org/multipage/media.html#reject-pending-play-promises
 void HTMLMediaElement::reject_pending_play_promises(ReadonlySpan<GC::Ref<WebIDL::Promise>> promises, GC::Ref<WebIDL::DOMException> error)
 {
-    auto& realm = HTML::relevant_realm(*this);
-
     // AD-HOC: An execution context is required for Promise rejection hooks.
-    TemporaryExecutionContext execution_context { realm };
+    TemporaryExecutionContext execution_context { relevant_settings_object(*this) };
 
     // To reject pending play promises for a media element with a list of promise promises and an exception name
     // error, the user agent must reject each promise in promises with error.

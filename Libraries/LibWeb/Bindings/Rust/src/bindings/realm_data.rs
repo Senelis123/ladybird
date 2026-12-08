@@ -29,6 +29,9 @@ use crate::gamepad::navigator_gamepad::NavigatorGamepadRef;
 use crate::html::mime_type::MimeType;
 use crate::html::plugin::Plugin;
 use crate::performance_timeline::performance_timeline::PerformanceTimelineRef;
+use crate::service_worker::service_worker::ServiceWorker;
+use crate::service_worker::service_worker_container::{ClientMessageQueue, PendingRequestRef, ServiceWorkerContainer};
+use crate::service_worker::service_worker_registration::ServiceWorkerRegistration;
 use crate::web_assembly::tag::Tag;
 
 /// The wrapper world of a realm, Web::Bindings::WrapperWorld, which the realm keeps alive.
@@ -109,6 +112,17 @@ pub(crate) struct RealmData {
     /// The paths that the move() and remove() calls of FileSystemHandle objects that have yet to run hold.
     #[gc(untraced)]
     pub(crate) file_system_held_paths: HeldPaths,
+    /// https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map
+    pub(crate) service_worker_objects: GcRefCell<Vec<Ref<ServiceWorker>>>,
+    /// https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map
+    pub(crate) service_worker_registration_objects: GcRefCell<Vec<Ref<ServiceWorkerRegistration>>>,
+    /// The ServiceWorkerContainer whose service worker client is the realm's settings object.
+    pub(crate) service_worker_container: Cell<Option<Ref<ServiceWorkerContainer>>>,
+    /// https://w3c.github.io/ServiceWorker/#dfn-client-message-queue
+    #[gc(untraced)]
+    pub(crate) service_worker_client_message_queue: ClientMessageQueue,
+    /// The requests to the Hub whose promises are of this realm.
+    pub(crate) service_worker_pending_requests: GcRefCell<Vec<PendingRequestRef>>,
 }
 
 impl RealmData {
@@ -155,11 +169,12 @@ pub(crate) fn wrapper_world_if_set_up(vm: &Vm, realm: Gc<Realm>) -> Option<Wrapp
     if let Some(wrapper_world) = data.wrapper_world.get() {
         return Some(wrapper_world);
     }
+    let host_defined = realm.host_defined()?;
     let mut is_main_world = false;
-    // SAFETY: The realm is live.
-    let world = unsafe { web_bindings_wrapper_world(realm.as_ptr().cast(), &raw mut is_main_world) };
+    // SAFETY: The host defined data of a realm of LibWeb is a live Web::Bindings::HostDefined.
+    let world = unsafe { web_bindings_wrapper_world(host_defined.as_ptr(), &raw mut is_main_world) };
     let wrapper_world = WrapperWorld {
-        world: NonNull::new(world)?,
+        world: NonNull::new(world).expect("host defined data has a wrapper world"),
         is_main_world,
     };
     data.wrapper_world.set(Some(wrapper_world));

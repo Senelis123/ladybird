@@ -16,7 +16,7 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libjs_rust::api::{Gc, PrimitiveString, RawDescriptor, Realm, Value, Vm};
+use libjs_rust::api::{PrimitiveString, RawDescriptor, Value, Vm};
 use liburl_rust::FfiOrigin;
 
 use super::broadcast_channel::{BROADCAST_CHANNEL_MESSAGE_CLASS, BroadcastChannel, BroadcastChannelMessage};
@@ -33,7 +33,6 @@ use crate::bindings::CallContext;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{InterfaceCell, allocate, cell_from_abi, cell_into_abi, wrap};
 use crate::bindings::lent_string::LentUtf16FlyString;
@@ -50,23 +49,6 @@ use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::storage_api::storage_area_mirror::StorageEndpointType;
 use crate::storage_api::storage_bottle::{obtain_a_local_storage_bottle_map, obtain_a_session_storage_bottle_map};
 use crate::storage_api::storage_key::StorageKey;
-
-/// Creates an ImageData of the size, with transparent black pixels and the sRGB color space, in the realm, and stores
-/// its cell, or leaves what initializing an ImageData throws pending.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_create(
-    realm: Gc<Realm>,
-    width: u32,
-    height: u32,
-    out_image_data: &mut *mut c_void,
-) -> bool {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
-    let mut cx = CallContext::new(vm, realm);
-    let result = ImageData::create(&mut cx, width, height, None, None)
-        .map(|image_data| *out_image_data = cell_into_abi(image_data));
-    completed_normally(&cx, result)
-}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_image_data_width(image_data: &InterfaceCell) -> u32 {
@@ -294,6 +276,7 @@ pub extern "C" fn web_rust_shut_down_agent() {
     crate::html::event_source::forget_event_sources_of_agent();
     crate::web_gl::context_loss::forget_contexts_of_agent();
     crate::web_sockets::web_socket::forget_web_sockets_of_agent();
+    crate::service_worker::shut_down_service_workers_of_agent();
     crate::web_assembly::Agent::shut_down();
     crate::indexed_db::internal::storage::shut_down_storage();
     crate::permissions_api::permission_store::forget_statuses_of_this_agent();
@@ -337,15 +320,18 @@ pub unsafe extern "C" fn web_rust_broadcast_channel_deliver_message_locally(
     BroadcastChannel::deliver_message_locally(vm, message, None);
 }
 
-/// A new Storage object of the type, 0 for "local" and 1 for "session", for the Window of the realm, whose map is a new
-/// storage proxy map over the bottle for the realm's settings object: steps 2 to 4 of the localStorage and
-/// sessionStorage getters. Null when obtaining the bottle map fails.
+/// A new Storage object of the type, 0 for "local" and 1 for "session", for the Window whose relevant settings object
+/// this is, whose map is a new storage proxy map over the bottle for that settings object: steps 2 to 4 of the
+/// localStorage and sessionStorage getters. Null when obtaining the bottle map fails.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_create_storage(realm: Gc<Realm>, storage_type: u8) -> *mut c_void {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+pub extern "C" fn web_rust_html_create_storage(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    storage_type: u8,
+) -> *mut c_void {
+    let vm = settings.vm();
     let storage_type = StorageType::from_abi(storage_type);
-    let environment = relevant_settings_object(realm.global_object());
+    let environment = CppEnvironmentSettingsObject::from_lent(settings);
+    let realm = environment.realm();
     let map = match storage_type {
         StorageType::Local => obtain_a_local_storage_bottle_map(&environment, StorageEndpointType::LocalStorage),
         StorageType::Session => obtain_a_session_storage_bottle_map(&environment, StorageEndpointType::SessionStorage),
@@ -559,8 +545,10 @@ pub extern "C" fn web_rust_event_source_process_body_chunk(event_source: &Interf
 
 /// https://html.spec.whatwg.org/multipage/server-sent-events.html#concept-eventsource-forcibly-close
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_event_source_forcibly_close_all(realm: Gc<Realm>) {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+pub extern "C" fn web_rust_event_source_forcibly_close_all(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) {
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     EventSource::forcibly_close_all(vm, realm);
 }

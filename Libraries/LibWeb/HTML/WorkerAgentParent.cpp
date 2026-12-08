@@ -89,10 +89,10 @@ void WorkerAgentParent::start()
     // A worker has no display connection of its own, so capture the spawning page's
     // rendering rate to let the worker pace its rendering updates to match.
     auto maximum_frames_per_second = [&]() -> double {
-        auto& global = m_outside_settings->global_object();
-        if (auto* window = window_from_global_object(global))
+        auto& global = m_outside_settings->global_object_impl();
+        if (auto* window = as_if<Window>(global))
             return window->page().client().maximum_frames_per_second();
-        if (auto* worker_global_scope = Bindings::worker_global_scope_from_global_object(global))
+        if (auto* worker_global_scope = as_if<WorkerGlobalScope>(global))
             return worker_global_scope->page()->client().maximum_frames_per_second();
         return 60.0;
     }();
@@ -116,7 +116,7 @@ void WorkerAgentParent::start()
     };
 
     worker_agent_parents().set(m_owner_token, *this);
-    auto& page_client = Bindings::principal_host_defined_page(m_outside_settings->realm()).client();
+    auto& page_client = m_outside_settings->page().client();
 
     if (m_agent_type == AgentType::DedicatedWorker) {
         m_dedicated_worker_thread_link = page_client.start_dedicated_worker(move(request));
@@ -204,7 +204,7 @@ void WorkerAgentParent::terminate()
 
     auto agent_id = m_agent_id;
     forget_agent();
-    Bindings::principal_host_defined_page(m_outside_settings->realm()).client().close_worker_agent(agent_id, m_owner_token);
+    m_outside_settings->page().client().close_worker_agent(agent_id, m_owner_token);
 }
 
 void WorkerAgentParent::forget_agent()

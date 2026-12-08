@@ -253,7 +253,7 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
     if (may_connect == MayConnect::Disappeared)
         return Error::from_string_literal("The document of the WebSocket was unloaded before it connected");
 
-    auto* window_or_worker = HTML::window_or_worker_global_scope_from_global_object(client.global_object());
+    auto* window_or_worker = HTML::global_window_or_worker_global_scope_if_any(client);
     VERIFY(window_or_worker);
     auto origin_string = window_or_worker->origin().to_byte_string();
 
@@ -277,7 +277,7 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
         return Error::from_string_literal("RequestServer is currently unavailable");
 
     // NB: As for its requests, a worker's page has no top-level traversable or browser page ID.
-    auto& page = Bindings::principal_host_defined_page(client.realm());
+    auto& page = client.page();
     auto originating_page_id = page.has_top_level_traversable() ? page.client().id().value() : 0;
 
     m_websocket = request_client->websocket_connect(connection_url, move(network_isolation_key), origin_string, protocol_byte_strings, {}, *request->header_list(), originating_page_id, { .status = request->same_site_status(), .is_safe_method = true });

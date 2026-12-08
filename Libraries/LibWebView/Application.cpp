@@ -74,6 +74,9 @@
 #include <LibWebView/PictureInPictureWindow.h>
 #include <LibWebView/ProcessType.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/ServiceWorkerCacheStore.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
+#include <LibWebView/ServiceWorkerStore.h>
 #include <LibWebView/SiteCompatibility.h>
 #include <LibWebView/SpellChecker.h>
 #include <LibWebView/StorageAreaRegistry.h>
@@ -1957,8 +1960,9 @@ ErrorOr<void> Application::launch_services()
         auto storage_outcome = TRY(StorageJar::migrate_schema(database, Database::MigrationMode::CheckOnly));
         auto downloads_outcome = TRY(DownloadStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
         auto indexed_db_outcome = TRY(IndexedDBStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
+        auto service_workers_outcome = TRY(ServiceWorkerStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
 
-        if (cookies_outcome == Database::MigrationOutcome::Success && hsts_outcome == Database::MigrationOutcome::Success && storage_outcome == Database::MigrationOutcome::Success && downloads_outcome == Database::MigrationOutcome::Success && indexed_db_outcome == Database::MigrationOutcome::Success) {
+        if (cookies_outcome == Database::MigrationOutcome::Success && hsts_outcome == Database::MigrationOutcome::Success && storage_outcome == Database::MigrationOutcome::Success && downloads_outcome == Database::MigrationOutcome::Success && indexed_db_outcome == Database::MigrationOutcome::Success && service_workers_outcome == Database::MigrationOutcome::Success) {
             // Apply in order, stopping at the first store that finds the database too new
             // (a concurrent process may have migrated it since the preflight).
             cookies_outcome = TRY(CookieJar::migrate_schema(database));
@@ -1974,18 +1978,22 @@ ErrorOr<void> Application::launch_services()
             indexed_db_outcome = downloads_outcome == Database::MigrationOutcome::Success
                 ? TRY(IndexedDBStore::migrate_schema(database))
                 : Database::MigrationOutcome::DatabaseTooNew;
+            service_workers_outcome = indexed_db_outcome == Database::MigrationOutcome::Success
+                ? TRY(ServiceWorkerStore::migrate_schema(database))
+                : Database::MigrationOutcome::DatabaseTooNew;
         }
 
         // If any store finds the shared file too new, including a concurrent process migrating it
         // between the preflight and an apply above, none of them may persist this session, even if
         // an earlier store already migrated. Otherwise, we would keep writing to a vetoed database.
-        if (cookies_outcome != Database::MigrationOutcome::Success || hsts_outcome != Database::MigrationOutcome::Success || storage_outcome != Database::MigrationOutcome::Success || downloads_outcome != Database::MigrationOutcome::Success || indexed_db_outcome != Database::MigrationOutcome::Success) {
-            warnln("Browsing database was created by a newer Ladybird version; cookies, web storage, IndexedDB databases, HSTS policies and unfinished downloads will not be persisted this session");
+        if (cookies_outcome != Database::MigrationOutcome::Success || hsts_outcome != Database::MigrationOutcome::Success || storage_outcome != Database::MigrationOutcome::Success || downloads_outcome != Database::MigrationOutcome::Success || indexed_db_outcome != Database::MigrationOutcome::Success || service_workers_outcome != Database::MigrationOutcome::Success) {
+            warnln("Browsing database was created by a newer Ladybird version; cookies, web storage, IndexedDB databases, service worker registrations, caches of the Cache API, HSTS policies and unfinished downloads will not be persisted this session");
             cookies_outcome = Database::MigrationOutcome::DatabaseTooNew;
             hsts_outcome = Database::MigrationOutcome::DatabaseTooNew;
             storage_outcome = Database::MigrationOutcome::DatabaseTooNew;
             downloads_outcome = Database::MigrationOutcome::DatabaseTooNew;
             indexed_db_outcome = Database::MigrationOutcome::DatabaseTooNew;
+            service_workers_outcome = Database::MigrationOutcome::DatabaseTooNew;
         }
 
         if (cookies_outcome == Database::MigrationOutcome::Success)
@@ -2010,6 +2018,14 @@ ErrorOr<void> Application::launch_services()
         // Backends sharing a profile would overwrite each other's records; potentially shared profiles use memory only.
         if (indexed_db_outcome == Database::MigrationOutcome::Success && !might_share_profile)
             m_default_session->indexed_db_store = TRY(IndexedDBStore::create(database));
+
+        if (service_workers_outcome == Database::MigrationOutcome::Success && !might_share_profile) {
+            auto service_worker_directory = LexicalPath::join(profile().paths().data, "ServiceWorkers"sv).string();
+            m_default_session->service_worker_store = TRY(ServiceWorkerStore::create(database, service_worker_directory));
+            m_default_session->service_worker_cache_store = TRY(ServiceWorkerCacheStore::create(database, service_worker_directory));
+            m_default_session->service_worker_registry->load_stored_registrations();
+            m_default_session->service_worker_registry->load_stored_caches();
+        }
 
         if (downloads_outcome == Database::MigrationOutcome::Success)
             m_download_store = TRY(DownloadStore::create(database));
@@ -2315,6 +2331,7 @@ ErrorOr<void> Application::launch_compositor_process()
     m_compositor_presentation_id = presentation.presentation_id();
     m_compositor_presentation_client->async_set_scrollbar_track_press_jumps(platform_scrollbar_track_press_jumps());
     platform_scrollbar_visibility_changed();
+    send_motion_preference_to_compositor();
     m_compositor_presentation_client->on_death = [this, presentation_client = m_compositor_presentation_client->make_weak_ptr<CompositorPresentationClient>()] {
         // NB: This runs on a later turn, by which time a new Compositor can have replaced the one this belonged to.
         if (!presentation_client || presentation_client.ptr() != m_compositor_presentation_client.ptr())
@@ -2362,6 +2379,14 @@ void Application::platform_scrollbar_visibility_changed()
 {
     if (m_compositor_presentation_client)
         m_compositor_presentation_client->async_set_scrollbars_always_shown(m_settings->appearance().always_show_scrollbars || platform_scrollbars_always_shown());
+}
+
+void Application::send_motion_preference_to_compositor()
+{
+    if (!m_compositor_presentation_client)
+        return;
+    auto reduces_motion = m_motion == Web::CSS::PreferredMotion::Reduce || (m_motion == Web::CSS::PreferredMotion::Auto && platform_prefers_reduced_motion());
+    m_compositor_presentation_client->async_set_reduces_motion(reduces_motion);
 }
 
 void Application::notify_compositor_gpu_presentation_unavailable()
@@ -2860,7 +2885,15 @@ NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(
         return Core::Promise<LexicalPath>::resolved(download_path.release_value());
     }
 
-    return ask_user_for_download_path(Web::sanitize_suggested_download_filename(file).to_byte_string())->map<LexicalPath>([](auto& download_path) {
+    // NB: Suggest an absolute path whose name is free in the downloads directory, so that accepting the suggestion does
+    //     not replace an existing file, and so that the dialog opens in the directory that was checked.
+    auto suggested_file = Web::sanitize_suggested_download_filename(file).to_byte_string();
+    if (auto download_path = default_path_for_downloaded_file(file); !download_path.is_error()) {
+        if (auto absolute_path = FileSystem::absolute_path(download_path.value().string()); !absolute_path.is_error())
+            suggested_file = absolute_path.release_value();
+    }
+
+    return ask_user_for_download_path(suggested_file)->map<LexicalPath>([](auto& download_path) {
         return LexicalPath { download_path };
     });
 }
@@ -2949,14 +2982,22 @@ NonnullRefPtr<Core::Promise<Application::BrowsingDataSizes>> Application::estima
             auto indexed_db_sizes = m_default_session->indexed_db_store
                 ? m_default_session->indexed_db_store->estimate_size_written_since(since)
                 : Requests::CacheSizes {};
+            auto service_worker_sizes = m_default_session->service_worker_store
+                ? m_default_session->service_worker_store->estimate_size_written_since(since)
+                : Requests::CacheSizes {};
+            if (auto& store = m_default_session->service_worker_cache_store) {
+                auto cache_storage_sizes = store->estimate_size_written_since(since);
+                service_worker_sizes.since_requested_time += cache_storage_sizes.since_requested_time;
+                service_worker_sizes.total += cache_storage_sizes.total;
+            }
 
             BrowsingDataSizes sizes;
 
             sizes.cache_size_since_requested_time = cache_sizes.since_requested_time;
             sizes.total_cache_size = cache_sizes.total;
 
-            sizes.site_data_size_since_requested_time = cookie_sizes.since_requested_time + storage_sizes.since_requested_time + indexed_db_sizes.since_requested_time;
-            sizes.total_site_data_size = cookie_sizes.total + storage_sizes.total + indexed_db_sizes.total;
+            sizes.site_data_size_since_requested_time = cookie_sizes.since_requested_time + storage_sizes.since_requested_time + indexed_db_sizes.since_requested_time + service_worker_sizes.since_requested_time;
+            sizes.total_site_data_size = cookie_sizes.total + storage_sizes.total + indexed_db_sizes.total + service_worker_sizes.total;
 
             promise->resolve(sizes);
         })
@@ -3001,6 +3042,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
         if (auto& store = m_default_session->file_system_store)
             store->remove_storage_keys_modified_since(options.since);
         IndexedDBRegistry::the().clear_site_data_since(*m_default_session, options.since);
+        m_default_session->service_worker_registry->clear_site_data_since(options.since);
 
         if (auto private_session = m_private_session.strong_ref()) {
             private_session->cookie_jar->expire_cookies_accessed_since(options.since);
@@ -3009,6 +3051,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
             if (auto& store = private_session->file_system_store)
                 store->remove_storage_keys_modified_since(options.since);
             IndexedDBRegistry::the().clear_site_data_since(*private_session, options.since);
+            private_session->service_worker_registry->clear_site_data_since(options.since);
         }
     }
 
@@ -3066,6 +3109,7 @@ void Application::set_preferred_motion(Web::CSS::PreferredMotion motion)
         view.set_preferred_motion(m_motion);
         return IterationDecision::Continue;
     });
+    send_motion_preference_to_compositor();
 }
 
 void Application::platform_motion_preference_changed()
@@ -3077,6 +3121,7 @@ void Application::platform_motion_preference_changed()
         view.set_preferred_motion(m_motion);
         return IterationDecision::Continue;
     });
+    send_motion_preference_to_compositor();
 }
 
 void Application::set_user_agent_string(String user_agent)

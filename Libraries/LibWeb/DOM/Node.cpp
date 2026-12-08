@@ -87,6 +87,7 @@
 #include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLButtonElement.h>
 #include <LibWeb/HTML/HTMLDataListElement.h>
+#include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLFieldSetElement.h>
@@ -791,6 +792,61 @@ void Node::update_layout_tree_for_removal(Node& parent)
     parent.set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::NodeRemove);
 }
 
+// Whether the removal of all children of `parent` can be reported to layout and the style engine at once, before the
+// first child leaves. A child stands where it did until its own turn as long as no child is assigned to a slot, and no
+// slots are assigned again as one child leaves in a way that moves where another stands: so for a parent outside any
+// shadow tree that is no shadow host.
+static bool removal_of_all_children_can_be_reported_at_once(Node& parent)
+{
+    if (is<ShadowRoot>(parent.root()))
+        return false;
+    auto const* parent_element = as_if<Element>(parent);
+    return !parent_element || !parent_element->is_shadow_host();
+}
+
+// OPTIMIZATION: The removal of all children of `parent` reports what each child's removal reports, see
+//               Node::update_layout_tree_for_removal() and Node::report_removal_to_style_engine(), for a run of them
+//               at once, from the first child on: the parent is marked for a layout tree update once, one walk gathers
+//               the nodes of every child's subtree, layout detaches them in one go, and the style engine hears of the
+//               children leaving one after another in tree order, while each is still linked to the parent and to its
+//               siblings. Nothing the steps between the removals of two children do reads what is reported here, see
+//               removal_of_all_children_can_be_reported_at_once(). The removing steps of a navigable container can run
+//               script, which could read the children after it, so the run ends with the first child whose subtree
+//               holds one. Returns how many children the run has.
+static size_t report_removal_of_children(Node& parent)
+{
+    GC::RootVector<GC::Ref<Node>, 64> nodes;
+    bool a_child_contributes_to_layout_tree = false;
+    size_t child_count = 0;
+    for (auto* child = parent.first_child(); child; child = child->next_sibling()) {
+        ++child_count;
+        if (!a_child_contributes_to_layout_tree)
+            a_child_contributes_to_layout_tree = node_contributes_to_layout_tree(*child);
+        bool holds_a_navigable_container = false;
+        child->for_each_shadow_including_inclusive_descendant([&](Node& node) {
+            nodes.append(node);
+            if (node.is_navigable_container())
+                holds_a_navigable_container = true;
+            return TraversalDecision::Continue;
+        });
+        if (holds_a_navigable_container)
+            break;
+    }
+
+    // NB: No child is assigned to a slot, so each child's box leaves the child list of the parent's.
+    if (a_child_contributes_to_layout_tree)
+        parent.set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::NodeRemove);
+
+    // Layout goes first, while the removed nodes still have the StyleNodeIDs the style engine retires.
+    detach_remaining_layout_nodes(parent.document(), [&](auto const& visit) {
+        for (auto node : nodes)
+            visit(*node);
+    });
+
+    CSS::record_first_children_disconnecting(parent, nodes.span());
+    return child_count;
+}
+
 void Node::detach_remaining_layout_nodes_for_removal()
 {
     detach_remaining_layout_nodes(document(), [&](auto const& visit) {
@@ -1101,6 +1157,11 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_single_node(Document& document, G
 
 void Node::set_document(Badge<Document, NamedNodeMap>, Document& document)
 {
+    // https://dom.spec.whatwg.org/#create-a-node
+    // NB: A node keeps the realm it was created in when it moves to a document of another realm.
+    if (&this->document().relevant_settings_object() != &document.relevant_settings_object())
+        Bindings::web_bindings_preserve_main_world_wrapper_of_node(this);
+
     set_document(document);
 }
 
@@ -1476,10 +1537,11 @@ void Node::inserted()
     //     Rust/src/dom/insert.rs. It leaves out the call for a Text node below the root of a subtree whose insertion
     //     steps a SubtreeInsertionScope serves where these steps have nothing to do for it, as
     //     connecting_text_insertion_steps_do_nothing() in Rust/src/dom/steps.rs works out, and likewise for a plain
-    //     HTML element, as connecting_element_insertion_steps_do_nothing() works out, which a change to these steps
-    //     must keep in step.
+    //     HTML element in such a subtree, its root among them, as connecting_element_insertion_steps_do_nothing() works
+    //     out, which a change to these steps must keep in step.
     // OPTIMIZATION: The DOM's insertions into a connected parent run the insertion steps of the subtree they connect in
-    //               a SubtreeInsertionScope that names its root, and the page hears of the change from the root alone.
+    //               a SubtreeInsertionScope that names its root, and the page hears of the change from the root alone,
+    //               which RustDOMHooks::inserted_into_connected_children() tells it of before these steps run.
     //               What the page checks for a node below the root, it has checked for the root already:
     //               - Its scroll target is below the node only if it is below the root.
     //               - The node is not in the event path it took, which holds only nodes that were connected then, and
@@ -1489,7 +1551,7 @@ void Node::inserted()
     //                 to either from the steps that make it.
     auto const* subtree_insertion_scope = is_connected() ? document().subtree_insertion_scope() : nullptr;
     auto is_subtree_insertion_root = subtree_insertion_scope && &subtree_insertion_scope->node() == this;
-    if (is_connected() && (!subtree_insertion_scope || is_subtree_insertion_root))
+    if (is_connected() && !subtree_insertion_scope)
         document().page().keyboard_scroll_dom_tree_changed(*this);
     // OPTIMIZATION: A node that is not in an editable subtree stays out of one where its parent is not in one either,
     //               unless it is an HTML element whose contenteditable state can make it editable on its own. So the
@@ -2328,6 +2390,12 @@ void Node::set_needs_layout_update(SetNeedsLayoutReason reason)
 
 void Node::build_accessibility_tree(AccessibilityTreeNode& parent)
 {
+    // NB: What the walk computes for the nodes before this one, such as roles and accessible names, can leave layout
+    //     out of date, and this node's checks read it. Only layout known to be stale is updated, as asking per node
+    //     must stay cheap on a large tree.
+    if (document().layout_is_known_stale())
+        document().update_layout(UpdateLayoutReason::InspectAccessibilityTree);
+
     if (is_uninteresting_whitespace_node())
         return;
 
@@ -2573,8 +2641,26 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
-    // NB: Only the DOM's insertions into a connected parent call this, see Rust/src/dom/insert.rs.
-    static void inserted_into_connected_children(Node* parent, Node* node, bool* any_node_has_post_connection_steps)
+    // NB: Only the DOM's insertions into a connected parent call this, once for all of the subtrees they insert, see
+    //     Rust/src/dom/insert.rs. The scope lives in this frame, and serves the insertion steps of each subtree as
+    //     inserted_into_connected_children() runs them.
+    static void with_subtree_insertion_scope(Node* parent, void* context, void (*steps)(void* context, void* scope, bool content_blocker_has_cosmetic_rules))
+    {
+        SubtreeInsertionScope subtree_insertion_scope { *parent };
+
+        // NB: libweb_rust leaves out the insertion steps of plain HTML elements in each subtree where they have
+        //     nothing to do, see connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs. Whether
+        //     those of an element with classes do depends on the content blocker, which is read once for all of the
+        //     subtrees, as the walk over each subtree reads it once for all of its elements.
+        auto content_blocker_has_cosmetic_rules = ContentBlocker::the().has_cosmetic_rules();
+
+        steps(context, &subtree_insertion_scope, content_blocker_has_cosmetic_rules);
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-insert
+    // NB: Only the DOM's insertions into a connected parent call this, inside the scope that
+    //     with_subtree_insertion_scope() opened, see Rust/src/dom/insert.rs.
+    static void inserted_into_connected_children(void* scope, bool content_blocker_has_cosmetic_rules, Node* parent, Node* node, bool* any_node_has_post_connection_steps)
     {
         // NB: libweb_rust can leave the nodes below node with the root they had until the walk of step 7 below gives
         //     them theirs, see subtree_roots_for_insertion() in Rust/src/dom/insert.rs. The steps before the walk read
@@ -2594,15 +2680,23 @@ public:
 
         CSS::record_subtree_connecting(*node);
 
-        SubtreeInsertionScope subtree_insertion_scope { *parent, *node };
+        // NB: The page hears of the change from the root of the subtree alone, here rather than from its insertion
+        //     steps, which libweb_rust can leave out, see Node::inserted(). Nothing the page reads changes before they
+        //     would run. A node that the document does not allow as its child joins no tree.
+        if (node->parent() == parent)
+            document.page().keyboard_scroll_dom_tree_changed(*node);
 
-        // NB: libweb_rust leaves out the insertion steps of plain HTML elements below node where they have nothing to
-        //     do, see connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs. Whether those of an
-        //     element with classes do depends on the content blocker, which is read once for the walk.
-        auto content_blocker_has_cosmetic_rules = ContentBlocker::the().has_cosmetic_rules();
+        auto& subtree_insertion_scope = *static_cast<SubtreeInsertionScope*>(scope);
+        VERIFY(&subtree_insertion_scope.parent() == parent);
+        subtree_insertion_scope.enter(*node);
 
         // 7. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree order:
-        RustFFI::rust_dom_run_insertion_steps(node, content_blocker_has_cosmetic_rules, any_node_has_post_connection_steps);
+        // NB: libweb_rust leaves out the insertion steps of a plain HTML element at the root of the subtree where they
+        //     have nothing to do, which they only have where its arrival was not recorded above, see Node::inserted()
+        //     and connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs.
+        RustFFI::rust_dom_run_insertion_steps(node, content_blocker_has_cosmetic_rules, node->style_arrival_pending(), any_node_has_post_connection_steps);
+
+        subtree_insertion_scope.leave();
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
@@ -2791,7 +2885,13 @@ public:
             facts.holds_a_propagating_state_source = children_removal->a_child_holds_a_propagating_state_source && CSS::Invalidation::holds_a_propagating_state_source(*node);
         }
 
-        if (facts.was_tracked_by_style_engine) {
+        // NB: Where all children are removed, a child's turn can report the removal of a run of children from it on,
+        //     see report_removal_of_children(). No script runs before the removing steps of the last child of the run.
+        if (children_removal && children_removal->children_already_reported == 0 && facts.was_tracked_by_style_engine && removal_of_all_children_can_be_reported_at_once(*parent))
+            children_removal->children_already_reported = report_removal_of_children(*parent);
+        if (children_removal && children_removal->children_already_reported > 0) {
+            --children_removal->children_already_reported;
+        } else if (facts.was_tracked_by_style_engine) {
             // Layout goes first, while the removed nodes still have the StyleNodeIDs the style engine retires.
             node->update_layout_tree_for_removal(*parent);
             node->report_removal_to_style_engine(*parent);
@@ -3637,12 +3737,13 @@ public:
     static void set_slider_fill_width(Node* fill, bool has_width, double percentage)
     {
         auto& fill_element = as<Element>(*fill);
+        // NB: The fill grows along the inline axis, so it follows the writing mode of its gauge.
         if (!has_width) {
-            (void)MUST(fill_element.style()->remove_property(CSS::PropertyID::Width));
+            (void)MUST(fill_element.style()->remove_property(CSS::PropertyID::InlineSize));
             return;
         }
         auto width = Utf16String::formatted("{}%", percentage);
-        MUST(fill_element.style()->set_property(CSS::PropertyID::Width, width.utf16_view()));
+        MUST(fill_element.style()->set_property(CSS::PropertyID::InlineSize, width.utf16_view()));
     }
 
     static void meter_value_state_changed(Node* meter)
@@ -3940,6 +4041,9 @@ public:
         case RustFFI::FullscreenStep::FullscreenFlagChanged: {
             auto& element = as<Element>(*node);
             CSS::record_element_state_changed(element, CSS::PseudoClass::Fullscreen, flag);
+            // NB: A fullscreen element is modal, as a dialog shown as modal is.
+            auto const* dialog_element = as_if<HTML::HTMLDialogElement>(element);
+            CSS::record_element_state_changed(element, CSS::PseudoClass::Modal, flag || (dialog_element && HTML::dialog_is_modal(*dialog_element)));
 
             // https://w3c.github.io/picture-in-picture/#fullscreen
             // It is RECOMMENDED that when a Picture-in-Picture element's fullscreen flag is set, the user agent runs
@@ -4008,7 +4112,8 @@ public:
         auto& element = as<HTML::HTMLElement>(*dialog);
         switch (step) {
         case RustFFI::DialogStep::ModalStateChanged:
-            CSS::Invalidation::invalidate_style_after_modal_state_change(element, flag);
+            // NB: A fullscreen element is modal whether or not it is a dialog shown as modal.
+            CSS::Invalidation::invalidate_style_after_modal_state_change(element, flag || element.is_fullscreen_element());
             return;
         case RustFFI::DialogStep::BlockingChanged:
             HTML::HTMLElement::update_inertness_after_modal_blocking_change(element);
@@ -4419,6 +4524,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .insertion = s_rust_insertion_hooks<RustFFI::InsertionKind::Dom>,
     .parser_insertion = s_rust_insertion_hooks<RustFFI::InsertionKind::Parser>,
     .begin_insertion = RustDOMHooks::begin_insertion,
+    .with_subtree_insertion_scope = RustDOMHooks::with_subtree_insertion_scope,
     .inserted_into_connected_children = RustDOMHooks::inserted_into_connected_children,
     .run_post_connection_steps = RustDOMHooks::run_post_connection_steps,
     .schedule_list_item_renumbering = RustDOMHooks::schedule_list_item_renumbering,

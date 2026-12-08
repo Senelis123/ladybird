@@ -8,6 +8,7 @@
 
 #include <AK/Concepts.h>
 #include <AK/StringView.h>
+#include <AK/Utf16String.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
 #include <LibJS/HostObjectABI.h>
@@ -24,7 +25,8 @@ namespace Web::Bindings {
 // C++ code that holds or receives objects of such an interface names them through a class that derives from this
 // one and uses WEB_RUST_INTERFACE. The class has the name and the header that the implementation class of an
 // interface implemented in C++ would have, so the C++ bindings of the interfaces that name the interface convert
-// its objects as they convert any other: with impl_from() and wrap(), which are overloaded for these classes below.
+// its objects to their C++ class as they convert any other: with impl_from(), which is overloaded for these classes
+// below.
 class RustInterfaceCell : public GC::ForeignCell {
 };
 
@@ -53,13 +55,42 @@ concept RustInterfaceHandle = IsBaseOf<RustInterfaceCell, T> && GC::IsForeignCel
 // bindings name, in the wrapper world of the realm, which the Rust bindings generated for those interfaces define.
 extern "C" JS::Object* web_rust_bindings_wrap(void* realm, u16 interface_name, void* cell);
 
-// The same, for the code outside of LibWeb, which cannot call the Rust bindings directly on every platform.
-WEB_API JS::Object& wrap(JS::Realm&, InterfaceName, RustInterfaceCell&);
-
-template<RustInterfaceHandle T>
-JS::Object& wrap(JS::Realm& realm, T& object)
+// The word in which the C++ steps of a [RustBindings] member hand an object of an interface to the Rust bindings, which
+// wrap it in the realm of the call: the start of the cell of a Bindings::Wrappable, or of the cell of an object of an
+// interface implemented in Rust, or 0 for none. See Meta/Generators/libweb_bindings/rust_cpp_steps.py.
+template<typename Value>
+[[nodiscard]] u64 cpp_steps_object_word(Value const& value)
 {
-    return wrap(realm, T::s_interface_name, object);
+    auto const* object = [&] {
+        if constexpr (requires { value.ptr(); })
+            return value.ptr();
+        else
+            return value;
+    }();
+    using ObjectType = RemoveCVReference<decltype(*object)>;
+    if constexpr (IsBaseOf<RustInterfaceCell, ObjectType>)
+        return reinterpret_cast<FlatPtr>(static_cast<void const*>(object));
+    else
+        return reinterpret_cast<FlatPtr>(static_cast<Wrappable const*>(object));
+}
+
+// The word in which the C++ steps of a [RustBindings] member hand a string to the Rust bindings: the AK::Utf16String,
+// whose reference the Rust bindings take over, or 0 for null.
+template<typename Value>
+[[nodiscard]] u64 cpp_steps_string_word(Value&& value)
+{
+    using ValueType = RemoveCVReference<Value>;
+    if constexpr (IsSpecializationOf<ValueType, Optional>) {
+        if (!value.has_value())
+            return 0;
+        return cpp_steps_string_word(value.release_value());
+    } else if constexpr (IsSame<ValueType, Utf16String>) {
+        return move(value).into_raw();
+    } else if constexpr (IsSame<ValueType, String> || IsSame<ValueType, StringView> || IsSame<ValueType, ByteString>) {
+        return Utf16String::from_utf8(value).into_raw();
+    } else {
+        return static_cast<Utf16String>(value).into_raw();
+    }
 }
 
 // The object that a wrapper of the interface wraps. The cell of an object of an interface implemented in Rust that

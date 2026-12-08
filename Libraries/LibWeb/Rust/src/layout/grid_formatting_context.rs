@@ -1036,6 +1036,7 @@ struct GridItemInputs<'pass> {
     is_scroll_container: bool,
     children_are_inline: bool,
     uses_button_layout: bool,
+    is_text_input: bool,
     display: FfiDisplay,
     preferred_aspect_ratio: Option<formatting_context::PixelFraction>,
     auto_content_size: formatting_context::ReplacedIntrinsicSize,
@@ -1065,6 +1066,10 @@ impl GridItemInputs<'_> {
 
     fn uses_button_layout(&self) -> bool {
         self.uses_button_layout
+    }
+
+    fn is_text_input(&self) -> bool {
+        self.is_text_input
     }
 
     fn display(&self) -> FfiDisplay {
@@ -1626,6 +1631,7 @@ impl<'pass> GridFormattingContext<'pass> {
             is_scroll_container: facts.is_scroll_container(),
             children_are_inline: facts.children_are_inline(),
             uses_button_layout: facts.uses_button_layout(),
+            is_text_input: facts.is_text_input(),
             display: facts.display(),
             preferred_aspect_ratio: facts.preferred_aspect_ratio(),
             auto_content_size: facts.auto_content_size(),
@@ -5151,7 +5157,10 @@ impl<'pass> GridFormattingContext<'pass> {
     }
 
     fn used_container_block_size_for_second_row_layout(&self) -> CssPixels {
-        let mut block_size = self.automatic_content_block_size;
+        // NB: The rows of a container with size containment fill the size it takes as if it had no content.
+        let mut block_size =
+            formatting_context::size_containment_content_block_size(&NodeFacts::new(&self.run.pass, self.run.box_))
+                .unwrap_or(self.automatic_content_block_size);
         let available = self.container_available_space();
         let constraints = self.layout_input.as_ref().unwrap().containing_block_constraints;
         let style = self.container_style;
@@ -5329,7 +5338,7 @@ impl<'pass> GridFormattingContext<'pass> {
     // NB: The grid area is definite, but an item that is neither stretched nor sized by its preferred
     //     block size or aspect ratio takes its block size from its content, which is indefinite for the
     //     content's percentages, as in other engines. Replaced boxes and buttons size their content
-    //     against their used block size.
+    //     against their used block size, and text inputs center theirs within it.
     fn item_block_size_follows_from_content(&self, item: GridItem) -> bool {
         let facts = self.item_facts(item);
         let preferred = self.item_preferred_size(item, Axis::Row);
@@ -5338,6 +5347,7 @@ impl<'pass> GridFormattingContext<'pass> {
             && !facts.has_preferred_aspect_ratio()
             && !facts.is_replaced_box()
             && !facts.uses_button_layout()
+            && !facts.is_text_input()
             && !(self.item_style(item).display().is_grid_inside() && self.grid_item_is_subgridded(item, Axis::Row))
     }
 
@@ -6793,9 +6803,7 @@ pub(crate) fn resolve_intrinsic_track_sizes(
             continue;
         }
         let dominated = |track: &Track| match phase {
-            FlexibleMinimumPhase::Intrinsic => {
-                available == AvailableSize::MaxContent || track.min_sizing.is_intrinsic(available)
-            }
+            FlexibleMinimumPhase::Intrinsic => track.min_sizing.is_intrinsic(available),
             FlexibleMinimumPhase::MinContent => track.min_sizing.is_min_content() || track.min_sizing.is_max_content(),
             FlexibleMinimumPhase::LimitedMaxContent => {
                 track.min_sizing.is_auto(available) || track.min_sizing.is_max_content()

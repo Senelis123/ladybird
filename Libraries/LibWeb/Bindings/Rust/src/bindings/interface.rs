@@ -35,7 +35,9 @@ use crate::bindings::conversions::implements_cpp_interface;
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::global_object::global_object_is_window;
-use crate::bindings::intrinsics::{create_wrapper_with_kept_shape, interface_prototype_in_table};
+use crate::bindings::intrinsics::{
+    add_interface_prototype_to_table, create_wrapper_with_kept_shape, interface_prototype_in_table,
+};
 use crate::bindings::platform_object::preserve_identity_of_wrapper;
 use crate::bindings::realm_data::{realm_data, wrapper_world_of};
 use crate::bindings::services::{
@@ -506,27 +508,6 @@ fn set_prototype_of_new_cpp_wrapper(
     Ok(())
 }
 
-/// Step 9 of internally creating a new object implementing the interface, for the C++ steps of a constructor of an
-/// interface implemented in C++, which have the prototype of the new object from the Rust bindings,
-/// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
-///
-/// # Safety
-///
-/// `wrapper` must be the live new wrapper of an object of the interface that `interface_name` names, and `prototype` a
-/// live object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_bindings_set_prototype_of_constructed_wrapper(
-    wrapper: *mut JSObject,
-    prototype: *mut JSObject,
-    interface_name: u16,
-) -> JSCompletion {
-    // SAFETY: Guaranteed by the caller.
-    let (wrapper, prototype) = unsafe { (object_from_abi(wrapper), object_from_abi(prototype)) };
-    // SAFETY: The wrapper is live.
-    let vm = unsafe { vm_of_cell(wrapper.as_ptr().cast()) };
-    completion_into_abi(set_prototype_of_new_cpp_wrapper(vm, wrapper, prototype, interface_name))
-}
-
 /// Steps 3.2, 3.3 and 9 of internally creating a new object implementing the interface, for the [HTMLConstructor]
 /// steps of an interface implemented in C++,
 /// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
@@ -809,7 +790,9 @@ pub(crate) fn interface_prototype_object(realm: Gc<Realm>, interface_name: u16) 
     let prototype = unsafe { web_bindings_ensure_web_prototype(realm.as_ptr().cast(), interface_name) };
     let prototype = NonNull::new(prototype.cast::<Object>()).expect("the realm has the interface prototype object");
     // SAFETY: LibWeb returns the live prototype.
-    unsafe { Gc::from_non_null(prototype) }
+    let prototype = unsafe { Gc::from_non_null(prototype) };
+    add_interface_prototype_to_table(realm, interface_name, prototype);
+    prototype
 }
 
 /// The prototype of an object that newTarget constructs, steps 3.2 and 3.3 of internally creating a new object

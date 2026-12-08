@@ -546,8 +546,10 @@ pub(crate) fn place_child(
     );
     let physical_contents_shift = pass.frame.offset_to_physical(contents_shift);
     let node_facts = NodeFacts::new(pass, node);
+    // NB: An outermost svg element is laid out as a CSS box, so its clip path is laid out as a CSS box's is.
     let has_url_clip_path = node_facts.is_box()
-        && !crate::painting::style_queries::kind_is_svg_element_box(node_facts.data().kind.get())
+        && (!crate::painting::style_queries::kind_is_svg_element_box(node_facts.data().kind.get())
+            || is_outermost_svg_box(pass, node))
         && node_facts
             .computed_values_view_if_styled()
             .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()));
@@ -1228,6 +1230,9 @@ pub(crate) struct ChildLayoutResult {
     /// For a table wrapper, the inline size its table box gives it.
     pub table_wrapper_content_inline_size: Option<CssPixels>,
     pub table_box_in_wrapper_border_box_block_size: Option<CssPixels>,
+    /// For the wrapper of a table that establishes an orthogonal flow, the extent of its table box along the inline
+    /// axis of the parent, which is the table's own block axis.
+    pub orthogonal_table_box_in_wrapper_border_box_inline_size: Option<CssPixels>,
     /// For a box with a preferred aspect ratio, the block size of its laid out content.
     pub content_block_size_for_aspect_ratio_minimum: Option<CssPixels>,
     /// For a flex or grid container with a preferred aspect ratio, the block size of the margin boxes of its in-flow
@@ -2158,6 +2163,7 @@ fn lays_out_content_against_min_block_size(facts: NodeFacts<'_>, fc_type: Format
     fc_type != FormattingContextType::Block
         || facts.uses_button_layout()
         || facts.lays_out_text_input_content_as_ordinary_box()
+        || facts.is_select_box()
 }
 
 /// The content block size of a laid out box, for growing a block size transferred through its aspect ratio. Chrome
@@ -2603,6 +2609,30 @@ fn sizes_and_box_sides(cells: used_values::RootInputCells) -> used_values::RootI
     }
 }
 
+/// The size of the contents of a box with size containment in its block axis, which it takes as if it had no content.
+/// https://drafts.csswg.org/css-contain-2/#containment-size
+pub(crate) fn size_containment_content_block_size(facts: &NodeFacts<'_>) -> Option<CssPixels> {
+    if !facts.node_has_size_containment() {
+        return None;
+    }
+    let style = facts.style();
+    // Giving an element size containment makes its principal box a size containment box and has the following effects:
+    // 1. The intrinsic sizes of the size containment box are determined as if the element had no content, following the
+    //    same logic as when sizing as if empty.
+    // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
+    // If an element has an explicit intrinsic inner size in an axis, then after laying out the element as normal for
+    // size containment, the size of the contents in that axis are instead treated as being the explicit intrinsic inner
+    // size instead of what was calculated in layout, and layout is performed again if necessary.
+    Some(if style.contain_intrinsic_height_has_length() {
+        CssPixels::nearest_value_for(style.contain_intrinsic_height_px())
+    } else if facts.is_select_box() {
+        // NB: A select with no options still shows its empty label, which is one line high.
+        style.line_height()
+    } else {
+        CssPixels::default()
+    })
+}
+
 fn lay_out_run_root_and_contents<'pass>(
     state: &'pass RunState,
     pass: LayoutPass<'pass>,
@@ -2736,21 +2766,8 @@ fn lay_out_run_root_and_contents<'pass>(
     // rather than one context's root-height path.
     let containment_facts = NodeFacts::new(&body_run.pass, run.box_);
     let lays_out_own_content = run.fragmentainer.is_none();
-    if lays_out_own_content && containment_facts.node_has_size_containment() {
-        let style = containment_facts.style();
-        // https://drafts.csswg.org/css-contain-2/#containment-size
-        // Giving an element size containment makes its principal box a size containment box and has the following
-        // effects:
-        // 1. The intrinsic sizes of the size containment box are determined as if the element had no content, following
-        //    the same logic as when sizing as if empty.
-        result.automatic_content_block_size = if style.contain_intrinsic_height_has_length() {
-            CssPixels::nearest_value_for(style.contain_intrinsic_height_px())
-        } else if containment_facts.is_select_box() {
-            // NB: A select with no options still shows its empty label, which is one line high.
-            style.line_height()
-        } else {
-            CssPixels::default()
-        };
+    if lays_out_own_content && let Some(block_size) = size_containment_content_block_size(&containment_facts) {
+        result.automatic_content_block_size = block_size;
     }
 
     // NB: Intrinsic size overrides use the box's own writing mode, before its sizes are projected into the
@@ -3064,6 +3081,7 @@ fn body_input_in_own_frame(
             .treat_block_axis_percentage_insets_as_auto_beyond_root,
         forced_min_border_box_block_size: input.sizing.forced_min_border_box_block_size,
         forced_table_box_border_box_inline_size: input.sizing.forced_table_box_border_box_inline_size,
+        table_ignores_specified_block_size: input.sizing.table_ignores_specified_block_size,
         ..RootSizingDirectives::default()
     };
     std::mem::swap(
@@ -3140,6 +3158,8 @@ fn result_in_parent_frame(
         result.content_block_size_for_aspect_ratio_minimum = None;
         // NB: The block size of a table box in its parent's frame is its inline size in the frame of its wrapper.
         if result.table_box_in_wrapper_border_box_block_size.is_some() {
+            result.orthogonal_table_box_in_wrapper_border_box_inline_size =
+                result.table_box_in_wrapper_border_box_block_size;
             result.table_box_in_wrapper_border_box_block_size = table_box_border_box_inline_size;
         }
     }
@@ -4313,6 +4333,14 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         "the run of {root:?} changed the committed geometry of its root"
     );
     let root_geometry = root_layout.placed_child().geometry;
+    let root_border_box_size = {
+        let metrics = &root_geometry.cells;
+        let collapsed = metrics.uses_collapsing_borders_model();
+        pass.frame.size_to_physical(
+            metrics.border_box_inline_size(collapsed),
+            metrics.border_box_block_size(collapsed),
+        )
+    };
     let fragment_arrival = root_layout.into_fragment_arrival(run);
     let facts_decided_by_parent = run_state::FactsDecidedByParent::of_committed_link(
         &committed_root_link,
@@ -4346,6 +4374,15 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         None,
         FfiCssPixelPoint::default(),
     );
+    // NB: An outermost svg element is clipped as a CSS box is, and its run does not lay out its clip path, so the
+    //     relayout lays it out again as the placement of the box would.
+    if is_outermost_svg_box(pass, root)
+        && facts
+            .computed_values_view_if_styled()
+            .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()))
+    {
+        svg_formatting_context::lay_out_clip_path_of_css_box(run, root, root_border_box_size);
+    }
 }
 
 #[cfg(test)]
@@ -4430,4 +4467,13 @@ mod baseline_tests {
             .free_subtree(parent)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
     }
+}
+
+/// Whether `node` is the box of an outermost svg element, one that no SVG box contains.
+fn is_outermost_svg_box(pass: &LayoutPass<'_>, node: Node) -> bool {
+    if pass.node_data(node).kind.get() != NodeKind::SVGSVGBox {
+        return false;
+    }
+    let parent = pass.parent(node);
+    parent.is_invalid() || !crate::painting::style_queries::kind_is_svg_element_box(pass.node_data(parent).kind.get())
 }

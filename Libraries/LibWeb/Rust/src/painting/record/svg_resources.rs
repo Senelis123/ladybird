@@ -204,11 +204,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         content_units_transform_in_recorded_space.values[4] *= device_scale;
         content_units_transform_in_recorded_space.values[5] *= device_scale;
         let mut target_to_enclosing_space = target_to_enclosing_space;
-        if self
-            .source
-            .node_kind_if_live(target)
-            .is_some_and(|kind| !crate::painting::style_queries::kind_is_svg_element_box(kind))
-        {
+        if crate::painting::style_queries::is_clipped_as_css_box(self.source, target) {
             // A CSS box records in absolute layout pixels.
             let origin = crate::painting::paintable_geometry::absolute_border_box_rect(self.source, target).location();
             target_to_enclosing_space = multiply_affine(
@@ -254,6 +250,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         let suspended_force_dark = self.recorder.suspend_force_dark();
         // FIXME: Respect `image-rendering` here.
         let inputs = crate::painting::record::paint::background_resolution::BackgroundPaintInputs {
+            part: crate::painting::visual_context::BackgroundPart::Box,
             resolved,
             // https://drafts.csswg.org/css-backgrounds-3/#corner-clipping
             // Although border images are not affected by border-radius, other effects that clip painting or event

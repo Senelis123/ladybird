@@ -301,11 +301,6 @@ impl Realm {
         self.global_object.get().expect("the realm has a global object")
     }
 
-    pub fn set_global_object(&self, global: Gc<Object>) {
-        self.assert_not_empty();
-        self.global_object.set(Some(global));
-    }
-
     pub fn global_environment(&self) -> Gc<GlobalEnvironment> {
         self.global_environment
             .get()
@@ -322,6 +317,17 @@ impl Realm {
     /// [[HostDefined]]
     pub fn host_defined(&self) -> Option<NonNull<c_void>> {
         self.host_defined.get()
+    }
+
+    /// Sets [[HostDefined]] to null or a cell, which the realm keeps alive from then on.
+    ///
+    /// # Safety
+    ///
+    /// `host_defined` must be null or a live cell of the heap the realm is in.
+    pub unsafe fn set_host_defined(&self, host_defined: Option<NonNull<c_void>>) {
+        self.assert_not_empty();
+        // SAFETY: Guaranteed by the caller.
+        unsafe { self.host_defined.set(host_defined) };
     }
 
     /// The data of the realm that an embedder written in Rust set, if it is a cell of the embedder's type.

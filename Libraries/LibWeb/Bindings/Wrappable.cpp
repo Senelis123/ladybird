@@ -13,7 +13,7 @@ namespace Web::Bindings {
 Wrappable::Wrappable() = default;
 
 Wrappable::Wrappable(EmbedderTypeIdIsWritten tag)
-    : JS::Cell(tag)
+    : GC::Cell(tag)
 {
 }
 
@@ -51,11 +51,6 @@ void GCAllocatedWrappable::visit_preserved_wrapper_edges(GC::Cell::Visitor& visi
         VERIFY(m_main_world_wrapper);
         visitor.visit(*m_main_world_wrapper);
     }
-}
-
-JS::Object& wrap(JS::Realm& realm, Wrappable& wrappable)
-{
-    return *web_bindings_wrap(&realm, &wrappable);
 }
 
 // NB: A WindowProxy is a platform object without a wrappable.

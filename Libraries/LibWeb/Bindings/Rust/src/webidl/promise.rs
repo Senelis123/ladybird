@@ -13,13 +13,14 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{
     Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, MarkedVec, Object, PrimitiveString,
-    PromiseState, Realm, Throw, Trace, Value, Vm,
+    PromiseState, Realm, Trace, Value, Vm,
 };
+use libweb_rust::dom::hooks::HookException;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::dom_node::wrap_wrappable;
-use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::dom_node::{hook_exception_in_realm, wrap_wrappable};
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::pending_exception::take_pending_exception;
 use crate::bindings::promise::{
     ReactionSteps, WebIdlPromise, create_promise, create_rejected_promise, create_resolved_promise,
@@ -29,9 +30,14 @@ use crate::bindings::promise::{
 use crate::bindings::{CallContext, WebIdlResult};
 
 unsafe extern "C" {
-    /// Performs the WebIDL::ReactionSteps given the value, in the realm, which any DOMException they throw is created
-    /// in. Writes the result, or the value that the steps threw if this returns false.
-    fn web_webidl_run_reaction_steps(steps: *mut c_void, realm: *mut c_void, value: u64, result: *mut u64) -> bool;
+    /// Performs the WebIDL::ReactionSteps given the value. Writes the result, or puts what the steps threw into the slot
+    /// of the exception if this returns false.
+    fn web_webidl_run_reaction_steps(
+        steps: *mut c_void,
+        value: u64,
+        result: *mut u64,
+        exception: &mut HookException,
+    ) -> bool;
 
     /// The wrapper of an object of an interface implemented in Rust in the wrapper world of the realm, see the
     /// generated bindings.
@@ -50,12 +56,28 @@ fn promise_into_abi(promise: WebIdlPromise) -> *mut c_void {
     promise.as_ptr().cast()
 }
 
-/// create_promise(), for C++: https://webidl.spec.whatwg.org/#a-new-promise
+/// create_promise_for(), for C++, in the realm of the settings object: https://webidl.spec.whatwg.org/#a-new-promise
 #[unsafe(no_mangle)]
-pub extern "C" fn web_webidl_create_promise(realm: NonNull<c_void>) -> *mut c_void {
+pub extern "C" fn web_webidl_create_promise(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) -> *mut c_void {
     let vm = Vm::of_this_thread();
-    // SAFETY: C++ lends a live realm.
-    promise_into_abi(create_promise(vm, unsafe { Gc::from_non_null(realm.cast()) }))
+    let realm = realm_of_settings(settings);
+    promise_into_abi(create_promise(vm, realm))
+}
+
+/// The settings object of the principal realm of the relevant realm of the promise's [[Promise]], which the caller
+/// lends.
+///
+/// # Safety
+///
+/// The promise must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_webidl_promise_relevant_settings_object(promise: *mut c_void) -> *mut c_void {
+    let vm = Vm::of_this_thread();
+    // SAFETY: The caller passes a live promise.
+    let promise = unsafe { promise_from_abi(promise) };
+    settings_object_of_realm(vm, promise_realm(promise)).as_ptr()
 }
 
 /// create_resolved_promise(), for C++, with undefined: https://webidl.spec.whatwg.org/#a-promise-resolved-with
@@ -98,15 +120,6 @@ pub extern "C" fn web_webidl_resolve_promise_with_undefined(promise: *mut c_void
     // SAFETY: C++ lends a live promise.
     let promise = unsafe { promise_from_abi(promise) };
     resolve_promise(vm, promise, Value::UNDEFINED);
-}
-
-/// reject_promise(), for C++: https://webidl.spec.whatwg.org/#reject
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webidl_reject_promise(promise: *mut c_void, reason: u64) {
-    let vm = Vm::of_this_thread();
-    // SAFETY: C++ lends a live promise and a live reason.
-    let (promise, reason) = unsafe { (promise_from_abi(promise), Value::from_raw(reason)) };
-    reject_promise(vm, promise, reason);
 }
 
 /// reject_promise(), for C++, with the pending exception, which it takes: https://webidl.spec.whatwg.org/#reject
@@ -167,19 +180,6 @@ pub extern "C" fn web_webidl_reject_promise_with_string(promise: *mut c_void, re
     reject_promise(vm, promise, Value::from_string(PrimitiveString::create(vm, reason)));
 }
 
-/// The realm that C++ lends, or the realm of the promise if C++ lends none.
-///
-/// # Safety
-///
-/// `realm` must be null or a live realm.
-unsafe fn realm_or_promise_realm(realm: *mut c_void, promise: WebIdlPromise) -> Gc<Realm> {
-    match NonNull::new(realm) {
-        // SAFETY: Guaranteed by the caller.
-        Some(realm) => unsafe { Gc::from_non_null(realm.cast()) },
-        None => promise_realm(promise),
-    }
-}
-
 /// resolve_promise(), for C++, with the [[Promise]] of another promise: https://webidl.spec.whatwg.org/#resolve
 #[unsafe(no_mangle)]
 pub extern "C" fn web_webidl_resolve_promise_with_promise(promise: *mut c_void, value: *mut c_void) {
@@ -190,20 +190,14 @@ pub extern "C" fn web_webidl_resolve_promise_with_promise(promise: *mut c_void, 
 }
 
 /// resolve_promise(), for C++, with the wrapper of a Bindings::Wrappable, whose cell starts at `wrappable`, in the
-/// wrapper world of the realm, or of the realm of the promise if the realm is null, as wrap_wrappable_in_realm() finds or
-/// creates it there: https://webidl.spec.whatwg.org/#resolve
+/// wrapper world of the realm of the promise, as wrap_wrappable_in_realm() finds or creates it there:
+/// https://webidl.spec.whatwg.org/#resolve
 #[unsafe(no_mangle)]
-pub extern "C" fn web_webidl_resolve_promise_with_wrappable(
-    realm: *mut c_void,
-    promise: *mut c_void,
-    wrappable: NonNull<c_void>,
-) {
+pub extern "C" fn web_webidl_resolve_promise_with_wrappable(promise: *mut c_void, wrappable: NonNull<c_void>) {
     let vm = Vm::of_this_thread();
-    // SAFETY: C++ lends a live promise, and null or a live realm.
-    let (promise, realm) = unsafe {
-        let promise = promise_from_abi(promise);
-        (promise, realm_or_promise_realm(realm, promise))
-    };
+    // SAFETY: C++ lends a live promise.
+    let promise = unsafe { promise_from_abi(promise) };
+    let realm = promise_realm(promise);
     // SAFETY: C++ lends the start of the cell of a live Bindings::GCAllocatedWrappable.
     let wrapper = unsafe { wrap_wrappable(&CallContext::new(vm, realm), wrappable) };
     resolve_promise(vm, promise, Value::from_object(wrapper));
@@ -297,7 +291,6 @@ pub extern "C" fn web_webidl_reject_promise_with_dom_exception(
 /// The WebIDL::SimpleExceptionType of C++.
 #[derive(Clone, Copy)]
 #[repr(u8)]
-#[expect(dead_code, reason = "C++ passes the variants")]
 #[expect(clippy::enum_variant_names, reason = "the variants name the error classes")]
 pub enum SimpleExceptionType {
     EvalError = 0,
@@ -307,8 +300,27 @@ pub enum SimpleExceptionType {
     URIError = 4,
 }
 
+impl SimpleExceptionType {
+    /// The type of the raw value of a WebIDL::SimpleExceptionType that C++ wrote.
+    pub(crate) fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::EvalError,
+            1 => Self::RangeError,
+            2 => Self::ReferenceError,
+            3 => Self::TypeError,
+            4 => Self::URIError,
+            _ => unreachable!("C++ writes a WebIDL::SimpleExceptionType"),
+        }
+    }
+}
+
 /// A new error of the type with the message in the realm, as T::create(realm, message) creates one for its error class.
-fn simple_exception_value(vm: &Vm, realm: Gc<Realm>, r#type: SimpleExceptionType, message: Utf16String) -> Value {
+pub(crate) fn simple_exception_value(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    r#type: SimpleExceptionType,
+    message: Utf16String,
+) -> Value {
     let kind = match r#type {
         SimpleExceptionType::EvalError => ErrorKind::EvalError,
         SimpleExceptionType::RangeError => ErrorKind::RangeError,
@@ -451,6 +463,18 @@ pub extern "C" fn web_webidl_react_to_promise_with_undefined(
     ))
 }
 
+/// The [[PromiseState]] of the [[Promise]] of the promise, for C++, as a WebIDL::PromiseState: 0 for "pending", 1 for
+/// "fulfilled" and 2 for "rejected".
+#[unsafe(no_mangle)]
+pub extern "C" fn web_webidl_promise_state(promise: *mut c_void) -> u8 {
+    // SAFETY: C++ lends a live promise.
+    match promise_object(unsafe { promise_from_abi(promise) }).state() {
+        PromiseState::Pending => 0,
+        PromiseState::Fulfilled => 1,
+        PromiseState::Rejected => 2,
+    }
+}
+
 /// reject_promise(), for C++, with the reason that another promise, which is rejected, was rejected with:
 /// https://webidl.spec.whatwg.org/#reject
 #[unsafe(no_mangle)]
@@ -534,24 +558,18 @@ impl EmbedderValue for CppReactionSteps {
     const CLASS: &'static EmbedderClass<Self> = &CPP_REACTION_STEPS_CLASS;
 }
 
+/// Performs the reaction steps given the value. A DOMException that they throw is thrown in the realm of the call.
 fn run_reaction_steps(cx: &CallContext, steps: &CppCell, value: Value) -> WebIdlResult<Value> {
     let mut result = 0;
-    // SAFETY: The steps, the realm and the value are live, and the out parameter outlives the call.
-    let completed = unsafe {
-        web_webidl_run_reaction_steps(
-            steps.as_ptr(),
-            cx.realm().as_ptr().cast(),
-            value.to_raw(),
-            &raw mut result,
-        )
-    };
-    // SAFETY: C++ writes a live value.
-    let result = unsafe { Value::from_raw(result) };
-    if completed {
-        Ok(result)
-    } else {
-        Err(Throw::new(result).into())
+    let mut exception = HookException::new();
+    // SAFETY: The steps and the value are live, and the out parameters outlive the call.
+    let completed =
+        unsafe { web_webidl_run_reaction_steps(steps.as_ptr(), value.to_raw(), &raw mut result, &mut exception) };
+    if !completed {
+        return Err(hook_exception_in_realm(cx.realm(), &mut exception));
     }
+    // SAFETY: C++ writes a live value.
+    Ok(unsafe { Value::from_raw(result) })
 }
 
 fn run_on_fulfilled(cx: &CallContext, steps: Gc<EmbedderCell<CppReactionSteps>>, value: Value) -> WebIdlResult<Value> {

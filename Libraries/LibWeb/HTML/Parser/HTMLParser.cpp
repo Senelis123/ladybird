@@ -71,6 +71,7 @@
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/SVG/SVGScriptElement.h>
+#include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
@@ -447,8 +448,7 @@ bool HTMLParser::process_script_end_tag_from_rust_parser(HTMLScriptElement& scri
 {
     // If the active speculative HTML parser is null and the JavaScript execution context stack is empty, then perform a microtask checkpoint.
     // The active speculative HTML parser is null here; start/stop are paired around the spin_until below.
-    auto& vm = main_thread_event_loop().vm();
-    if (!vm.has_running_execution_context())
+    if (javascript_execution_context_stack_is_empty())
         perform_a_microtask_checkpoint();
 
     // Let the old insertion point have the same value as the current insertion point.
@@ -820,16 +820,20 @@ static constexpr int THE_END_TIMEOUT_MS = 15000;
 // delayer creation from update_the_image_data step 8) must be drained before checking parser progress. The empty-queue
 // fast path avoids the save/clear/restore of the execution context stack and notify_about_rejected_promises when there
 // is nothing to drain.
+extern "C" {
+// Defined in Bindings/Rust/src/html/microtask_queue.rs.
+void web_html_set_aside_the_javascript_execution_context_stack();
+void web_html_restore_the_javascript_execution_context_stack();
+}
+
 static void perform_pre_progress_microtask_checkpoint()
 {
     auto& event_loop = main_thread_event_loop();
     if (event_loop.microtask_queue_empty())
         return;
-    auto& vm = event_loop.vm();
-    vm.save_execution_context_stack();
-    vm.clear_execution_context_stack();
+    web_html_set_aside_the_javascript_execution_context_stack();
     perform_a_microtask_checkpoint();
-    vm.restore_execution_context_stack();
+    web_html_restore_the_javascript_execution_context_stack();
 }
 
 GC::Ref<HTMLParserEndState> HTMLParserEndState::create(GC::Ref<DOM::Document> document, GC::Ptr<HTMLParser> parser, u64 parser_generation)
@@ -1041,7 +1045,17 @@ void HTMLParserEndState::advance_to_dom_content_loaded_phase()
         // 3. Set the Document's load timing info's DOM content loaded event end time to the current high resolution time given the Document's relevant global object.
         document->load_timing_info().dom_content_loaded_event_end_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*document));
 
-        // FIXME: 4. Enable the client message queue of the ServiceWorkerContainer object whose associated service worker client is the Document object's relevant settings object.
+        // NB: Run Job delays the service worker jobs that the document scheduled before this.
+        if (document->has_service_worker_jobs_waiting_for_dom_content_loaded())
+            document->page().client().page_did_dispatch_dom_content_loaded_for_service_worker_jobs(HTML::relevant_settings_object(*document).id);
+
+        // 4. Enable the client message queue of the ServiceWorkerContainer object whose associated service worker client
+        //    is the Document object's relevant settings object.
+        // AD-HOC: Not for an initial about:blank document, whose window and client a navigation can reuse. The
+        //         document that replaces it enables the queue.
+        //         https://github.com/w3c/ServiceWorker/issues/1091
+        if (!document->is_initial_about_blank())
+            ServiceWorker::enable_client_message_queue(HTML::relevant_settings_object(*document));
 
         // 5. Invoke WebDriver BiDi DOM content loaded with the Document's browsing context, and a new WebDriver BiDi navigation status whose id is the Document object's during-loading navigation ID for WebDriver BiDi, status is "pending", and url is the Document object's URL.
         // NB: The browsing context's active document's node navigable is the navigable the steps report on.
@@ -1310,8 +1324,7 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for(Utf16FlyString const& local
             parser_document->increment_throw_on_dynamic_markup_insertion_counter({});
 
         // 3. If the JavaScript execution context stack is empty, then perform a microtask checkpoint.
-        auto& vm = main_thread_event_loop().vm();
-        if (!vm.has_running_execution_context())
+        if (javascript_execution_context_stack_is_empty())
             perform_a_microtask_checkpoint();
 
         // 4. Push a new element queue onto document's relevant agent's custom element reactions stack.
@@ -2302,6 +2315,11 @@ void HTMLParser::abort(UpdateReadiness update_readiness)
     // 9. If updateReadiness is true, then update the current document readiness to "complete".
     if (update_readiness == UpdateReadiness::Yes)
         m_document->update_readiness(DocumentReadyState::Complete);
+
+    // NB: Run Job delays the service worker jobs of a document until it has dispatched DOMContentLoaded, which the
+    //     document of an aborted parser does not do.
+    if (m_document->has_service_worker_jobs_waiting_for_dom_content_loaded())
+        m_document->page().client().page_did_dispatch_dom_content_loaded_for_service_worker_jobs(HTML::relevant_settings_object(*m_document).id);
 }
 
 extern "C" void ladybird_html_parser_log_parse_error(void* parser, u8 const* message_ptr, size_t message_len)

@@ -55,7 +55,9 @@
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
+#include <UI/Qt/WaylandPointerLock.h>
 #include <UI/Qt/WebContentView.h>
+#include <UI/Qt/WheelInput.h>
 #ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
 #    include <UI/Qt/WaylandPageSurface.h>
 #endif
@@ -336,7 +338,19 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
 
     on_cursor_change = [this](auto cursor) {
+        // NB: The cursor stays hidden while the pointer is locked, and shows what the page asked for afterwards.
+        if (pointer_is_locked()) {
+            m_cursor_requested_while_pointer_locked = cursor;
+            return;
+        }
         update_cursor(cursor);
+    };
+
+    on_pointer_lock_change = [this](bool locked, String const& host) {
+        if (locked)
+            lock_pointer(qstring_from_ak_string(host));
+        else
+            unlock_pointer();
     };
 
     on_crash_overlay_state_change = [this](bool active) {
@@ -417,6 +431,7 @@ WebContentView::~WebContentView()
 #if defined(Q_OS_MACOS)
     // An assistive technology can still hold elements of this view's accessibility tree, which goes away with it.
     uninstall_accessibility(this);
+    release_cursor_from_pointer_lock();
 #endif
 
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
@@ -525,113 +540,6 @@ static Web::UIEvents::KeyModifier get_modifiers_from_qt_key_event(QKeyEvent cons
     if (event.modifiers().testFlag(Qt::KeypadModifier))
         modifiers |= Web::UIEvents::KeyModifier::Mod_Keypad;
     return modifiers;
-}
-
-static constexpr double wheel_scroll_line_size = 40;
-static constexpr double wheel_tick_120ths_per_tick = 120;
-
-struct WheelDelta {
-    QPointF delta;
-    QPointF tick_120ths;
-    Web::WheelDeltaPrecision precision { Web::WheelDeltaPrecision::Discrete };
-};
-
-static WheelDelta precise_wheel_delta(QPointF pixel_delta)
-{
-    auto precise_tick_120ths = [](double pixel_step) {
-        return Web::wheel_tick_120ths_from_pixel_delta(pixel_step, Web::WheelDeltaPrecision::Precise);
-    };
-    return { pixel_delta, { precise_tick_120ths(pixel_delta.x()), precise_tick_120ths(pixel_delta.y()) }, Web::WheelDeltaPrecision::Precise };
-}
-
-// Qt counts a wheel's angle delta in 120ths of a notch, as wheel input counts its ticks.
-static_assert(static_cast<double>(QWheelEvent::DefaultDeltasPerStep) == wheel_tick_120ths_per_tick);
-
-static WheelDelta wheel_delta_from_angle_delta(QPoint angle_delta)
-{
-    QPointF notch_120ths { -static_cast<double>(angle_delta.x()), static_cast<double>(angle_delta.y()) };
-    auto pixels_per_notch = static_cast<double>(QApplication::wheelScrollLines()) * wheel_scroll_line_size;
-    return { notch_120ths * (pixels_per_notch / wheel_tick_120ths_per_tick), notch_120ths, Web::WheelDeltaPrecision::Discrete };
-}
-
-#if defined(AK_OS_MACOS)
-// NB: Qt reports every macOS mouse-wheel event as exactly one notch of angle delta, which drops the scroll
-//     acceleration that macOS applies to fast wheel spins. The accelerated line count survives in the pixel delta,
-//     which Qt computes by multiplying it with an estimated line height.
-// INTEROP: Blink and WebKit count each accelerated line of a macOS mouse wheel as one wheel tick.
-static constexpr double qt_macos_mouse_wheel_pixel_delta_per_line = 20;
-
-static WheelDelta mouse_wheel_delta_with_macos_scroll_acceleration(QPoint angle_delta, QPoint qt_pixel_delta)
-{
-    auto notch = wheel_delta_from_angle_delta(angle_delta);
-    // A slow click is accelerated to only a tenth of a line, so a click scrolls at least one line.
-    auto accelerated_line_count = [](double notch_step, int qt_pixel_step) -> double {
-        if (notch_step == 0)
-            return 0;
-        auto line_count = max(AK::abs(qt_pixel_step) / qt_macos_mouse_wheel_pixel_delta_per_line, 1.0);
-        return notch_step < 0 ? -line_count : line_count;
-    };
-    QPointF line_counts { accelerated_line_count(notch.tick_120ths.x(), qt_pixel_delta.x()), accelerated_line_count(notch.tick_120ths.y(), qt_pixel_delta.y()) };
-    return { line_counts * wheel_scroll_line_size, line_counts * wheel_tick_120ths_per_tick, Web::WheelDeltaPrecision::Discrete };
-}
-#endif
-
-static bool is_running_on_wayland()
-{
-    static bool const is_wayland = QGuiApplication::platformName().startsWith(QStringLiteral("wayland"));
-    return is_wayland;
-}
-
-bool wheel_event_scrolls_continuously(QWheelEvent const& wheel_event)
-{
-    if (wheel_event.phase() != Qt::NoScrollPhase)
-        return true;
-    // Qt on Wayland reports every pointer device as a touchpad, but marks touchpad and continuous scrolling as
-    // synthesized by the system.
-    if (is_running_on_wayland())
-        return wheel_event.source() != Qt::MouseEventNotSynthesized;
-    // Some platforms deliver touchpad scrolling without scroll phases, so fall back to the type of the device.
-    auto const* pointing_device = wheel_event.pointingDevice();
-    return pointing_device && pointing_device->type() == QInputDevice::DeviceType::TouchPad;
-}
-
-// Qt on Wayland gives touchpad scroll distances in axis units, at 1 pixel per unit. This scrolls too slowly, so we
-// multiply the distance by this gain.
-static constexpr double wayland_touchpad_scroll_gain = 4;
-
-static QPointF wayland_touchpad_delta(QWheelEvent const& wheel_event)
-{
-    // NB: Qt rounds each pixel delta to whole units. After the gain, this causes visible jumps. For a touchpad, Qt's
-    //     angle delta gives the same distance with 12 times more resolution.
-    static constexpr double angle_delta_units_per_axis_unit = 12;
-    auto angle_delta = -wheel_event.angleDelta();
-    if (!angle_delta.isNull())
-        return QPointF { angle_delta } * (wayland_touchpad_scroll_gain / angle_delta_units_per_axis_unit);
-    return QPointF { -wheel_event.pixelDelta() } * wayland_touchpad_scroll_gain;
-}
-
-static WheelDelta wheel_delta_from_qt_event(QWheelEvent const& wheel_event)
-{
-    // NB: A slow touchpad movement can have a pixel delta of zero. It is still precise input, not a wheel step.
-    if (is_running_on_wayland() && wheel_event_scrolls_continuously(wheel_event))
-        return precise_wheel_delta(wayland_touchpad_delta(wheel_event));
-
-    auto pixel_delta = -wheel_event.pixelDelta();
-    // NB: macOS can report a tiny pixel delta for mouse-wheel ticks. Use it only for continuous scrolling so physical
-    //     wheels continue through the line-step conversion below.
-    if (!pixel_delta.isNull() && wheel_event_scrolls_continuously(wheel_event))
-        return precise_wheel_delta(pixel_delta);
-
-    auto angle_delta = -wheel_event.angleDelta();
-    if (!angle_delta.isNull()) {
-#if defined(AK_OS_MACOS)
-        return mouse_wheel_delta_with_macos_scroll_acceleration(angle_delta, wheel_event.pixelDelta());
-#else
-        return wheel_delta_from_angle_delta(angle_delta);
-#endif
-    }
-
-    return precise_wheel_delta(pixel_delta);
 }
 
 static Web::ScrollGesturePhase scroll_gesture_phase_from_qt_event(QWheelEvent const& wheel_event)
@@ -878,6 +786,13 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
 
 void WebContentView::keyPressEvent(QKeyEvent* event)
 {
+    // NB: Escape is the default unlock gesture of a locked pointer, which the view takes ahead of the shortcuts below.
+    if (pointer_is_locked() && event->key() == Qt::Key_Escape) {
+        enqueue_native_event(Web::KeyEvent::Type::KeyDown, *event);
+        event->accept();
+        return;
+    }
+
     if (m_compositor_layer_picker.has_value()) {
         if (event->key() == Qt::Key_Escape) {
             auto picker = m_compositor_layer_picker.release_value();
@@ -939,6 +854,11 @@ QVariant WebContentView::inputMethodQuery(Qt::InputMethodQuery query) const
 
 void WebContentView::leaveEvent(QEvent* event)
 {
+    // NB: A locked pointer does not leave, even as the cursor is moved back to the middle of the view.
+    if (pointer_is_locked()) {
+        WebContentViewBase::leaveEvent(event);
+        return;
+    }
     handle_pointer_leave();
     WebContentViewBase::leaveEvent(event);
 }
@@ -965,8 +885,200 @@ void WebContentView::cancel_mouse_press()
     enqueue_native_event(Web::MouseEvent::Type::MouseCancel, mouse_event);
 }
 
+static bool cursor_can_be_moved()
+{
+    // NB: Wayland does not let a client move the cursor.
+    static bool const is_wayland = QGuiApplication::platformName().startsWith(QStringLiteral("wayland"));
+    return !is_wayland;
+}
+
+void WebContentView::lock_pointer(QString host)
+{
+    if (pointer_is_locked())
+        return;
+    // NB: A view that lost the focus while the page asked for the lock does not take the pointer.
+    if (!hasFocus()) {
+        exit_pointer_lock();
+        return;
+    }
+
+    m_pointer_lock_host = AK::move(host);
+    ++m_pointer_lock_number;
+    m_pointer_lock_global_position = QCursor::pos();
+    m_pointer_lock_position = mapFromGlobal(m_pointer_lock_global_position);
+    m_pointer_lock_reference_position = m_pointer_lock_global_position;
+    m_pointer_lock_recentered_position = {};
+    m_cursor_before_pointer_lock = cursor();
+    m_cursor_requested_while_pointer_locked = {};
+    // NB: A tooltip that the last move before the lock asked for does not show up while the pointer is locked.
+    m_tooltip_hover_timer.stop();
+    hide_tooltip();
+    setCursor(Qt::BlankCursor);
+
+    if (auto* window = this->window()->windowHandle()) {
+        m_wayland_pointer_lock = WaylandPointerLock::create(
+            *window,
+            [this] { did_capture_pointer(); },
+            [this](double dx, double dy) { send_locked_pointer_move({ dx, dy }); },
+            [this] {
+                // NB: The compositor ended the lock, as when the window lost focus. The lock is destroyed after the
+                //     event that told of it, unless it ended already.
+                QTimer::singleShot(0, this, [this, lock_number = m_pointer_lock_number] {
+                    if (pointer_is_locked() && m_pointer_lock_number == lock_number)
+                        give_up_pointer_lock();
+                });
+            });
+    }
+    // NB: A Wayland compositor that cannot lock the pointer leaves nothing to keep it in the view.
+    if (!m_wayland_pointer_lock && !cursor_can_be_moved()) {
+        give_up_pointer_lock();
+        return;
+    }
+    // NB: The presses, releases and wheel turns of the locked pointer come to the view wherever the cursor is, as one
+    //     the Wayland compositor holds in place over the toolbar or the toast would otherwise go to them.
+    grabMouse();
+    // NB: A Wayland compositor tells when it holds the pointer. Elsewhere the view holds it now: the cursor is moved back
+    //     to the middle of the view once it moves far from there, so that it never reaches the edge of the screen. On
+    //     macOS the cursor then stays where it is, over the view, and AppKit reports how far the pointer moves.
+    if (!m_wayland_pointer_lock) {
+        recenter_locked_cursor(m_pointer_lock_global_position);
+#if defined(Q_OS_MACOS)
+        hold_cursor_for_pointer_lock();
+#endif
+        did_capture_pointer();
+    }
+    if (on_pointer_lock_notice)
+        on_pointer_lock_notice();
+}
+
+// NB: The cursor lands on a whole device pixel, which can be a fraction of a logical pixel away from where it was sent.
+static bool is_where_the_cursor_was_moved(QPointF position, QPointF target)
+{
+    return (position - target).manhattanLength() <= 1;
+}
+
+// NB: The cursor cannot leave the screen, so it goes to the middle of the part of the view that the screen shows. It goes
+//     there only once it is far from there, so that a move near the middle is one that the pointer made after the move
+//     back, and a move near where the cursor was is one that the pointer made before it.
+void WebContentView::recenter_locked_cursor(QPointF cursor_position)
+{
+    auto visible_rect = QRect(mapToGlobal(QPoint(0, 0)), size());
+    if (auto* screen = this->screen())
+        visible_rect = visible_rect.intersected(screen->geometry());
+    if (visible_rect.isEmpty())
+        return;
+    auto center = visible_rect.center();
+    auto distance_from_center = cursor_position - QPointF(center);
+    auto recentering_distance = min(visible_rect.width(), visible_rect.height()) / 4.0;
+    if (max(AK::abs(distance_from_center.x()), AK::abs(distance_from_center.y())) < recentering_distance)
+        return;
+    warp_cursor(center);
+    m_pointer_lock_recentered_position = QPointF(center);
+}
+
+#ifndef AK_OS_MACOS
+void WebContentView::warp_cursor(QPoint global_position)
+{
+    QCursor::setPos(global_position);
+}
+#endif
+
+void WebContentView::unlock_pointer()
+{
+    if (!pointer_is_locked())
+        return;
+    m_pointer_lock_host = {};
+    m_wayland_pointer_lock = nullptr;
+#if defined(Q_OS_MACOS)
+    release_cursor_from_pointer_lock();
+#endif
+    if (mouseGrabber() == this)
+        releaseMouse();
+
+    // https://w3c.github.io/pointerlock/#dfn-exit-pointer-lock
+    // The system mouse cursor must be displayed again and positioned at cursor position.
+    if (cursor_can_be_moved())
+        warp_cursor(m_pointer_lock_global_position.toPoint());
+    setCursor(m_cursor_before_pointer_lock);
+    if (auto cursor = m_cursor_requested_while_pointer_locked; cursor.has_value()) {
+        m_cursor_requested_while_pointer_locked = {};
+        update_cursor(cursor.release_value());
+    }
+    if (on_pointer_lock_notice)
+        on_pointer_lock_notice();
+}
+
+// NB: The view lets go of the pointer at once, as when it loses the focus, and the page hears of it later.
+void WebContentView::give_up_pointer_lock()
+{
+    unlock_pointer();
+    exit_pointer_lock();
+}
+
+// NB: A locked pointer stays where it was locked, and its events tell how far it moved, in logical pixels of the screen.
+void WebContentView::enqueue_locked_pointer_event(Web::MouseEvent event, QPointF movement)
+{
+    auto device_pixel_ratio = this->device_pixel_ratio();
+    event.position = { m_pointer_lock_position.x() * device_pixel_ratio, m_pointer_lock_position.y() * device_pixel_ratio };
+    event.screen_position = { m_pointer_lock_global_position.x() * device_pixel_ratio, m_pointer_lock_global_position.y() * device_pixel_ratio };
+    event.locked_pointer_movement = Gfx::FloatPoint { movement.x() * device_pixel_ratio, movement.y() * device_pixel_ratio };
+    enqueue_input_event(AK::move(event));
+}
+
+void WebContentView::send_locked_pointer_move(QPointF movement)
+{
+    auto buttons = get_buttons_from_qt_mouse_buttons(QGuiApplication::mouseButtons());
+    auto modifiers = get_modifiers_from_qt_keyboard_modifiers(QGuiApplication::keyboardModifiers());
+    enqueue_locked_pointer_event(Web::MouseEvent { Web::MouseEvent::Type::MouseMove, {}, {}, Web::UIEvents::MouseButton::None, buttons, modifiers, 0, 0, 0, 0, Web::WheelDeltaPrecision::Discrete, Web::ScrollGesturePhase::None, 0, nullptr }, movement);
+}
+
 void WebContentView::mouseMoveEvent(QMouseEvent* event)
 {
+    if (pointer_is_locked()) {
+        // NB: The Wayland lock reports the relative motion itself, also before the compositor engages the lock, so the
+        //     moves of the cursor until then are not counted twice.
+        //     On macOS, the cursor is held in place, and AppKit reports the relative motion.
+#if defined(Q_OS_MACOS)
+        bool const motion_is_reported_by_platform = true;
+#else
+        bool const motion_is_reported_by_platform = m_wayland_pointer_lock != nullptr;
+#endif
+        if (motion_is_reported_by_platform) {
+            event->accept();
+            return;
+        }
+        auto global_position = event->globalPosition();
+        if (m_pointer_lock_recentered_position.has_value()) {
+            auto recentered_position = *m_pointer_lock_recentered_position;
+            // NB: The move of the cursor back to the middle arrives after the moves that the pointer made before it, which
+            //     are measured from where the pointer was. The move back is not one of the pointer's.
+            if (is_where_the_cursor_was_moved(global_position, recentered_position)) {
+                m_pointer_lock_recentered_position = {};
+                m_pointer_lock_reference_position = global_position;
+                event->accept();
+                return;
+            }
+            // NB: The platform can fold the move back into the moves that the pointer made after it, as X11 folds moves
+            //     that come in faster than they are handled, and Windows reports only where the cursor is now. A move
+            //     nearer the middle than where the pointer was seen last is one of those, measured from the middle, see
+            //     recenter_locked_cursor().
+            if ((global_position - recentered_position).manhattanLength() < (global_position - m_pointer_lock_reference_position).manhattanLength()) {
+                m_pointer_lock_recentered_position = {};
+                m_pointer_lock_reference_position = recentered_position;
+            }
+        }
+        auto delta = global_position - m_pointer_lock_reference_position;
+        m_pointer_lock_reference_position = global_position;
+        if (!delta.isNull()) {
+            send_locked_pointer_move(delta);
+            // NB: The cursor is moved back again once the last move back arrived.
+            if (mouseGrabber() == this && !m_pointer_lock_recentered_position.has_value())
+                recenter_locked_cursor(global_position);
+        }
+        event->accept();
+        return;
+    }
+
     if (m_compositor_layer_picker.has_value()) {
         auto position = node_picker_position_for(*event);
         m_compositor_layer_picker->on_hover({ position.x().value(), position.y().value() });
@@ -1014,7 +1126,9 @@ void WebContentView::mousePressEvent(QMouseEvent* event)
     }
 
     auto elapsed = event->timestamp() - m_last_click_timestamp;
-    auto distance = (event->position() - m_last_click_position).manhattanLength();
+    // NB: A locked pointer stays where it was locked, however far the hidden cursor moves between two presses.
+    auto position = pointer_is_locked() ? m_pointer_lock_position : event->position();
+    auto distance = (position - m_last_click_position).manhattanLength();
 
     if (elapsed < static_cast<u64>(QApplication::doubleClickInterval()) && distance < QApplication::startDragDistance()) {
         ++m_click_count;
@@ -1024,7 +1138,7 @@ void WebContentView::mousePressEvent(QMouseEvent* event)
         m_click_count = 1;
     }
     m_last_click_timestamp = event->timestamp();
-    m_last_click_position = event->position();
+    m_last_click_position = position;
 
     enqueue_native_event(Web::MouseEvent::Type::MouseDown, *event);
 }
@@ -1159,6 +1273,10 @@ void WebContentView::focusInEvent(QFocusEvent*)
 
 void WebContentView::focusOutEvent(QFocusEvent*)
 {
+    // NB: The page hears of the focus only once the events of a change of focus have all arrived, and not at all if the
+    //     view has the focus again by then. So it is told to exit pointer lock, as the view lets go of the pointer.
+    if (pointer_is_locked())
+        give_up_pointer_lock();
     update_page_focus();
 }
 
@@ -2125,6 +2243,11 @@ void WebContentView::hideEvent(QHideEvent* event)
         hide_page_surface();
 #endif
 
+    // NB: A hidden view lets go of the pointer it has locked first, so the leave below goes to the page as one of a
+    //     pointer that is no longer locked, which the page does not drop.
+    if (pointer_is_locked())
+        give_up_pointer_lock();
+
     // Qt sends no Leave to a view hidden under the pointer (a tab switched away from with the keyboard, e.g.). So, tell
     // WebContent the pointer left. Otherwise, it keeps hovering the link under the pointer — and won't report the hover
     // again when the view comes back under it. WebContent handles the leave at its next rendering opportunity (when the
@@ -2779,7 +2902,11 @@ void WebContentView::enqueue_native_event(Web::MouseEvent::Type type, QSinglePoi
 #endif
     }
 
-    enqueue_input_event(Web::MouseEvent { type, position, screen_position.to_type<Web::DevicePixels>(), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, m_click_count, AK::move(browser_data) });
+    Web::MouseEvent mouse_event { type, position, screen_position.to_type<Web::DevicePixels>(), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, m_click_count, AK::move(browser_data) };
+    if (pointer_is_locked())
+        enqueue_locked_pointer_event(AK::move(mouse_event), {});
+    else
+        enqueue_input_event(AK::move(mouse_event));
 }
 
 struct DragData : Web::BrowserInputData {

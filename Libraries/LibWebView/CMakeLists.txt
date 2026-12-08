@@ -85,6 +85,15 @@ set(SOURCES
     RequestServerManager.cpp
     RequestServerSiteBindings.cpp
     SearchEngine.cpp
+    ServiceWorkerCacheStorage.cpp
+    ServiceWorkerCacheStore.cpp
+    ServiceWorkerNavigationBody.cpp
+    ServiceWorkerNavigationPreload.cpp
+    ServiceWorkerRegistry.cpp
+    ServiceWorkerScriptFetch.cpp
+    ServiceWorkerStore.cpp
+    ServiceWorkerStoredFiles.cpp
+    ServiceWorkerStoredValues.cpp
     SessionHistory.cpp
     SessionHistoryTraversalQueue.cpp
     Settings.cpp

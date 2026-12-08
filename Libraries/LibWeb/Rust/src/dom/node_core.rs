@@ -444,6 +444,9 @@ pub struct DocumentCore {
     /// The script element that the document's currentScript returns, which C++ sets as it runs the element's script.
     /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-currentscript
     current_script: ElementMember,
+    /// How many registered observers were appended to the registered observer lists of nodes whose node document is
+    /// the document, wrapping, in what was padding before the live ranges, see mutation_observers.rs.
+    registered_observer_appends: Cell<u32>,
     /// The live ranges whose start node's node document is the document, as its DOM::WeakCellRegistry of them mirrors
     /// them, see weak_cells.rs.
     /// https://dom.spec.whatwg.org/#concept-live-range
@@ -482,8 +485,12 @@ pub struct DocumentCore {
 /// The number of attribute types whose changes DocumentCore counts for the collections.
 pub const COLLECTION_ATTRIBUTE_TYPE_COUNT: usize = 5;
 
-// NB: The style flags take what was padding, so the core keeps its size.
+// NB: The style flags and the count of registered observers appended take what was padding, so the core keeps its size.
 const _: () = assert!(core::mem::offset_of!(DocumentCore, window) == 4);
+const _: () = assert!(
+    core::mem::offset_of!(DocumentCore, registered_observer_appends) == 12
+        && core::mem::offset_of!(DocumentCore, live_ranges) == 16
+);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -499,6 +506,7 @@ impl DocumentCore {
             style_flags: Cell::new(0),
             window: WindowMember(EventTargetMember::null()),
             current_script: ElementMember::new(None),
+            registered_observer_appends: Cell::new(0),
             live_ranges: WeakCellRegistryField::empty(),
             node_iterators: WeakCoreListField::empty(),
             node_tree_version: Cell::new(0),
@@ -539,6 +547,21 @@ impl DocumentCore {
     #[inline(always)]
     pub(super) fn add_flags(&self, flags: u8) {
         self.flags.set(self.flags.get() | flags);
+    }
+
+    /// How many registered observers were appended to the registered observer lists of nodes whose node document is
+    /// the document, wrapping.
+    #[inline(always)]
+    pub(super) fn registered_observer_appends(&self) -> u32 {
+        self.registered_observer_appends.get()
+    }
+
+    /// Counts a registered observer appended to the registered observer list of a node whose node document is the
+    /// document.
+    #[inline(always)]
+    pub(super) fn count_registered_observer_append(&self) {
+        self.registered_observer_appends
+            .set(self.registered_observer_appends.get().wrapping_add(1));
     }
 
     /// Whether the document's style engine may have a deferred style change event to consume, see
@@ -721,6 +744,9 @@ pub const NODE_IS_CLOSED_SHADOW_ROOT: u8 = 1 << 3;
 pub const NODE_AWAITS_CONNECTION_STEPS: u8 = 1 << 4;
 /// Whether the node is a Text node that holds the value of a password input, which only C++ reads and writes.
 pub const NODE_IS_PASSWORD_INPUT_TEXT: u8 = 1 << 5;
+/// Whether the node is a source element that was inserted into its picture parent and hasn't been removed from it
+/// since, see source.rs.
+pub const NODE_IS_SOURCE_IN_PICTURE: u8 = 1 << 6;
 
 /// The type of a node, laid out as C++'s DOM::NodeType, which is what C++ sees it as.
 /// https://dom.spec.whatwg.org/#dom-node-nodetype
@@ -846,6 +872,18 @@ impl NodeCore {
         let flags = self.flags.get();
         self.flags.set(flags & !NODE_AWAITS_CONNECTION_STEPS);
         flags & NODE_AWAITS_CONNECTION_STEPS != 0
+    }
+
+    /// Sets or clears NODE_IS_SOURCE_IN_PICTURE, and answers whether it was set.
+    #[inline(always)]
+    pub(crate) fn replace_is_source_in_picture(&self, is_source_in_picture: bool) -> bool {
+        let flags = self.flags.get();
+        if is_source_in_picture {
+            self.flags.set(flags | NODE_IS_SOURCE_IN_PICTURE);
+        } else {
+            self.flags.set(flags & !NODE_IS_SOURCE_IN_PICTURE);
+        }
+        flags & NODE_IS_SOURCE_IN_PICTURE != 0
     }
 
     #[inline(always)]

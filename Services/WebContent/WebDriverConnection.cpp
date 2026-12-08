@@ -29,7 +29,6 @@
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibIPC/Transport.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/Bindings/PlatformObject.h>
@@ -421,7 +420,7 @@ void WebDriverConnection::set_session_config(Web::WebDriver::PageLoadStrategy pa
         MUST(Web::WebDriver::json_deserialize_as_a_timeouts_configuration_into(timeouts, m_timeouts_configuration));
 }
 
-void WebDriverConnection::visit_edges(JS::Cell::Visitor& visitor)
+void WebDriverConnection::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_page_client);
     visitor.visit(m_current_browsing_context);
@@ -617,21 +616,24 @@ Web::WebDriver::Response WebDriverConnection::switch_to_frame(JsonValue payload)
             Web::HTML::TemporaryExecutionContext execution_context { connection->current_browsing_context().active_document()->relevant_settings_object() };
 
             // 4. Let window be the associated window of session's current browsing context's active document.
-            auto window = connection->current_browsing_context().active_document()->window()->window();
+            auto window = connection->current_browsing_context().active_document()->window();
 
             // 5. If id is not a supported property index of window, return error with error code no such frame.
-            auto property = window->object().get(id);
-
-            if (property.is_error() || !property.value().is_object() || !Web::HTML::WindowProxy::from_object(property.value().as_object())) {
+            // NB: The supported property indices of a WindowProxy are those of the document-tree child navigables of
+            //     its Window's associated Document, whose [[GetOwnProperty]] gives their active WindowProxy.
+            auto children = window->associated_document().document_tree_child_navigables();
+            GC::Ptr<Web::HTML::WindowProxy> child_window;
+            if (id < children.size())
+                child_window = children[id]->active_window_proxy();
+            if (!child_window) {
                 connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, MUST(String::formatted("Frame ID {} not found", id))));
                 return;
             }
 
             // 6. Let child window be the WindowProxy object obtained by calling window.[[GetOwnProperty]] (id).
-            auto const& child_window = *Web::HTML::WindowProxy::from_object(property.value().as_object());
 
             // 7. Set the current browsing context with session and child window's browsing context.
-            auto child_navigable = child_window.navigable();
+            auto child_navigable = child_window->navigable();
             if (!child_navigable) {
                 connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, MUST(String::formatted("Frame ID {} not found", id))));
                 return;
@@ -867,21 +869,12 @@ Web::WebDriver::Response WebDriverConnection::fullscreen_window()
             auto promise = Web::WebIDL::create_promise_for(document->relevant_settings_object());
             document->document_element()->request_fullscreen(promise, Web::DOM::Element::FullscreenRequester::WebDriver);
 
-            Web::WebIDL::upon_fulfillment(promise, GC::create_function(GC::Heap::the(), GC::captures(connection, document), [](auto& connection, auto& document, JS::Value) -> Web::WebIDL::ExceptionOr<JS::Value> {
+            auto on_settled = GC::create_function(GC::Heap::the(), GC::captures(connection, document), [](auto& connection, auto& document) {
                 if (!connection)
-                    return JS::js_undefined();
+                    return;
                 connection->driver_execution_complete(serialize_rect(compute_window_rect(document->page())));
-
-                return JS::js_undefined();
-            }));
-
-            Web::WebIDL::upon_rejection(promise, GC::create_function(GC::Heap::the(), GC::captures(connection, document), [](auto& connection, auto& document, JS::Value) -> Web::WebIDL::ExceptionOr<JS::Value> {
-                if (!connection)
-                    return JS::js_undefined();
-                connection->driver_execution_complete(serialize_rect(compute_window_rect(document->page())));
-
-                return JS::js_undefined();
-            }));
+            });
+            Web::WebIDL::react_to_promise(promise, on_settled, on_settled);
         }));
     }));
 
@@ -2904,8 +2897,8 @@ void WebDriverConnection::wait_for_visibility_state(GC::Ref<GC::Function<void()>
     }));
 }
 
-class ElementLocator final : public JS::Cell {
-    GC_CELL(ElementLocator, JS::Cell);
+class ElementLocator final : public GC::Cell {
+    GC_CELL(ElementLocator, GC::Cell);
     GC_DECLARE_ALLOCATOR(ElementLocator);
 
 public:

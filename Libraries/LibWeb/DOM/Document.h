@@ -32,8 +32,6 @@
 #include <LibGC/WeakHashSet.h>
 #include <LibGfx/Point.h>
 #include <LibHTTP/Cache/CacheMode.h>
-#include <LibJS/Forward.h>
-#include <LibJS/SourceCode.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibUnicode/Forward.h>
@@ -724,9 +722,9 @@ public:
     GC::Ref<CSS::HighlightRegistry> highlight_registry();
     CSS::HighlightRegistry* highlight_registry_if_exists() const { return m_highlight_registry.ptr(); }
 
-    // NB: The source is kept as source code, which LibJS compresses while nothing reads it.
-    Utf16String source() const { return m_source ? m_source->code() : Utf16String {}; }
-    size_t source_length_in_code_units() const { return m_source ? m_source->length_in_code_units() : 0; }
+    // NB: The script registry keeps the source as source code, which LibJS compresses while nothing reads it.
+    Utf16String source() const { return m_script_registry.document_source(); }
+    size_t source_length_in_code_units() const { return m_script_registry.document_source_length_in_code_units(); }
     void set_source(Utf16String);
 
     HTML::EnvironmentSettingsObject& relevant_settings_object() const;
@@ -899,6 +897,9 @@ public:
     GC::Ref<Document> appropriate_template_contents_owner_document();
 
     HTML::DocumentReadyState readiness() const { return m_readiness; }
+
+    bool has_service_worker_jobs_waiting_for_dom_content_loaded() const { return m_has_service_worker_jobs_waiting_for_dom_content_loaded; }
+    void set_has_service_worker_jobs_waiting_for_dom_content_loaded() { m_has_service_worker_jobs_waiting_for_dom_content_loaded = true; }
     void update_readiness(HTML::DocumentReadyState);
 
     Utf16String last_modified() const;
@@ -1434,8 +1435,10 @@ public:
     void set_svg_resource_document_owner(GC::Ref<Document> owner) { m_svg_resource_document_owner = owner; }
     CSS::ImageStyleValueResource* css_image_resource(URL::URL const&);
     CSS::ImageStyleValueResource& create_css_image_resource(CSS::ImageStyleValueResourceKey, GC::Ref<HTML::SharedResourceRequest>);
-    void remove_css_image_resource_if_unused(CSS::ImageStyleValueResourceKey const&);
+    void note_css_image_resource_unused(CSS::ImageStyleValueResourceKey const&);
+    void remove_unused_css_image_resources();
     CSS::ImageStyleValueResource* css_image_resource(CSS::ImageStyleValueResourceKey const&);
+    CSS::ImageStyleValueResource* css_image_resource_for_new_user(CSS::ImageStyleValueResourceKey const&);
     void prune_image_resource_caches();
 
     void restore_the_history_object_state(NonnullRefPtr<HTML::SessionHistoryEntry> entry);
@@ -1658,8 +1661,10 @@ public:
 
     void parse_html_from_a_string(Utf16View, HTML::SanitizerConfiguration const* = nullptr);
 
-    void set_console_client(GC::Ptr<JS::ConsoleClient> console_client) { m_console_client = console_client; }
-    GC::Ptr<JS::ConsoleClient> console_client() const { return m_console_client; }
+    // The DevTools console of the document, a cell of the Rust bindings (see HTML/Scripting/DevToolsConsole.h), or
+    // null until the document is first active.
+    GC::Ptr<GC::ForeignCell> devtools_console() const { return m_devtools_console; }
+    void set_devtools_console(GC::Ref<GC::ForeignCell> devtools_console) { m_devtools_console = devtools_console; }
 
     InputEventsTarget* active_input_events_target(DOM::Node const* for_node = nullptr);
     GC::Ptr<DOM::Position> cursor_position() const;
@@ -1694,6 +1699,9 @@ public:
     // `presentation` beside the event loop.
     Painting::DisplayListRecording commit_display_list_recording(Layout::BegunRead const& read, HTML::PaintConfig, Compositor::FlightPresentation&& presentation);
     void finish_display_list_recording(Layout::BegunRead const& read, Painting::DisplayListRecording const&, Painting::HitTestItemsStand = Painting::HitTestItemsStand::Yes);
+    // Decodes the images that the recording that landed last draws larger than their frames hold pixels for again, at
+    // the size its draws need at the current pinch zoom.
+    void decode_images_at_sizes_drawn();
     // Takes note of the hit-test items of the frame `recording` made, where they still stand for the document's boxes.
     Painting::HitTestItemsAdoption adopt_published_recording(Painting::HitTestItemsStand, Painting::DisplayListRecording const&);
     // Whether the frame the document adopted last still places what can be hit as the document's rows do.
@@ -1861,8 +1869,6 @@ public:
     void invalidate_content_blocker_style_sheet();
     bool content_blocker_style_sheet_may_need_refresh_for_class_or_id(Utf16FlyString const* id, ReadonlySpan<Utf16FlyString> class_names);
 
-    void exit_pointer_lock();
-
     RefPtr<SelectorQuery const> selector_query_for(Utf16String const&) const;
     QuerySelectorResultCache& query_selector_result_cache();
 
@@ -1907,6 +1913,8 @@ private:
     void set_the_frozen_base_url(HTML::HTMLBaseElement const&, URL::URL const& old_base_url);
 
     void cancel_active_refresh();
+
+    void remove_css_image_resource(CSS::ImageStyleValueResourceKey const&);
 
     Vector<GC::Root<Range>> find_matching_text(Utf16View, CaseSensitivity, Optional<BoundaryPoint> const& search_start, bool first_match_only);
 
@@ -2087,8 +2095,6 @@ private:
     bool m_has_been_destroyed { false };
     bool m_observers_consider_document_fully_active { false };
 
-    RefPtr<JS::SourceCode const> m_source;
-
     GC::Ptr<Element> m_pending_parsing_blocking_script;
 
     Vector<GC::Ref<Element>> m_scripts_to_execute_when_parsing_has_finished;
@@ -2172,6 +2178,8 @@ private:
     //            This default applies to other cases such as initial about:blank Documents or Documents without a
     //            browsing context.
     HTML::DocumentReadyState m_readiness { HTML::DocumentReadyState::Complete };
+
+    bool m_has_service_worker_jobs_waiting_for_dom_content_loaded { false };
     Utf16FlyString m_content_type { "application/xml"_utf16_fly_string };
     Optional<Utf16String> m_pragma_set_default_language;
     Optional<Utf16String> m_http_content_language;
@@ -2459,6 +2467,8 @@ private:
     // NB: The resources of url() values with request modifiers. m_css_image_resources holds those without any, which
     //     most url() values are.
     HashMap<CSS::ImageStyleValueResourceKey, OwnPtr<CSS::ImageStyleValueResource>> m_css_image_resources_with_request_url_modifiers;
+    // The keys of the resources above whose last user left since the rendering was last updated.
+    Vector<CSS::ImageStyleValueResourceKey> m_unused_css_image_resource_keys;
 
     Vector<GC::Ref<SVG::SMILTimeContainer>> m_smil_time_containers_to_begin;
     Vector<GC::Ref<SVG::SVGAnimateMotionElement>> m_animate_motion_elements_to_update;
@@ -2578,7 +2588,7 @@ private:
     // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     bool m_has_scheduled_selectionchange_event { false };
 
-    GC::Ptr<JS::ConsoleClient> m_console_client;
+    GC::Ptr<GC::ForeignCell> m_devtools_console;
 
     i64 m_cursor_blink_cycle_start_time_ns { 0 };
 
