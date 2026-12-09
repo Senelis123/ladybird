@@ -274,6 +274,7 @@ enum class InvalidateLayoutTreeReason {
     X(ViewTimelineSource, false)                    \
     X(ViewTransitionCapture, false)                 \
     X(ViewTransitionPseudoElementStyles, false)     \
+    X(WindowInnerSize, true)                        \
     X(WindowScroll, false)
 
 enum class UpdateLayoutReason {
@@ -503,7 +504,9 @@ public:
         All,
     };
     void set_hovered_node(GC::Ptr<Node>, Optional<HoverEventData> = {});
-    void dispatch_boundary_events(GC::Ptr<Node> old_target, GC::Ptr<Node> target, Optional<HoverEventData>, BoundaryEventTypes);
+    // NB: A removed old target leaves its nearest connected ancestor, whose inclusive ancestors the pointer has not
+    //     left, as removed_old_target_ancestor.
+    void dispatch_boundary_events(GC::Ptr<Node> old_target, GC::Ptr<Node> target, Optional<HoverEventData>, BoundaryEventTypes, GC::Ptr<Node> removed_old_target_ancestor = {});
     Node* hovered_node() { return m_hovered_node.ptr(); }
     Node const* hovered_node() const { return m_hovered_node.ptr(); }
 
@@ -1013,7 +1016,9 @@ public:
     void increment_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>);
     void decrement_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>);
 
-    void set_html_parser_end_state(GC::Ptr<HTML::HTMLParserEndState>);
+    // The state of "the end", which Rust/src/html/the_end.rs keeps.
+    HTML::Parser::EndState const* html_parser_end_state() const { return m_html_parser_end_state; }
+    void set_html_parser_end_state(HTML::Parser::EndState const*);
     void schedule_html_parser_end_check();
     bool has_html_parser_end_state() const { return m_html_parser_end_state != nullptr; }
 
@@ -1377,7 +1382,8 @@ public:
 
     void make_unsalvageable(Utf16View reason);
 
-    HTML::ListOfAvailableImages& list_of_available_images();
+    // https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
+    DOM::RustFFI::AvailableImages const& list_of_available_images() const { return *m_list_of_available_images; }
 
     // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
     HashMap<HTML::PreloadKey, GC::Ref<HTML::PreloadEntry>>& map_of_preloaded_resources() { return m_map_of_preloaded_resources; }
@@ -1627,6 +1633,8 @@ public:
     }
 
     bool has_top_layer_elements() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS; }
+    // NB: The removal of a node of the document then tells its event handler, see EventHandler::did_remove_nodes_from().
+    void note_pointer_boundary_target() { m_document_core.style_flags |= RustFFI::DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET; }
 
     // Notes that the element joined or left the top layer, for the layout tree update to plan its box again.
     void append_pending_top_layer_membership_change(Element& element) { m_elements_with_pending_top_layer_membership_change.append(element); }
@@ -1932,6 +1940,7 @@ private:
     [[nodiscard]] GeometryReadConcern pending_work_concerns(Layout::BegunRead const&) const;
     [[nodiscard]] GeometryReadConcern geometry_read_concerns(Layout::BegunRead const&) const;
     [[nodiscard]] bool settle_geometry_read_by_deferring_pending_style(Layout::BegunRead const&, GeometryReadConcern);
+    [[nodiscard]] bool pending_tree_build_may_reconcile_stale_list_above(ReadonlySpan<u32> inherited_from) const;
     [[nodiscard]] LayoutForGeometryRead prepare_geometry_read(Element const&, Layout::BegunRead const&);
     [[nodiscard]] Layout::NodeWithStyle const* committed_box_of_element(Element const&, UpdateLayoutReason, Layout::BegunRead const&, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in);
 
@@ -2227,7 +2236,7 @@ private:
     GC::Ptr<HTML::History> m_history;
 
     size_t m_number_of_things_delaying_the_load_event { 0 };
-    GC::Ptr<HTML::HTMLParserEndState> m_html_parser_end_state;
+    HTML::Parser::EndState const* m_html_parser_end_state { nullptr };
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#concept-document-salvageable
     bool m_salvageable { true };
@@ -2402,6 +2411,7 @@ private:
     // starting to need an update.
     u64 m_highlight_style_observability_dom_tree_version { 0 };
     HighlightStyleObservability& highlight_style_observability(CSS::PseudoElement);
+    HighlightStyleObservability const& highlight_style_observability(CSS::PseudoElement) const;
     void mark_highlight_styles_for_dom_tree_changes();
     void update_highlight_style_observability(CSS::PseudoElement);
     bool custom_highlight_static_ranges_may_have_changed() const;
@@ -2416,7 +2426,8 @@ private:
     URL::URL m_frozen_base_url;
 
     // https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
-    GC::Ptr<HTML::ListOfAvailableImages> m_list_of_available_images;
+    // NB: libweb_rust keeps the list, which the document owns.
+    DOM::RustFFI::AvailableImages const* m_list_of_available_images { nullptr };
 
     // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
     // FIXME: Entries leak until document destruction if a <link rel=preload> is never consumed.

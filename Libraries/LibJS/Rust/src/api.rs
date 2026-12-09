@@ -28,7 +28,7 @@ pub use crate::embedding::abi_types::{
 };
 pub use crate::embedding::async_wait::{AsyncWaitHostHooks, AsyncWaitQueue};
 pub use crate::embedding::compile::{EmbedderCompiledProgram, EmbedderProgram, clear_jit_hints};
-pub use crate::embedding::completion::log_exception_if_enabled;
+pub use crate::embedding::completion::{log_exception_if_enabled, set_log_all_exceptions};
 pub use crate::embedding::function::functions_share_code;
 pub use crate::embedding::hooks::{EmbedderAgent, JSAgent, JSGoalCondition};
 pub use crate::embedding::host::hook_arguments::{
@@ -45,7 +45,7 @@ pub use crate::embedding::source_code::{shared_source_code_from_abi, source_code
 pub use crate::gc::class::ExternalMemorySize;
 pub use crate::gc::defer_gc::DeferGc;
 pub use crate::gc::embedder_cell::{EmbedderCell, EmbedderClass, EmbedderValue};
-pub use crate::gc::foreign::ForeignCellSlot;
+pub use crate::gc::foreign::{ForeignCellMember, ForeignCellSlot};
 pub use crate::gc::gc_ref_cell::{GcRefCell, GcRefMut, ref_cell_for_trace};
 pub use crate::gc::heap_function::HeapFunction;
 pub use crate::gc::root::{CellRoot, MarkedVec, Root};
@@ -56,17 +56,19 @@ pub use crate::gc::shared_memory::{
 pub use crate::gc::weak::GcWeak;
 pub use crate::interpreter::execution_context::OwnedExecutionContext;
 pub use crate::interpreter::vm::{
-    CompilationType, HandledByHost, TypeErrorRealmScope, Vm, default_host_grow_shared_array_buffer,
-    default_host_resize_array_buffer,
+    CompilationType, HandledByHost, MINIMUM_THREAD_STACK_SIZE, TypeErrorRealmScope, Vm,
+    default_host_grow_shared_array_buffer, default_host_resize_array_buffer,
 };
 pub use crate::layout::cell::{CellHeader, CellKind, Gc};
 pub use crate::layout::environment::{DeclarativeEnvironment, Environment, GlobalEnvironment};
 pub use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 pub use crate::layout::function_object::{EcmascriptFunctionObject, FunctionObject, SharedFunctionInstanceData};
 pub use crate::layout::host_class::{
-    JS_HOST_CLASS_ARRAY, JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR, JS_HOST_CLASS_IS_PLATFORM_OBJECT,
+    JS_HOST_CLASS_ARRAY, JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR, JS_HOST_CLASS_IMMUTABLE_PROTOTYPE,
+    JS_HOST_CLASS_IS_GLOBAL_OBJECT, JS_HOST_CLASS_IS_HTMLDDA, JS_HOST_CLASS_IS_PLATFORM_OBJECT,
     JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS, JS_HOST_CLASS_MODULE,
-    JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS, JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE,
+    JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS, JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE,
+    JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE,
     JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH, JS_HOST_CLASS_OBJECT,
     JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY, JS_RESOLVED_BINDING_BINDING_NAME, JS_RESOLVED_BINDING_NULL,
     JSCompletion, JSGetCacheMetadata, JSHostArrayHooks, JSHostClass, JSHostFunctionHooks, JSHostModuleHooks,
@@ -74,6 +76,7 @@ pub use crate::layout::host_class::{
     JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
 };
 pub use crate::layout::host_object::JS_HOST_OBJECT_WRAPPABLE_OFFSET;
+pub use crate::layout::member::Member;
 pub use crate::layout::value::Value;
 pub use crate::layout_forward::{RawNativeFunctionPointer, RawNativeFunctionResult};
 pub use crate::parser_error::ParserError;
@@ -82,6 +85,7 @@ pub use crate::runtime::abstract_operations::{
     CanonicalIndexMode, call, can_be_held_weakly, canonical_numeric_index_string, construct, get_function_realm,
     length_of_array_like, new_object_environment,
 };
+pub use crate::runtime::accessor::{AccessorPart, NativeAccessorFunctions};
 pub use crate::runtime::agent::{AgentRecord, agent_can_suspend};
 pub use crate::runtime::array::Array;
 pub use crate::runtime::array_buffer::{
@@ -128,8 +132,8 @@ pub use crate::runtime::native_function::{
 };
 pub use crate::runtime::number_object::NumberObject;
 pub use crate::runtime::object::{
-    CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, IntegrityLevel, Object, PropertyKind,
-    PropertyLookupPhase, ShouldThrowExceptions,
+    CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, IntegrityLevel, NativeIntrinsicAccessor, Object,
+    PropertyKind, PropertyLookupPhase, ShouldThrowExceptions,
 };
 pub use crate::runtime::object_environment::ObjectEnvironment;
 pub use crate::runtime::primitive_string::PrimitiveString;

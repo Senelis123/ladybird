@@ -15,7 +15,6 @@
 #include <LibGfx/Forward.h>
 #include <LibHTTP/Forward.h>
 #include <LibIPC/Forward.h>
-#include <LibJS/Forward.h>
 #include <LibURL/Forward.h>
 #include <LibWeb/Bindings/Forward.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
@@ -65,7 +64,7 @@ class Page;
 class PageClient;
 class Resource;
 class ResourceLoader;
-class XMLDocumentBuilder;
+class XMLParser;
 
 enum class InvalidateDisplayList;
 enum class TraversalDecision;
@@ -566,8 +565,6 @@ class Request;
 class Response;
 class ResponseView;
 
-struct BodyWithType;
-
 }
 
 namespace Web::FileAPI {
@@ -601,6 +598,12 @@ class DOMPointReadOnly;
 class DOMRect;
 class DOMRectList;
 class DOMRectReadOnly;
+
+}
+
+namespace Web::HTML::Parser {
+
+struct EndState;
 
 }
 
@@ -691,8 +694,6 @@ class HTMLOutputElement;
 class HTMLParagraphElement;
 class HTMLParamElement;
 class HTMLParser;
-class HTMLParserEndState;
-class SpeculativeHTMLParser;
 class HTMLPictureElement;
 class HTMLPreElement;
 class HTMLProgressElement;
@@ -721,9 +722,6 @@ class HTMLUnknownElement;
 class HTMLVideoElement;
 class ImageBitmap;
 class ImageBitmapRenderingContext;
-class ImageData;
-class ImageRequest;
-class ListOfAvailableImages;
 class LocalNavigable;
 class LocalTraversableNavigable;
 class Location;
@@ -739,7 +737,6 @@ struct NavigationAPIMethodTracker;
 class NavigationObserver;
 class Navigator;
 class OffscreenCanvas;
-class OffscreenCanvasRenderingContext2D;
 class PluginArray;
 class PreloadEntry;
 struct PreloadKey;
@@ -776,7 +773,6 @@ class WorkletGlobalScope;
 class WorkerLocation;
 class WorkerNavigator;
 
-using CanvasColorType = Bindings::CanvasColorType;
 using CanvasDirection = Bindings::CanvasDirection;
 using CanvasLineCap = Bindings::CanvasLineCap;
 using CanvasLineJoin = Bindings::CanvasLineJoin;
@@ -790,7 +786,6 @@ enum class SelectionDirection : u8;
 
 struct Agent;
 class ScriptAbortHandle;
-struct DeserializedTransferRecord;
 struct Environment;
 struct EnvironmentSettingsObject;
 struct NavigationParams;
@@ -1070,12 +1065,6 @@ class UIEvent;
 
 }
 
-namespace Web::DOMURL {
-
-class URLSearchParams;
-
-}
-
 namespace Web::ViewTransition {
 
 class ViewTransition;
@@ -1115,7 +1104,6 @@ class PeriodicWave;
 
 namespace Web::WebGL {
 
-struct ContextAttributes;
 class WebGL2RenderingContext;
 class WebGLRenderingContext;
 class WebGLRenderingContextBase;
@@ -1130,7 +1118,7 @@ class DOMException;
 template<typename ValueType>
 class ExceptionOr;
 
-using Promise = JS::PromiseCapability;
+class Promise;
 
 }
 

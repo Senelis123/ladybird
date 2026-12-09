@@ -62,6 +62,7 @@ use crate::layout_forward::RawNativeFunctionPointer;
 use crate::lexical_path;
 use crate::runtime::abstract_operations::function_with_frame_as_this_environment;
 use crate::runtime::abstract_operations::get_this_environment;
+use crate::runtime::accessor::NativeAccessorRecords;
 use crate::runtime::agent::AgentRecord;
 use crate::runtime::array_buffer::{ArrayBuffer, ZeroFillNewBytes};
 use crate::runtime::big_int::SignedBigInteger;
@@ -558,6 +559,10 @@ pub(crate) fn default_host_enqueue_finalization_registry_cleanup_job(
     vm.enqueue_finalization_registry_cleanup_job(finalization_registry);
 }
 
+/// A thread that runs a VM should have a stack of at least this size, as JS::VM::MINIMUM_THREAD_STACK_SIZE in
+/// LibJS/Runtime/VM.h says.
+pub const MINIMUM_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 pub const STRING_TO_ATOM_CACHE_SIZE: usize = 256;
 pub const CHARACTERS_TO_ATOM_CACHE_SIZE: usize = 256;
 pub const KEY_CONCATENATION_CACHE_SIZE: usize = 256;
@@ -770,6 +775,11 @@ pub struct Vm {
     /// The properties defined with Object::define_intrinsic_accessor that have not been read yet, by the address of
     /// their object. The objects are weak: the sweep callback forgets the ones that die.
     intrinsic_accessors: RefCell<IntrinsicAccessorMap>,
+    /// What the native accessors of the VM make their functions from (see NativeAccessor).
+    native_accessor_records: NativeAccessorRecords,
+    /// The fly strings of the string literals that static_property_key() made keys of, by the address and length of
+    /// each literal.
+    static_property_names: RefCell<HashMap<(usize, usize), Utf16FlyString, foldhash::fast::RandomState>>,
     /// The debugger, which the head points to while it is attached.
     debugger: RefCell<Option<Box<Debugger>>>,
     /// The last exception thrown, and where. A thrown value that is not an Error carries no location of its own, and
@@ -947,6 +957,8 @@ impl Vm {
             module_execution_depth: Cell::new(0),
             module_async_evaluation_count: Cell::new(0),
             intrinsic_accessors: RefCell::new(HashMap::default()),
+            native_accessor_records: NativeAccessorRecords::default(),
+            static_property_names: RefCell::default(),
             debugger: RefCell::new(None),
             last_throw: RefCell::new(None),
             unimplemented_properties: RefCell::new(HashMap::default()),
@@ -1481,6 +1493,7 @@ impl Vm {
             saved_stack.type_error_realm_override.trace(visitor);
         }
         self.roots.trace(visitor);
+        self.native_accessor_records.trace(visitor);
         self.empty_string.trace(visitor);
         self.empty_realm.trace(visitor);
         self.single_ascii_character_strings.trace(visitor);
@@ -1626,6 +1639,26 @@ impl Vm {
 
     pub fn intrinsic_accessors(&self) -> &RefCell<IntrinsicAccessorMap> {
         &self.intrinsic_accessors
+    }
+
+    pub fn native_accessor_records(&self) -> &NativeAccessorRecords {
+        &self.native_accessor_records
+    }
+
+    /// The property key of the string literal `name`. The fly string of each literal is made once per VM and found by
+    /// the address of the literal after that, which takes no look at the characters.
+    ///
+    /// NB: Finding the string by the address and the length of `name` is sound, as a `&'static str` never goes away
+    ///     and never changes: an address and length that are found again hold the same characters. A literal with the
+    ///     characters of another at an address of its own only gets an entry of its own.
+    pub fn static_property_key(&self, name: &'static str) -> PropertyKey {
+        let name = self
+            .static_property_names
+            .borrow_mut()
+            .entry((name.as_ptr() as usize, name.len()))
+            .or_insert_with(|| Utf16FlyString::from_utf8(name))
+            .clone();
+        PropertyKey::from(name)
     }
 
     pub fn unimplemented_properties(&self) -> &RefCell<UnimplementedPropertyMap> {
@@ -1912,6 +1945,7 @@ impl Vm {
         self.characters_to_atom_cache
             .borrow_mut()
             .fill_with(CharactersToAtomCacheEntry::default);
+        self.json_parse_cache.remove_dead_strings(sweep);
         for entry in self.key_concatenation_cache.iter() {
             entry.lhs.set(0);
             entry.rhs.set(0);

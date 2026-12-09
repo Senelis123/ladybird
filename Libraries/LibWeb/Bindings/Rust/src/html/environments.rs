@@ -9,10 +9,13 @@
 //! state of the surrounding agent that they keep. The environment settings objects themselves stay in C++, whose
 //! callers reach these algorithms through the exports at the end of the module.
 
-use core::cell::RefCell;
+use core::cell::{OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::{HashSet, VecDeque};
+use std::rc::Rc;
+
+use ak::Utf16FlyString;
 
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ExecutionContext, Gc, GcRefCell, Must, Object, OwnedExecutionContext,
@@ -94,6 +97,10 @@ pub(crate) struct AgentData {
     /// The hashes of the date strings that the agent logged it could not parse, see diagnostic_hooks.rs.
     #[gc(untraced)]
     pub(crate) logged_unrecognized_date_string_hashes: RefCell<HashSet<u64>>,
+    /// The names of the accessors of the CSS properties, which every realm of the agent defines, see
+    /// css_style_properties.rs.
+    #[gc(untraced)]
+    pub(crate) css_property_accessor_names: OnceCell<Rc<[(Utf16FlyString, u32)]>>,
 }
 
 static AGENT_DATA_CLASS: EmbedderClass<AgentData> = EmbedderClass::new("HTMLScriptingAgentData");
@@ -484,17 +491,26 @@ pub unsafe extern "C" fn web_html_global_of_realm_execution_context(
     wrappable_of(&global_object).expect("the global object of a realm of LibWeb wraps a global")
 }
 
-/// The realm of the realm execution context, a RealmExecutionContext cell.
+/// Sets up the web interfaces of a window in the realm of the realm execution context, a RealmExecutionContext cell
+/// from create_a_new_javascript_realm(), whose global object is a wrapper of the window, and gives the global object
+/// the internals property if C++ created an Internals object for the window.
 ///
 /// # Safety
 ///
-/// `realm_execution_context` must be a live RealmExecutionContext cell.
+/// `realm_execution_context` must be a live RealmExecutionContext cell whose realm has its host defined data, and
+/// `internals` null or the cell of a live Internals object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_realm_of_realm_execution_context(
+pub unsafe extern "C" fn web_html_initialize_window_web_interfaces(
     realm_execution_context: NonNull<c_void>,
-) -> *mut c_void {
+    internals: Option<NonNull<c_void>>,
+) {
     // SAFETY: Guaranteed by the caller.
-    unsafe { realm_of_cell(realm_execution_context) }.as_ptr().cast()
+    let realm = unsafe { realm_of_cell(realm_execution_context) };
+    crate::bindings::intrinsics::initialize_window_global_object(Vm::of_this_thread(), realm);
+    if let Some(internals) = internals {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { crate::internals::internals::define_internals_property(realm, internals) };
+    }
 }
 
 /// The [[HostDefined]] field of the realm of the realm execution context, a RealmExecutionContext cell: the

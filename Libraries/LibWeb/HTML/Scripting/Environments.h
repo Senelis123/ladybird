@@ -14,7 +14,6 @@
 #include <LibFetch/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Forward.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Export.h>
@@ -234,12 +233,9 @@ WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(E
 WEB_API EnvironmentSettingsObject& incumbent_settings_object();
 WEB_API Window& incumbent_window();
 
-WEB_API EnvironmentSettingsObject& principal_realm_settings_object(JS::Realm&);
 EnvironmentSettingsObject& current_settings_object();
 
 WEB_API Window& current_window();
-
-WEB_API JS::Realm& relevant_realm(WindowOrWorkerGlobalScopeMixin const&);
 
 WEB_API EnvironmentSettingsObject& relevant_settings_object(DOM::Node const&);
 WEB_API EnvironmentSettingsObject& relevant_settings_object(Window const&);

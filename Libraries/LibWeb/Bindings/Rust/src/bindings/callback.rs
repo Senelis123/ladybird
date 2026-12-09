@@ -12,30 +12,23 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    ErrorKind, ErrorType, ForeignCellSlot, Gc, MarkedVec, Object, PropertyKey, Realm, ThrowCompletionOr, Trace, Value,
-    Vm, call, construct,
+    EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, ForeignCellMember, Gc, Member, Object,
+    PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm, call, construct,
 };
 
-use libweb_rust::dom::bindings as dom_bindings;
-
-use crate::bindings::conversions::ToJs;
+use crate::bindings::conversions::{ToJs, to_promise};
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::report_an_exception_to_global_object;
-use crate::bindings::promise::{WebIdlPromise, create_rejected_promise, create_resolved_promise};
+use crate::bindings::promise::{WebIdlPromise, create_rejected_promise};
 use crate::bindings::{CallContext, Exception};
 use crate::html::environments::{
     clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
     prepare_to_run_a_callback, prepare_to_run_script,
 };
-use crate::webidl::callback_type::web_bindings_create_callback_with_context;
 
 unsafe extern "C" {
-    /// The wrapper of an object of an interface implemented in Rust in the wrapper world of the realm, see the
-    /// generated bindings.
-    fn web_rust_bindings_wrap(realm: *mut c_void, interface_name: u16, cell: *mut c_void) -> *mut c_void;
-
     /// Whether the origins of the settings objects are same origin-domain.
     fn web_bindings_settings_objects_are_same_origin_domain(
         settings_object: *mut c_void,
@@ -46,13 +39,33 @@ unsafe extern "C" {
     fn web_bindings_is_settings_object_of_inactive_window(settings_object: *mut c_void) -> bool;
 }
 
-/// The offset of WebIDL::CallbackType::callback, the callback object, in a WebIDL::CallbackType, which CallbackType.cpp
-/// asserts.
-const CALLBACK_OBJECT_OFFSET: usize = 16;
+/// The offset of the callback context in a WebIDL::CallbackType, at which CallbackType.cpp reads it.
+const CALLBACK_CONTEXT_OFFSET: usize = 12;
 
-/// The offset of WebIDL::CallbackType::callback_context, the callback context, in a WebIDL::CallbackType, which
-/// CallbackType.cpp asserts.
-const CALLBACK_CONTEXT_OFFSET: usize = 20;
+const _: () = assert!(
+    EmbedderCell::<CallbackTypeData>::VALUE_OFFSET + core::mem::offset_of!(CallbackTypeData, callback_context)
+        == CALLBACK_CONTEXT_OFFSET
+);
+const _: () = assert!(
+    EmbedderCell::<CallbackTypeData>::VALUE_OFFSET + core::mem::offset_of!(CallbackTypeData, callback)
+        == libweb_rust::dom::event_listeners::CALLBACK_TYPE_CALLBACK_OFFSET
+);
+const _: () = assert!(size_of::<EmbedderCell<CallbackTypeData>>() == 24);
+
+/// What a WebIDL::CallbackType holds: the object of a callback function value or a callback interface value, and its
+/// callback context, https://webidl.spec.whatwg.org/#dfn-callback-context
+#[repr(C)]
+#[derive(Trace)]
+struct CallbackTypeData {
+    callback_context: ForeignCellMember,
+    callback: Member<Object>,
+}
+
+static CALLBACK_TYPE_CLASS: EmbedderClass<CallbackTypeData> = EmbedderClass::new("CallbackType");
+
+impl EmbedderValue for CallbackTypeData {
+    const CLASS: &'static EmbedderClass<Self> = &CALLBACK_TYPE_CLASS;
+}
 
 /// What invoking a callback function does with an exception that the callback throws,
 /// https://webidl.spec.whatwg.org/#invoke-a-callback-function
@@ -74,30 +87,57 @@ pub(crate) struct PromiseCallbackFunction(CallbackType);
 #[derive(Clone, Trace)]
 pub(crate) struct CallbackInterface(CallbackType);
 
-/// The WebIDL::CallbackType of a callback function value or a callback interface value.
-#[derive(Trace)]
-struct CallbackType(ForeignCellSlot);
-
-impl Clone for CallbackType {
-    fn clone(&self) -> Self {
-        // SAFETY: The slot keeps the callback alive.
-        unsafe { Self::from_raw(self.0.as_ptr()) }
+/// The value converted to an EventHandler, as the start of the cell of its WebIDL::CallbackType for C++ to keep alive, or
+/// null. https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
+pub(crate) fn event_handler_value(vm: &Vm, value: Value) -> *mut c_void {
+    // NB: EventHandler is [LegacyTreatNonObjectAsNull], so a value that is not an object sets the handler to null. The
+    //     callback function value of an object has the incumbent settings object as its callback context.
+    //     https://webidl.spec.whatwg.org/#js-callback-function
+    if !value.is_object() {
+        return core::ptr::null_mut();
     }
+    create_callback_type(vm, value.as_object(), &incumbent_settings_object(vm))
 }
 
+/// A new WebIDL::CallbackType of the object, with the callback context, as the start of its cell, for C++ to keep alive.
+pub(crate) fn create_callback_type(
+    vm: &Vm,
+    callback: Gc<Object>,
+    callback_context: &CppEnvironmentSettingsObject,
+) -> *mut c_void {
+    CallbackType::create(vm, callback, callback_context).as_ptr()
+}
+
+/// The WebIDL::CallbackType of a callback function value or a callback interface value, which C++ names as a
+/// GC::ForeignCell.
+#[derive(Clone, Copy, Trace)]
+struct CallbackType(Gc<EmbedderCell<CallbackTypeData>>);
+
 impl CallbackType {
+    /// A new WebIDL::CallbackType of the object, with the callback context.
+    fn create(vm: &Vm, callback: Gc<Object>, callback_context: &CppEnvironmentSettingsObject) -> Self {
+        let callback_context = NonNull::new(callback_context.as_ptr()).expect("a settings object is a cell");
+        Self(CALLBACK_TYPE_CLASS.allocate(vm, |_| CallbackTypeData {
+            // SAFETY: The settings object is a live cell of the heap.
+            callback_context: unsafe { ForeignCellMember::new(callback_context) },
+            callback: Member::new(callback),
+        }))
+    }
+
     /// # Safety
     ///
     /// `callback` must be a live WebIDL::CallbackType.
+    #[inline(always)]
     unsafe fn from_raw(callback: *mut c_void) -> Self {
-        let slot = ForeignCellSlot::empty();
-        // SAFETY: The caller passes a live WebIDL::CallbackType, a cell of the heap.
-        unsafe { slot.set(Some(NonNull::new(callback).expect("LibWeb passes a callback"))) };
-        Self(slot)
+        let callback = NonNull::new(callback).expect("LibWeb passes a callback");
+        // SAFETY: The caller passes a live WebIDL::CallbackType, a cell of the class.
+        debug_assert!(unsafe { CALLBACK_TYPE_CLASS.downcast(callback) }.is_some());
+        // SAFETY: As above.
+        Self(unsafe { Gc::from_non_null(callback.cast()) })
     }
 
     // https://webidl.spec.whatwg.org/#js-callback-function
-    fn from_js(vm: &Vm, value: Value, returns_promise: bool) -> ThrowCompletionOr<Self> {
+    fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {
         // 1. If the result of calling IsCallable(V) is false and the conversion to an IDL value is not being performed
         //    due to V being assigned to an attribute whose type is a nullable callback function that is annotated with
         //    [LegacyTreatNonObjectAsNull], then throw a TypeError.
@@ -107,27 +147,17 @@ impl CallbackType {
 
         // 2. Return the IDL callback function type value that represents a reference to the same object that V
         //    represents, with the incumbent realm as the callback context.
-        // SAFETY: The value is a live object.
-        Ok(unsafe {
-            Self::from_raw(web_bindings_create_callback_with_context(
-                value.as_object().as_ptr().cast(),
-                incumbent_settings_object(vm).as_ptr(),
-                returns_promise,
-            ))
-        })
+        Ok(Self::create(vm, value.as_object(), &incumbent_settings_object(vm)))
     }
 
     fn as_ptr(&self) -> *mut c_void {
-        self.0.as_ptr()
+        self.0.as_ptr().cast()
     }
 
     /// The object of the callback function value or the callback interface value.
     #[inline(always)]
     fn callback_object(&self) -> Gc<Object> {
-        let callback = NonNull::new(self.as_ptr()).expect("the slot holds a callback");
-        // SAFETY: The slot keeps the callback alive, and a WebIDL::CallbackType holds its live callback object in the
-        //         GC::NonnullMember at that offset.
-        unsafe { Gc::from_non_null(dom_bindings::nonnull_member_at(callback, CALLBACK_OBJECT_OFFSET).cast()) }
+        self.0.callback.get()
     }
 
     /// https://webidl.spec.whatwg.org/#dfn-associated-realm
@@ -160,14 +190,8 @@ impl CallbackType {
     /// https://webidl.spec.whatwg.org/#dfn-callback-context
     #[inline(always)]
     fn callback_context(&self) -> CppEnvironmentSettingsObject {
-        let callback = NonNull::new(self.as_ptr()).expect("the slot holds a callback");
-        // SAFETY: The slot keeps the callback alive, and a WebIDL::CallbackType holds its live callback context in the
-        //         GC::NonnullMember at that offset.
-        unsafe {
-            CppEnvironmentSettingsObject::from_raw(
-                dom_bindings::nonnull_member_at(callback, CALLBACK_CONTEXT_OFFSET).as_ptr(),
-            )
-        }
+        // SAFETY: The callback keeps its callback context, a live settings object, alive.
+        unsafe { CppEnvironmentSettingsObject::from_raw(self.0.callback_context.get().as_ptr()) }
     }
 
     /// Prepares to run script with the settings object of the realm, and to run a callback with the callback's callback
@@ -217,15 +241,16 @@ impl CallbackType {
     }
 
     /// The steps of invoking the callback function that are the same for every return type,
-    /// https://webidl.spec.whatwg.org/#invoke-a-callback-function: the realm of the callback, and the completion, or
-    /// undefined if the callback is not callable.
+    /// https://webidl.spec.whatwg.org/#invoke-a-callback-function: the realm of the callback, and the completion, whose
+    /// value is converted to the return type with `convert`.
     // https://whatpr.org/webidl/1437.html#invoke-a-callback-function
-    fn invoke(
+    fn invoke<T>(
         &self,
         vm: &Vm,
         this_argument: Option<Value>,
         arguments: &[Value],
-    ) -> (Gc<Realm>, ThrowCompletionOr<Value>) {
+        convert: impl FnOnce(&Vm, Value) -> ThrowCompletionOr<T>,
+    ) -> (Gc<Realm>, ThrowCompletionOr<T>) {
         // 1. Let completion be an uninitialized variable.
 
         // 2. If thisArg was not given, let thisArg be undefined.
@@ -242,7 +267,7 @@ impl CallbackType {
             // 1. Note: This is only possible when the callback function came from an attribute marked with [LegacyTreatNonObjectAsNull].
 
             // 2. Return the result of converting undefined to the callback function’s return type.
-            return (realm, Ok(Value::UNDEFINED));
+            return (realm, convert(vm, Value::UNDEFINED));
         }
 
         // 6. Let relevant settings be realm’s settings object.
@@ -268,7 +293,8 @@ impl CallbackType {
         // 12. If callResult is an abrupt completion, set completion to callResult and jump to the step labeled return.
         // 13. Set completion to the result of converting callResult.[[Value]] to an IDL value of the same type as callable’s
         //     return type. If this throws an exception, set completion to the completion value representing the thrown exception.
-        // FIXME: This does no conversion.
+        let completion = call_result.and_then(|value| convert(vm, value));
+
         // 14. Return: at this point completion will be set to an IDL value or an abrupt completion.
         //     1. Clean up after running a callback with stored settings.
         //     2. Clean up after running script with relevant settings.
@@ -276,7 +302,7 @@ impl CallbackType {
         //               settings object is used instead.
         self.clean_up_after_running(vm, &relevant_settings);
 
-        (realm, call_result)
+        (realm, completion)
     }
 
     /// Invokes the callback function, whose return type is not a promise type, with the exception behavior,
@@ -288,7 +314,8 @@ impl CallbackType {
         arguments: &[Value],
         exception_behavior: ExceptionBehavior,
     ) -> ThrowCompletionOr<Value> {
-        let (relevant_realm, completion) = self.invoke(vm, this_argument, arguments);
+        // FIXME: This does no conversion.
+        let (relevant_realm, completion) = self.invoke(vm, this_argument, arguments, |_, value| Ok(value));
 
         //     3. If completion is an IDL value, return completion.
         let Err(error) = completion else {
@@ -393,6 +420,11 @@ impl CallbackType {
 }
 
 impl CallbackFunction {
+    /// A new callback function value of the function, with the callback context.
+    pub(crate) fn create(vm: &Vm, function: Gc<Object>, callback_context: &CppEnvironmentSettingsObject) -> Self {
+        Self(CallbackType::create(vm, function, callback_context))
+    }
+
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
     }
@@ -414,7 +446,7 @@ impl CallbackFunction {
 
     /// The callback function value of a JS value, https://webidl.spec.whatwg.org/#js-callback-function
     pub(crate) fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {
-        CallbackType::from_js(vm, value, false).map(Self)
+        CallbackType::from_js(vm, value).map(Self)
     }
 
     /// Invokes the callback function with the this value and the arguments, https://webidl.spec.whatwg.org/#invoke-a-callback-function
@@ -511,6 +543,11 @@ impl ToJs for CallbackFunction {
 }
 
 impl CallbackInterface {
+    /// A new callback interface value of the object, with the callback context.
+    pub(crate) fn create(vm: &Vm, object: Gc<Object>, callback_context: &CppEnvironmentSettingsObject) -> Self {
+        Self(CallbackType::create(vm, object, callback_context))
+    }
+
     // https://webidl.spec.whatwg.org/#js-callback-interface
     pub(crate) fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {
         // 1. If V is not an Object, then throw a TypeError.
@@ -520,14 +557,11 @@ impl CallbackInterface {
 
         // 2. Return the IDL callback interface type value that represents a reference to V, with the incumbent realm
         //    as the callback context.
-        // SAFETY: The value is a live object.
-        Ok(Self(unsafe {
-            CallbackType::from_raw(web_bindings_create_callback_with_context(
-                value.as_object().as_ptr().cast(),
-                incumbent_settings_object(vm).as_ptr(),
-                false,
-            ))
-        }))
+        Ok(Self(CallbackType::create(
+            vm,
+            value.as_object(),
+            &incumbent_settings_object(vm),
+        )))
     }
 
     /// The WebIDL::CallbackType, which this keeps alive.
@@ -621,18 +655,17 @@ impl PromiseCallbackFunction {
 
     /// The callback function value of a JS value, https://webidl.spec.whatwg.org/#js-callback-function
     pub(crate) fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {
-        CallbackType::from_js(vm, value, true).map(Self)
+        CallbackType::from_js(vm, value).map(Self)
     }
 
     /// Invokes the callback function with the this value and the arguments, https://webidl.spec.whatwg.org/#invoke-a-callback-function:
     /// the promise that it returns, or one rejected with what it throws.
     pub(crate) fn invoke(&self, vm: &Vm, this_value: Option<Value>, arguments: &[Value]) -> WebIdlPromise {
-        let (relevant_realm, completion) = self.0.invoke(vm, this_value, arguments);
+        let (relevant_realm, completion) = self.0.invoke(vm, this_value, arguments, to_promise);
 
         match completion {
             //     3. If completion is an IDL value, return completion.
-            // NB: The value is converted to the promise that the caller receives.
-            Ok(value) => create_resolved_promise(vm, relevant_realm, value),
+            Ok(promise) => promise,
 
             //     4. Assert: completion is an abrupt completion.
             // NB: The steps for the exception behavior do not apply to a callback function whose return type is a
@@ -655,36 +688,6 @@ pub extern "C" fn web_webidl_invoke_promise_callback_without_arguments(
     let vm = Vm::of_this_thread();
     let callback = PromiseCallbackFunction::from_lent(callback);
     callback.invoke(vm, None, &[]).as_ptr().cast()
-}
-
-/// Invokes the callback function with « the wrapper of an object of an interface implemented in Rust, whose
-/// Web::Bindings::InterfaceName is `interface_name`, in the wrapper world of the associated realm of the callback, or
-/// null if there is no object » and "report", https://webidl.spec.whatwg.org/#invoke-a-callback-function, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webidl_invoke_callback_with_rust_interface_object_and_report(
-    callback: &LentCppCell<cpp_class::CallbackType>,
-    interface_name: u16,
-    cell: Option<NonNull<c_void>>,
-) {
-    let vm = Vm::of_this_thread();
-    let callback = CallbackFunction::from_lent(callback);
-    let argument = match cell {
-        Some(cell) => {
-            // NB: The argument is converted in the associated realm of the callback, as invoking a callback function
-            //     converts its arguments there, which is the realm of the world of the callback.
-            let realm = callback.associated_realm();
-            // SAFETY: The realm is live, and C++ lends the live cell of an object of the interface.
-            let wrapper = unsafe { web_rust_bindings_wrap(realm.as_ptr().cast(), interface_name, cell.as_ptr()) };
-            let wrapper =
-                NonNull::new(wrapper.cast::<Object>()).expect("the bindings return the wrapper of the object");
-            // SAFETY: The bindings return a live wrapper.
-            Value::from_object(unsafe { Gc::from_non_null(wrapper) })
-        }
-        None => Value::NULL,
-    };
-    let arguments = MarkedVec::new(vm);
-    arguments.push(argument);
-    callback.invoke_and_report(vm, &arguments.to_vec());
 }
 
 /// The Window that is the global object of the associated realm of the WebIDL::CallbackType, or null if it is not a

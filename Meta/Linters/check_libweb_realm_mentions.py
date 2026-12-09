@@ -40,18 +40,6 @@ ALLOWED_REALM_MENTIONS = {
         0,
         "CSS Typed OM, parser-facing reification, style-value JS materialization, and setlike/maplike glue",
     ),
-    "HTML": (
-        3,
-        5,
-        "WebRTC's C++ entry points of the Rust structured serialization with transfer take a realm, "
-        "and the window sets up its web interfaces in the realm of a realm execution context",
-    ),
-    "WebRTC": (
-        8,
-        11,
-        "peer connections resolve promises of operations in their relevant realm, and encoded frames are constructed "
-        "and deserialized in the worker's realm",
-    ),
 }
 
 

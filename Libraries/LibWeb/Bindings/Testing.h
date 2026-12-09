@@ -6,12 +6,14 @@
 
 #pragma once
 
+#include <AK/Error.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <LibGC/Forward.h>
 #include <LibGC/Ptr.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
+#include <LibWeb/WebIDL/ExceptionOr.h>
 
 // What the C++ unit tests of LibWeb do with script, which the Rust bindings run, in
 // Libraries/LibWeb/Bindings/Rust/src/bindings/testing.rs.
@@ -50,6 +52,10 @@ struct ScriptResultForTesting {
 // that the targets of WeakRefs can be collected once nothing else references them.
 WEB_API ScriptResultForTesting evaluate_script_for_testing(HTML::EnvironmentSettingsObject&, Utf16String const& source);
 
+// The same, which, if the script completes normally, also defines a property of the name on the global object of the
+// realm of the settings object, whose value is what the script completes with.
+WEB_API ScriptResultForTesting evaluate_script_into_global_for_testing(HTML::EnvironmentSettingsObject&, Utf16String const& source, Utf16FlyString const& name);
+
 // The same, in the realm of a realm execution context from create_a_realm_of_wrapper_world_for_window(), such as one of
 // a world other than the main one, with the context pushed onto the execution context stack while the script runs.
 WEB_API ScriptResultForTesting evaluate_script_in_realm_for_testing(GC::Cell& realm_execution_context, Utf16String const& source);
@@ -69,6 +75,46 @@ WEB_API bool has_wrapper_in_realm_for_testing(GC::Cell& realm_execution_context,
 
 // The same as define_global_for_testing(), for an object of an interface implemented in Rust.
 WEB_API void define_global_for_testing(HTML::EnvironmentSettingsObject&, Utf16FlyString const& name, InterfaceName, RustInterfaceCell&);
+
+// Defines a property of the name on the global object of the realm of the settings object, whose value is the wrapper
+// in that realm of a new RTCEncodedAudioFrame of the payload and the fields of an RTP packet, as a frame enters a
+// script transform.
+WEB_API void define_rtc_encoded_audio_frame_global_for_testing(HTML::EnvironmentSettingsObject&, Utf16FlyString const& name, ReadonlyBytes payload, u32 ssrc, u8 payload_type, u32 rtp_timestamp, u16 sequence_number);
+
+// StructuredSerializeWithTransfer, in the realm of the settings object, of what the first source text completes with,
+// with the transfer list of the elements of the array that the second one completes with. Each is evaluated as by
+// evaluate_script_for_testing(), and must not throw.
+WEB_API WebIDL::ExceptionOr<HTML::SerializedTransferRecord> structured_serialize_with_transfer_for_testing(HTML::EnvironmentSettingsObject&, Utf16String const& value_source, Utf16String const& transfer_source);
+
+// StructuredDeserializeWithTransfer of the record in the realm of the settings object, which defines a property of the
+// name on the global object of that realm whose value is a new array of [[TransferredValues]], and returns how many
+// there are.
+WEB_API WebIDL::ExceptionOr<size_t> structured_deserialize_with_transfer_for_testing(HTML::EnvironmentSettingsObject&, HTML::SerializedTransferRecord&, Utf16FlyString const& name);
+
+// AllowSharedArrayBuffers of serializing. SameAgentAlways bypasses the cross-origin isolated capability gate of
+// serializing a SharedArrayBuffer, for internal clones that never leave the surrounding agent.
+enum class AllowSharedArrayBuffersForTesting : u8 {
+    CrossOriginIsolatedOnly,
+    SameAgentAlways,
+};
+
+// StructuredSerialize, in the realm of the settings object, of what the source text completes with, evaluated as by
+// evaluate_script_for_testing(), which must not throw. Returns the record, or what serializing threw.
+WEB_API ErrorOr<HTML::IPCSerializationRecord, ScriptResultForTesting> structured_serialize_for_testing(HTML::EnvironmentSettingsObject&, Utf16String const& value_source, AllowSharedArrayBuffersForTesting = AllowSharedArrayBuffersForTesting::CrossOriginIsolatedOnly);
+
+// The same for StructuredSerializeForStorage.
+WEB_API ErrorOr<HTML::StorageSerializationRecord, ScriptResultForTesting> structured_serialize_for_storage_for_testing(HTML::EnvironmentSettingsObject&, Utf16String const& value_source);
+
+// StructuredDeserialize of the record in the realm of the settings object, with the settings object prepared to run
+// script, which defines a property of the name on the global object of that realm whose value is what it creates.
+// Returns that value, or what deserializing threw.
+WEB_API ScriptResultForTesting structured_deserialize_for_testing(HTML::EnvironmentSettingsObject&, HTML::IPCSerializationRecord const&, Utf16FlyString const& name);
+WEB_API ScriptResultForTesting structured_deserialize_for_testing(HTML::EnvironmentSettingsObject&, HTML::StorageSerializationRecord const&, Utf16FlyString const& name);
+
+// Defines a property of the name on the global object of the realm of the settings object, whose value is the
+// SharedArrayBuffer constructor of that realm, which the global object of a realm of an agent cluster that is not
+// cross-origin isolated does not have.
+WEB_API void define_shared_array_buffer_constructor_global_for_testing(HTML::EnvironmentSettingsObject&, Utf16FlyString const& name);
 
 template<typename T>
 requires(IsBaseOf<RustInterfaceCell, T>)
