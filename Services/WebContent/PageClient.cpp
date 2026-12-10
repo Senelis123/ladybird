@@ -59,7 +59,6 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
-#include <LibWeb/HTML/TextDirectiveGenerator.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
@@ -1386,7 +1385,7 @@ Optional<URL::URL> PageClient::generate_text_fragment_url(u64 generation_id)
     if (!document || &(*range)->start_container()->document() != document.ptr() || &(*range)->end_container()->document() != document.ptr())
         return {};
 
-    return Web::HTML::generate_text_fragment_url(*document, **range, document->url());
+    return document->generate_text_fragment_url(**range, document->url());
 }
 
 void PageClient::page_did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, GC::Ptr<Web::DOM::Range> selected_text_range)
@@ -1727,9 +1726,9 @@ void PageClient::page_did_request_dismiss_dialog()
     client().async_did_request_dismiss_dialog(m_id);
 }
 
-void PageClient::page_did_change_favicon(Gfx::Bitmap const& favicon)
+void PageClient::page_did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> const& icon_url, Gfx::Bitmap const& favicon)
 {
-    client().async_did_change_favicon(m_id, favicon.to_shareable_bitmap());
+    client().async_did_change_favicon(m_id, document_id, icon_url, favicon.to_shareable_bitmap());
 }
 
 Optional<Core::SharedVersion> PageClient::page_did_request_document_cookie_version(Core::SharedVersionIndex document_index)
@@ -2508,6 +2507,19 @@ void PageClient::page_did_request_primary_paste()
 void PageClient::page_did_complete_paste_action()
 {
     client().update_input_method_state(m_id);
+}
+
+void PageClient::page_did_change_input_method_context()
+{
+    // NB: This runs during focus changes and DOM mutation, where computing the caret rect could force a layout. Push the
+    //     state from a coalesced deferred task instead.
+    if (m_has_pending_input_method_state_update)
+        return;
+    m_has_pending_input_method_state_update = true;
+    Web::Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& page_client) {
+        page_client->m_has_pending_input_method_state_update = false;
+        page_client->client().update_input_method_state(page_client->m_id);
+    }));
 }
 
 void PageClient::page_did_update_primary_selection(Utf16String const& text)

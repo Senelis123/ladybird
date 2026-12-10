@@ -2703,7 +2703,7 @@ void WebContentPage::relay_finished_input_event(WebContentPage const& reporting_
     }
 }
 
-void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
+void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
 {
 
     // The page hosting the tab's focused navigable describes its text input, in the viewport of its local root.
@@ -2713,7 +2713,7 @@ void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect
         return;
     if (caret_rect.has_value())
         caret_rect->translate_by(traversable.focused_navigable_host_offset());
-    view().set_input_method_state({}, { is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect });
+    view().set_input_method_state({}, { is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect });
 }
 
 void WebContentPage::did_change_theme_color(Gfx::Color color)
@@ -4255,16 +4255,16 @@ void WebContentPage::did_request_prompt(Utf16String message, Utf16String default
         view().on_request_prompt(message, default_);
 }
 
-void WebContentPage::did_change_favicon(Gfx::ShareableBitmap favicon)
+void WebContentPage::did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Gfx::ShareableBitmap favicon)
 {
     if (!favicon.is_valid()) {
         dbgln("DidChangeFavicon: Received invalid favicon");
         return;
     }
 
-    if (displays_tab()) {
+    if (displays_tab() && hosts_active_document_of(traversable()) && traversable().active_document().id() == document_id) {
         maybe_record_history_visit_for_current_load(view().url(), history_title(view().title(), view().url()), "favicon change"sv);
-        view().set_favicon({}, *favicon.bitmap());
+        view().set_favicon({}, *favicon.bitmap(), icon_url);
     }
 }
 

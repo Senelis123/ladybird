@@ -185,7 +185,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_select_word_for_dictionary_lookup(Web::PageId page_id, u64 request_id, bool selected) =|
     did_cut_selected_text(Web::PageId page_id, u64 request_id, ByteString selection) =|
 
-    did_change_favicon(Web::PageId page_id, Gfx::ShareableBitmap favicon) =|
+    did_change_favicon(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Gfx::ShareableBitmap favicon) =|
 
     did_request_document_cookie_version_index(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, i64 document_id, String domain) =|
     did_request_all_cookies_webdriver(URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context) => (Vector<HTTP::Cookie::Cookie> cookies)
@@ -296,7 +296,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_show_validation_message(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint position, Utf16String message) =|
     did_request_select_dropdown(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) =|
     did_finish_handling_input_event(Web::PageId page_id, u64 event_id, Web::EventResult event_result) =|
-    did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) =|
+    did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) =|
     did_change_theme_color(Web::PageId page_id, Gfx::Color color) =|
     did_change_background_color(Web::PageId page_id, Gfx::Color color) =|
 

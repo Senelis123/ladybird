@@ -301,7 +301,7 @@ private:
     virtual void page_did_request_set_prompt_text(Utf16String const&) override;
     virtual void page_did_request_accept_dialog() override;
     virtual void page_did_request_dismiss_dialog() override;
-    virtual void page_did_change_favicon(Gfx::Bitmap const&) override;
+    virtual void page_did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> const& icon_url, Gfx::Bitmap const&) override;
     virtual Optional<Core::SharedVersion> page_did_request_document_cookie_version(Core::SharedVersionIndex document_index) override;
     virtual void page_did_receive_document_cookie_version_buffer(Core::AnonymousBuffer document_cookie_version_buffer) override;
     virtual void page_did_request_document_cookie_version_index(Web::HTML::EnvironmentSettingsObject const&, Web::UniqueNodeID document_id, String const& domain) override;
@@ -429,6 +429,7 @@ private:
     virtual void page_did_request_text_replacement(u64 request_id, Utf16String const& text) override;
     virtual void page_did_request_primary_paste() override;
     virtual void page_did_complete_paste_action() override;
+    virtual void page_did_change_input_method_context() override;
     virtual void page_did_update_primary_selection(Utf16String const&) override;
     virtual NonnullRefPtr<Media::AudioOutputFactory> create_audio_output_factory() override;
     virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager(Media::PlaybackMode) override;
@@ -494,6 +495,7 @@ private:
     double m_maximum_frames_per_second { 60.0 };
     bool m_frame_rate_capped { false };
     Web::PageId m_id { 0 };
+    bool m_has_pending_input_method_state_update { false };
     u64 m_next_delete_all_cookies_request_id { 1 };
     u64 m_next_text_fragment_generation_id { 1 };
     HashMap<u64, GC::Ref<Web::DOM::Range>> m_pending_text_fragment_generation_ranges;

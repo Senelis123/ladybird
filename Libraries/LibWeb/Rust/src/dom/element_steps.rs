@@ -80,6 +80,7 @@ use crate::html::text_area;
 use crate::html::title;
 use crate::mathml::presentational_hints as mathml;
 use crate::stage::MainThread;
+use crate::svg::conditional_processing::conditional_processing_attributes_evaluate_to_true;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -1080,6 +1081,15 @@ impl PresentationalHints {
         self.0
             .push((property_id, HintValue::NavigableContainerPixelLength(attribute)));
     }
+
+    /// The value that the first hint for the property `property_id` sets it to, if it has one and sets it to a value.
+    pub(crate) fn value_of(&self, property_id: u16) -> Option<&StyleValueArc> {
+        let (_, value) = self.0.iter().find(|(id, _)| *id == property_id)?;
+        match value {
+            HintValue::Value(value) => Some(value),
+            HintValue::EncodingParsedUrlImage(_) | HintValue::NavigableContainerPixelLength(_) => None,
+        }
+    }
 }
 
 /// The hints that the steps of a class appended for `element`, as C++ takes them, with the values that need C++ worked
@@ -1225,6 +1235,19 @@ pub unsafe extern "C" fn rust_dom_element_box_kind(element: &NodeCell) -> u8 {
     // SAFETY: The element is live.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
     let class = element.class_id();
+    // https://svgwg.org/svg2-draft/struct.html#ConditionalProcessing
+    // NB: An element whose conditional processing attributes evaluate to false, and its children, are skipped and thus
+    //     will not be rendered.
+    if class.is_a(NodeClassId::SVGGraphicsElement)
+        && !conditional_processing_attributes_evaluate_to_true(
+            element
+                .read(&main_thread)
+                .as_element()
+                .expect("an SVG graphics element is an element"),
+        )
+    {
+        return ElementBoxKind::NoBox as u8;
+    }
     let box_kind = match element_steps(class).box_kind {
         Some(BoxKindStep::Is(box_kind)) => box_kind,
         Some(BoxKindStep::Of(box_kind)) => box_kind(

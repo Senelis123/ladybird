@@ -27,7 +27,6 @@ use crate::dom::element_objects::payload_class;
 use crate::dom::hooks;
 use crate::dom::hooks::DialogStep;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::hooks::PopoverStep;
 use crate::dom::hooks::ToggleTaskTracker;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -46,6 +45,9 @@ use crate::html::button;
 use crate::html::close_watcher;
 use crate::html::close_watcher::ElementCloseWatcher;
 use crate::html::focus;
+use crate::html::focus::FocusTrigger;
+use crate::html::focus::RequestedFocusVisibility;
+use crate::html::focus::ScrollIntoViewOnFocus;
 use crate::html::popover;
 use crate::html::popover::LightDismissEventType;
 use crate::html::presentational_hints::attribute;
@@ -327,7 +329,7 @@ fn remove_open_attribute(main_thread: &mut MainThread<'_>, dialog: NodeRef) {
 
 /// The focused area of the node document of `dialog`, or null for the viewport.
 fn focused_area(main_thread: &mut MainThread<'_>, dialog: NodeRef) -> Option<NodeRef> {
-    hooks::popover_step(main_thread, dialog.document(), PopoverStep::FocusedArea, None)
+    focus::focused_area(main_thread, dialog.document())
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-show
@@ -367,15 +369,11 @@ pub(crate) fn show(main_thread: &mut MainThread<'_>, this: NodeRef) -> Result<()
         .set(focused_element.map(NodeRef::pointer));
 
     // 8. Let document be this's node document.
-    // 9. Let hideUntil be the result of running topmost popover ancestor given this, document's showing hint popover
-    //    list, null, and false.
-    // 10. If hideUntil is null, then set hideUntil to the result of running topmost popover ancestor given this,
-    //     document's showing auto popover list, null, and false.
-    // 11. If hideUntil is null, then set hideUntil to document.
-    // 12. Run hide all popovers until given hideUntil, false, and true.
-    popover::hide_all_popovers_until_topmost_popover_ancestor(main_thread, this);
+    // 9. Let hideUntil be the result of running topmost popover ancestor given this, null, and false.
+    // 10. Run hide popovers until given document, hideUntil, false, and true.
+    popover::hide_popovers_until_topmost_popover_ancestor(main_thread, this);
 
-    // 13. Run the dialog focusing steps given this.
+    // 11. Run the dialog focusing steps given this.
     focus::run_dialog_focusing_steps(main_thread, this);
 
     Ok(())
@@ -475,15 +473,11 @@ fn show_a_modal_dialog(
         .set(focused_element.map(NodeRef::pointer));
 
     // 17. Let document be subject's node document.
-    // 18. Let hideUntil be the result of running topmost popover ancestor given subject, document's showing hint
-    //     popover list, null, and false.
-    // 19. If hideUntil is null, then set hideUntil to the result of running topmost popover ancestor given subject,
-    //     document's showing auto popover list, null, and false.
-    // 20. If hideUntil is null, then set hideUntil to document.
-    // 21. Run hide all popovers until given hideUntil, false, and true.
-    popover::hide_all_popovers_until_topmost_popover_ancestor(main_thread, subject);
+    // 18. Let hideUntil be the result of running topmost popover ancestor given subject, null, and false.
+    // 19. Run hide popovers until given document, hideUntil, false, and true.
+    popover::hide_popovers_until_topmost_popover_ancestor(main_thread, subject);
 
-    // 22. Run the dialog focusing steps given subject.
+    // 20. Run the dialog focusing steps given subject.
     focus::run_dialog_focusing_steps(main_thread, subject);
 
     Ok(())
@@ -649,11 +643,13 @@ pub(crate) fn close_the_dialog(
         let is_focus_within_dialog =
             focused_element.is_some_and(|focused| is_shadow_including_inclusive_descendant_of(focused, subject));
         if is_focus_within_dialog || was_modal {
-            hooks::popover_step(
+            focus::run_focusing_steps(
                 main_thread,
-                element,
-                PopoverStep::RunFocusingStepsWithoutScrolling,
+                Some(element),
                 None,
+                FocusTrigger::Other,
+                ScrollIntoViewOnFocus::No,
+                RequestedFocusVisibility::Unspecified,
             );
         }
     }
@@ -829,7 +825,7 @@ fn nearest_clicked_dialog(
     if target.class_id() == NodeClassId::HTMLDialogElement
         && has_open_attribute(main_thread, target)
         && is_modal(target)
-        && !hooks::bounding_client_rect_contains(main_thread, target, client_x, client_y)
+        && !crate::dom::cssom_view::bounding_client_rect_contains(main_thread, target, client_x, client_y)
     {
         return None;
     }

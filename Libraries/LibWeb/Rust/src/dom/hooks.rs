@@ -40,7 +40,13 @@ use super::rooted_nodes::RootedNodes;
 use super::steps::children_changed_steps_do_nothing;
 use super::steps::element_has_list_owner;
 use super::strings::BorrowedString;
+use crate::css::declaration_block::{DeclarationBlock, SharedDeclarationBlock};
+use crate::css::display::FfiDisplay;
+use crate::css::property_metadata::property_id;
+use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
+use crate::css::style_value_arc::StyleValueArc;
 use crate::html::close_watcher::CloseWatcherManagerField;
+use crate::html::image::ImageCore;
 use crate::html::media_data::MediaBufferedAhead;
 use crate::html::text_control::SelectionSource;
 use crate::stage::MainThread;
@@ -370,6 +376,13 @@ pub struct DomHooks {
     pub range_boundary_points_set: unsafe extern "C" fn(range: NonNull<RangeCell>),
     /// See [`range_collapsed`].
     pub range_collapsed: unsafe extern "C" fn(range: NonNull<RangeCell>),
+    /// See [`create_range`].
+    pub create_range: unsafe extern "C" fn(
+        start_node: RawNodeRef,
+        start_offset: u32,
+        end_node: RawNodeRef,
+        end_offset: u32,
+    ) -> NonNull<RangeCell>,
     /// See [`collection_filter_matches`].
     pub collection_filter_matches: unsafe extern "C" fn(collection: &CollectionCell, node: RawNodeRef) -> bool,
     /// See [`collection_named_item`].
@@ -454,6 +467,20 @@ pub struct DomHooks {
     pub box_kind: unsafe extern "C" fn(element: RawNodeRef) -> u8,
     /// See [`ElementStepHooks`].
     pub element_steps: ElementStepHooks,
+    /// See [`EditingHooks`].
+    pub editing: EditingHooks,
+}
+
+/// The callbacks through which the editing algorithms change the tree, through the steps of Editing::EditCommand,
+/// which record each change in the editing history of the document, so that undoing the command reverts it.
+#[repr(C)]
+pub struct EditingHooks {
+    /// See [`editing_insert_data`].
+    pub insert_data: unsafe extern "C" fn(node: RawNodeRef, offset: usize, data: *const u16, length: usize),
+    /// See [`editing_delete_data`].
+    pub delete_data: unsafe extern "C" fn(node: RawNodeRef, offset: usize, count: usize),
+    /// See [`editing_remove_node`].
+    pub remove_node: unsafe extern "C" fn(node: RawNodeRef),
 }
 
 /// The callbacks through which the steps that Rust runs for classes of elements, see element_steps.rs, and the members
@@ -474,8 +501,6 @@ pub struct ElementStepHooks {
     pub set_has_form_or_fieldset_element: unsafe extern "C" fn(document: RawNodeRef),
     /// See [`click_labeled_control`].
     pub click_labeled_control: unsafe extern "C" fn(label: RawNodeRef, event: RawEventRef, control: RawNodeRef) -> bool,
-    /// See [`run_focusing_steps`].
-    pub run_focusing_steps: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`create_dom_token_list`].
     pub create_dom_token_list:
         unsafe extern "C" fn(element: RawNodeRef, attribute: TokenListAttribute) -> NonNull<c_void>,
@@ -628,12 +653,22 @@ pub struct ElementStepHooks {
     pub window_step: unsafe extern "C" fn(window: RawEventTargetRef, step: WindowStep) -> bool,
     /// See [`fire_cancel_event`].
     pub fire_cancel_event: unsafe extern "C" fn(dialog: RawNodeRef, cancelable: bool) -> bool,
-    /// See [`is_editable_or_editing_host`].
-    pub is_editable_or_editing_host: unsafe extern "C" fn(element: RawNodeRef) -> bool,
+    /// See [`update_layout_for_caret_navigation`].
+    pub update_layout_for_caret_navigation: unsafe extern "C" fn(node: RawNodeRef),
+    /// See [`node_for_style_node`].
+    pub node_for_style_node: unsafe extern "C" fn(document: RawNodeRef, style_node: u32) -> RawNullableNodeRef,
+    /// See [`resolved_value`].
+    pub resolved_value: unsafe extern "C" fn(element: RawNodeRef, property: u16) -> *const c_void,
+    /// See [`inline_style_declarations`].
+    pub inline_style_declarations: unsafe extern "C" fn(element: RawNodeRef) -> *const c_void,
     /// See [`fire_an_untrusted_synthetic_click_event`].
     pub fire_an_untrusted_synthetic_click_event: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`focus_step`].
     pub focus_step: unsafe extern "C" fn(node: RawNodeRef, step: FocusStep, result: &mut RawNullableNodeRef) -> bool,
+    /// See [`focus_action`].
+    pub focus_action: unsafe extern "C" fn(node: RawNodeRef, action: FocusAction, other: RawNullableNodeRef, value: u8),
+    /// See [`record_focus_within_state`].
+    pub record_focus_within_state: unsafe extern "C" fn(elements: *const RawNodeRef, count: usize, matches: bool),
     /// See [`fullscreen_step`].
     pub fullscreen_step: unsafe extern "C" fn(node: RawNodeRef, step: FullscreenStep, flag: bool) -> bool,
     /// See [`fullscreen_node`].
@@ -642,8 +677,6 @@ pub struct ElementStepHooks {
     pub dialog_step: unsafe extern "C" fn(dialog: RawNodeRef, step: DialogStep, flag: bool),
     /// See [`top_layer_step`].
     pub top_layer_step: unsafe extern "C" fn(node: RawNodeRef, step: TopLayerStep) -> bool,
-    /// See [`bounding_client_rect_contains`].
-    pub bounding_client_rect_contains: unsafe extern "C" fn(element: RawNodeRef, x: f64, y: f64) -> bool,
     /// See [`details_step`].
     pub details_step: unsafe extern "C" fn(details: RawNodeRef, step: DetailsStep, flag: bool) -> RawNullableNodeRef,
     /// See [`marquee_step`].
@@ -692,8 +725,12 @@ pub struct ElementStepHooks {
         document: RawNullableNodeRef,
     ) -> usize,
     /// See [`queue_image_continuation`].
-    pub queue_image_continuation:
-        unsafe extern "C" fn(img: RawNodeRef, continuation: ImageContinuation, state: &ImageContinuationState) -> u64,
+    pub queue_image_continuation: unsafe extern "C" fn(
+        img: RawNodeRef,
+        core: &ImageCore,
+        continuation: ImageContinuation,
+        state: &ImageContinuationState,
+    ) -> u64,
     /// See [`rendered_text_box`].
     pub rendered_text_box:
         unsafe extern "C" fn(read: *const c_void, node: RawNodeRef, rendered_box: &mut RenderedTextBox),
@@ -702,6 +739,16 @@ pub struct ElementStepHooks {
     /// See [`offset_parent_step`].
     pub offset_parent_step:
         unsafe extern "C" fn(read: *const c_void, element: RawNodeRef, step: OffsetParentStep) -> bool,
+    /// See [`prepare_geometry_read`].
+    pub prepare_geometry_read:
+        unsafe extern "C" fn(element: RawNodeRef, read: GeometryRead, facts: &mut GeometryReadFacts),
+    /// See [`scroll_step`].
+    pub scroll_step: unsafe extern "C" fn(
+        element: RawNodeRef,
+        step: ScrollStep,
+        arguments: &ScrollStepArguments,
+        promise: *mut c_void,
+    ) -> bool,
     /// See [`html_serialization_step`].
     pub html_serialization_step:
         unsafe extern "C" fn(node: RawNodeRef, step: HtmlSerializationStep, string: &mut usize) -> bool,
@@ -721,6 +768,9 @@ pub struct ElementStepHooks {
     ),
     /// See [`directionality_step`].
     pub directionality_step: unsafe extern "C" fn(node: RawNodeRef, step: DirectionalityStep) -> u8,
+    /// See [`cached_text_segmenter`].
+    pub cached_text_segmenter:
+        unsafe extern "C" fn(text: RawNodeRef, granularity: TextSegmenterGranularity) -> NonNull<c_void>,
 }
 
 /// The callbacks through which the presentational hints of elements reach C++: the steps of the C++ classes that have
@@ -973,16 +1023,6 @@ pub(crate) fn click_labeled_control(
 ) -> bool {
     // SAFETY: The callback is called on the main thread with a live label, event and control.
     unsafe { (hooks(main_thread).element_steps.click_labeled_control)(label, event, control) }
-}
-
-/// Runs the focusing steps for `element`.
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
-///
-/// Can run script, allocate and change the tree.
-#[inline]
-pub(crate) fn run_focusing_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.run_focusing_steps)(element) };
 }
 
 /// Has the style engine restyle `element`, whose validity may have changed, and the elements whose style depends on it.
@@ -1492,12 +1532,6 @@ pub(crate) fn fire_command_event(
 pub enum PopoverStep {
     /// Sets the implicit anchor element of the element to the node, or to null.
     SetImplicitAnchorElement,
-    /// Answers the focused area of the element, a document, or null.
-    /// https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
-    FocusedArea,
-    /// Runs the focusing steps for the element, without scrolling the viewport.
-    /// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
-    RunFocusingStepsWithoutScrolling,
     /// Tells the style engine that the popover visibility state of the element is now showing.
     VisibilityStateChangedToShowing,
     /// Tells the style engine that the popover visibility state of the element is now hidden.
@@ -1592,14 +1626,101 @@ pub(crate) fn fire_cancel_event(main_thread: &mut MainThread<'_>, dialog: NodeRe
     unsafe { (hooks(main_thread).element_steps.fire_cancel_event)(dialog, cancelable) }
 }
 
-/// Whether `element` is editable or an editing host.
-/// https://html.spec.whatwg.org/multipage/interaction.html#editing-host
+/// Updates the layout of the document of `node`, where `node` is connected, as caret navigation reads it, and catches up
+/// with the animations whose style a throttled update skipped that `node` and its subtree show.
+///
+/// Allocates and updates the layout. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn update_layout_for_caret_navigation(main_thread: &mut MainThread<'_>, node: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.update_layout_for_caret_navigation)(node) }
+}
+
+/// The node of `document` that the style engine identifies as `style_node`, if any: the node a row of the document's
+/// layout stands for.
 ///
 /// Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn is_editable_or_editing_host(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+pub(crate) fn node_for_style_node(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    style_node: u32,
+) -> Option<NodeRef> {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.node_for_style_node)(document, style_node) }.into()
+}
+
+/// The resolved value of the property numbered `property` of `element`, which C++ resolves as getComputedStyle() would,
+/// or none where it has none.
+///
+/// Allocates, and can update the style and layout of the document. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn resolved_value(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    property: u16,
+) -> Option<RetainedStyleValueData> {
     // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.is_editable_or_editing_host)(element) }
+    let value = unsafe { (hooks(main_thread).element_steps.resolved_value)(element, property) };
+    // SAFETY: A value that is not null is a style value whose reference passes to this call.
+    (!value.is_null()).then(|| RetainedStyleValueData::from_arc(unsafe { StyleValueArc::from_raw(value.cast()) }))
+}
+
+/// The declarations of the style attribute of `element`, or none where it has none.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn inline_style_declarations(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+) -> Option<SharedDeclarationBlock> {
+    // SAFETY: The callback is called on the main thread with a live element.
+    let block = unsafe { (hooks(main_thread).element_steps.inline_style_declarations)(element) };
+    // SAFETY: A block that is not null is the live block of the element, which nothing changes during this call.
+    (!block.is_null()).then(|| unsafe { &*block.cast::<DeclarationBlock>() }.data())
+}
+
+/// What the editing algorithms ask of the resolved value of the 'display' of an element, or none where it has none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedDisplay {
+    pub has_value: bool,
+    pub is_none: bool,
+    pub is_inline_outside: bool,
+    pub is_flow_inside: bool,
+    pub is_flow_root_inside: bool,
+    pub is_table_inside: bool,
+}
+
+/// The resolved value of the 'display' of `element`, as the editing algorithms read it.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+pub(crate) fn resolved_display(main_thread: &mut MainThread<'_>, element: NodeRef) -> ResolvedDisplay {
+    let Some(value) = resolved_value(main_thread, element, property_id::DISPLAY) else {
+        return ResolvedDisplay::default();
+    };
+    let StyleValueData::Display { raw } = *value.data() else {
+        return ResolvedDisplay::default();
+    };
+    let display = FfiDisplay::from_raw(raw);
+    ResolvedDisplay {
+        has_value: true,
+        is_none: display.is_none(),
+        is_inline_outside: display.is_inline_outside(),
+        is_flow_inside: display.is_flow_inside(),
+        is_flow_root_inside: display.is_flow_root_inside(),
+        is_table_inside: display.is_table_inside(),
+    }
+}
+
+/// The keyword that is the resolved value of the property numbered `property` of `element`, as the editing algorithms
+/// read it, or none where that value is no keyword.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+pub(crate) fn resolved_keyword(main_thread: &mut MainThread<'_>, element: NodeRef, property: u16) -> Option<u16> {
+    match *resolved_value(main_thread, element, property)?.data() {
+        StyleValueData::Keyword { keyword } => Some(keyword),
+        _ => None,
+    }
 }
 
 /// Fires a synthetic pointer event named click at `element`, with the not trusted flag set.
@@ -1637,6 +1758,88 @@ pub enum FocusStep {
     /// same origin, and sets its autofocus processed flag.
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-focusing-steps
     ClearAutofocusCandidatesOfTopDocument,
+    /// Gives the focused area of the node, a document, or null where its viewport is focused.
+    FocusedArea,
+    /// Answers whether the node, a navigable container, has a content navigable, and gives that navigable's active
+    /// document, or null, where the navigable is in this process, and the container where another process hosts it.
+    ContentNavigableActiveDocument,
+    /// Answers whether the node, a document, has a browsing context and a node navigable, whose top-level traversable
+    /// the focus algorithms compare against, and gives the currently focused area of that top-level traversable.
+    CurrentlyFocusedAreaOfTopLevelTraversable,
+    /// Answers whether the node navigable of the node, a document, has a parent, and gives that navigable's container
+    /// where it is in this process.
+    ParentNavigableContainer,
+    /// Answers whether the node, a document, has a node navigable without a parent.
+    IsTopLevelDocument,
+    /// Answers whether the page of the node has system focus.
+    PageHasSystemFocus,
+    /// Answers whether the node navigable of the node, a document, has system focus.
+    NavigableHasSystemFocus,
+    /// Answers whether the node, a document, is the active document of the focused navigable of its page.
+    IsActiveDocumentOfFocusedNavigable,
+    /// Makes the navigable of the node, a focused area, the focused navigable of its page: the content navigable of a
+    /// navigable container another process hosts, and the node navigable of the node otherwise.
+    SetFocusedNavigable,
+    /// Answers whether the focused area of the node, a document, is a navigable container that was focused itself
+    /// rather than through focus in its contents.
+    FocusedContainerHasExplicitFocus,
+    /// Answers whether the node, an element, indicates focus.
+    ShouldIndicateFocus,
+    /// Answers whether a listener for blur or focusout events can run as they are dispatched at the node, an element:
+    /// whether there is one on its flat tree inclusive ancestors, its node document, or its relevant global object.
+    AHandlerMayReadStyleDuringBlur,
+    /// Answers whether the node navigable of the node, a document, has a local root other than its top-level
+    /// traversable, and gives the currently focused area that the focused navigable of the page shows below that
+    /// local root.
+    FocusedAreaBelowLocalRoot,
+}
+
+/// A step that C++ takes for the focus algorithms in Rust that changes state or fires events, see [`focus_action`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusAction {
+    /// For the node, an input element, runs step 2.1 of the focus update steps: where the change event applies, the
+    /// element has no input activation behavior, and the user changed its value without committing the change, sets
+    /// its user validity to true and fires an event named change at it, with the bubbles attribute initialized to
+    /// true.
+    CommitUncommittedChanges,
+    /// Fires a focus event named focus at the node, an element, or where the value is 1, at the relevant global object
+    /// of the node, a document, with the other node as the related target.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
+    FireFocusEvent,
+    /// Fires a focus event named blur, as FireFocusEvent fires one named focus.
+    FireBlurEvent,
+    /// AD-HOC: Fires a focus event named focusin that bubbles, as FireFocusEvent fires one named focus.
+    ///         See: https://github.com/whatwg/html/issues/3514
+    FireFocusinEvent,
+    /// AD-HOC: Fires a focus event named focusout that bubbles, as FireFocusEvent fires one named focus.
+    ///         See: https://github.com/whatwg/html/issues/3514
+    FireFocusoutEvent,
+    /// Designates the other node as the focused area of the node, a document, or its viewport where the other node is
+    /// null. The focus pseudo-classes are invalidated where the value is 1.
+    SetFocusedArea,
+    /// Records that the focused area of the node, a document, a navigable container, was focused itself.
+    SetFocusedContainerHasExplicitFocus,
+    /// Sets the focus changed during ongoing navigation flag of the navigation API of the relevant global object of
+    /// the node to the value, 0 or 1.
+    SetFocusChangedDuringOngoingNavigation,
+    /// Has the focused element of the node, a document, indicate focus where the value is 1 and not where it is 0, as
+    /// focus()'s focusVisible option asks.
+    RequestFocusVisibilityForFocusedElement,
+    /// Records, in the node document of the node, a new focus target, the FocusTrigger of the focus in the low four
+    /// bits of the value, and the RequestedFocusVisibility for the node in the high four bits.
+    RecordFocusTrigger,
+    /// Scrolls the node, an element, into view: centered where needed if the value is 1, and to the nearest edge
+    /// otherwise.
+    ScrollIntoView,
+    /// Asks the process that hosts the content navigable of the node, a navigable container, to run the focusing
+    /// steps for it. The value is the FocusTrigger of the focus.
+    RequestFocusingStepsForRemoteNavigable,
+    /// Has the style engine hear that the node, an element, matches :focus where the value has bit 0 set, and not
+    /// otherwise, along with the elements whose :focus its focus holds on, and :focus-visible where bit 1 is set too.
+    PublishFocusState,
+    /// Has the style engine hear that :focus and :focus-visible moved from the node, an element, to the other node.
+    InvalidateFocusPseudoClasses,
 }
 
 /// Runs `step` for `node`, and answers what the step answers and the node it gives, or none.
@@ -1648,6 +1851,33 @@ pub(crate) fn focus_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: 
     // SAFETY: The callback is called on the main thread with a live node.
     let answer = unsafe { (hooks(main_thread).element_steps.focus_step)(node, step, &mut result) };
     (answer, result.into())
+}
+
+/// Takes `action` for `node`, given `other` and `value`, as the action describes them.
+///
+/// Can run script, allocate and change the tree where the action fires an event, commits changes or scrolls.
+#[inline]
+pub(crate) fn focus_action(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    action: FocusAction,
+    other: Option<NodeRef>,
+    value: u8,
+) {
+    // SAFETY: The callback is called on the main thread with live nodes.
+    unsafe { (hooks(main_thread).element_steps.focus_action)(node, action, other.into(), value) };
+}
+
+/// Has the style engine hear that each of `elements` matches :focus-within where `matches` is true, and not otherwise.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn record_focus_within_state(main_thread: &mut MainThread<'_>, elements: &[NodeRef], matches: bool) {
+    if elements.is_empty() {
+        return;
+    }
+    // SAFETY: The callback is called on the main thread with live elements, which it only reads.
+    unsafe { (hooks(main_thread).element_steps.record_focus_within_state)(elements.as_ptr(), elements.len(), matches) };
 }
 
 /// A step that C++ takes for the fullscreen algorithms in Rust, see [`fullscreen_step`].
@@ -2278,22 +2508,6 @@ pub(crate) fn dialog_step(main_thread: &mut MainThread<'_>, dialog: NodeRef, ste
     unsafe { (hooks(main_thread).element_steps.dialog_step)(dialog, step, flag) }
 }
 
-/// Whether the rectangle that getBoundingClientRect() answers for `element` contains the point (`x`, `y`), in the
-/// coordinates of the viewport.
-/// https://drafts.csswg.org/cssom-view-1/#dom-element-getboundingclientrect
-///
-/// Allocates and updates the layout. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn bounding_client_rect_contains(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    x: f64,
-    y: f64,
-) -> bool {
-    // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.bounding_client_rect_contains)(element, x, y) }
-}
-
 /// A step that C++ takes for an option element, whose selectedness the style engine and the accessibility tree report,
 /// and whose label the rendering of its select element shows, see [`option_step`].
 #[repr(u8)]
@@ -2496,8 +2710,9 @@ pub(crate) fn image_request_step(
     unsafe { (hooks(main_thread).element_steps.image_request_step)(img, step, cell, string, number, document.into()) }
 }
 
-/// A point at which an algorithm of an img element continues later, see [`queue_image_continuation`]. C++ keeps its
-/// ImageContinuationState until it continues, and then runs rust_html_image_continue() with it.
+/// A point at which an algorithm of an img element continues later, see [`queue_image_continuation`]. The Rust
+/// bindings keep what its ImageContinuationState holds until it continues, and then run html::image::continue_image()
+/// with it.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageContinuation {
@@ -2526,6 +2741,8 @@ pub enum ImageContinuation {
     FetchFinished,
     FetchSucceeded,
     FetchFailed,
+    /// The fetch of the image was stopped, after which it no longer delays the load event for the img element.
+    FetchStopped,
     /// Fetches the image for "react to changes in the environment": creates the request for the selected source, adds
     /// callbacks for the fetch, which continue with EnvironmentFetchFinished, and fetches it.
     FetchTheImageForEnvironment,
@@ -2551,17 +2768,18 @@ pub const IMAGE_CONTINUATION_DELAYS_LOAD_EVENT: u8 = 1 << 2;
 pub const IMAGE_CONTINUATION_INITIATOR_IS_IMAGESET: u8 = 1 << 3;
 
 /// What an ImageContinuation continues with: the strings are raw words of live strings or 0 for the empty string, and
-/// C++ copies them as it queues the continuation.
+/// the Rust bindings copy them as they queue the continuation.
 #[repr(C)]
 pub struct ImageContinuationState {
     /// The serial of the image request that a fetch is for, or 0.
     pub image_request: u32,
     /// The C++ HTML::SharedResourceRequest that fetches the image of that request, or null.
-    // NB: An opaque pointer, as C++ keeps the shared resource request alive through the continuation that holds the
-    //     state.
+    // NB: An opaque pointer, as the Rust bindings keep the shared resource request alive through the continuation that
+    //     holds the state.
     pub shared_resource_request: *mut c_void,
     /// The document that a fetch belongs to, as the start of its cell, or null.
-    // NB: An opaque pointer, as C++ keeps the document alive through the continuation that holds the state.
+    // NB: An opaque pointer, as the Rust bindings keep the document alive through the continuation that holds the
+    //     state.
     pub document: *mut c_void,
     /// The URL string, the result of encoding-parsing-and-serializing the selected source.
     pub url: usize,
@@ -2577,7 +2795,7 @@ impl ImageContinuationState {
     /// The document that a fetch belongs to, or none.
     #[inline(always)]
     pub(crate) fn document(&self) -> Option<NodeRef> {
-        // SAFETY: C++ keeps the document of the state alive for as long as the state is.
+        // SAFETY: The Rust bindings keep the document of the state alive for as long as the state is.
         NonNull::new(self.document.cast::<NodeCell>()).map(|cell| unsafe { NodeRef::from_cell_unchecked(cell) })
     }
 
@@ -2595,7 +2813,7 @@ impl ImageContinuationState {
     }
 }
 
-/// Queues `continuation` for `img`, an img element, with `state`. Answers, for a continuation that adds removable
+/// Queues `continuation` for `img`, an img element whose core is `core`, with `state`. Answers, for a continuation that adds removable
 /// callbacks for the fetch of the image, the id that removes them from the shared resource request, and 0 otherwise.
 ///
 /// Adding the callbacks of a fetch that already failed runs FetchFailed right away, which fires an error event and so
@@ -2604,11 +2822,12 @@ impl ImageContinuationState {
 pub(crate) fn queue_image_continuation(
     main_thread: &mut MainThread<'_>,
     img: NodeRef,
+    core: &ImageCore,
     continuation: ImageContinuation,
     state: &ImageContinuationState,
 ) -> u64 {
-    // SAFETY: The callback is called on the main thread with a live img element and live strings.
-    unsafe { (hooks(main_thread).element_steps.queue_image_continuation)(img, continuation, state) }
+    // SAFETY: The callback is called on the main thread with a live img element, its core and live strings.
+    unsafe { (hooks(main_thread).element_steps.queue_image_continuation)(img, core, continuation, state) }
 }
 
 /// The toggle task tracker of an element that a toggle event task is queued for, see [`queue_toggle_event_task`].
@@ -3605,6 +3824,22 @@ pub(crate) fn range_collapsed(main_thread: &mut MainThread<'_>, range: NonNull<R
     unsafe { (hooks(main_thread).range_collapsed)(range) }
 }
 
+/// A new live range whose start is (`start_node`, `start_offset`) and whose end is (`end_node`, `end_offset`), which
+/// C++ allocates.
+///
+/// Allocates from the heap. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn create_range(
+    main_thread: &mut MainThread<'_>,
+    start_node: NodeRef,
+    start_offset: u32,
+    end_node: NodeRef,
+    end_offset: u32,
+) -> NonNull<RangeCell> {
+    // SAFETY: The callback is called on the main thread with live nodes.
+    unsafe { (hooks(main_thread).create_range)(start_node, start_offset, end_node, end_offset) }
+}
+
 /// Whether the filter that C++ keeps for `collection` matches `node`.
 ///
 /// Can allocate. Runs no script, and leaves the tree as it is.
@@ -4126,6 +4361,155 @@ pub(crate) fn offset_parent_step(
     unsafe { (hooks(main_thread).element_steps.offset_parent_step)(read, element, step) }
 }
 
+/// The read of an element's geometry that a CSSOM View algorithm makes, which says how C++ brings layout up to date for
+/// it, see [`prepare_geometry_read`].
+/// https://drafts.csswg.org/cssom-view/
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeometryRead {
+    /// Brings nothing up to date, for the facts of the document alone.
+    DocumentState,
+    /// Brings layout up to date for the element, as scrollTop reads it.
+    ScrollTop,
+    /// Brings layout up to date for the element, as scrollLeft reads it.
+    ScrollLeft,
+    /// Brings the whole layout up to date, as scrollWidth reads it.
+    ScrollWidth,
+    /// Brings the whole layout up to date, as scrollHeight reads it.
+    ScrollHeight,
+    /// Finds the box whose committed size answers clientWidth, or brings layout up to date for it.
+    ClientWidth,
+    /// Finds the box whose committed size answers clientHeight, or brings layout up to date for it.
+    ClientHeight,
+    /// Brings layout up to date for the element, as offsetTop reads it.
+    OffsetTop,
+    /// Brings layout up to date for the element, as offsetLeft reads it.
+    OffsetLeft,
+    /// Finds the box whose committed size answers offsetWidth, or brings layout up to date for it.
+    OffsetWidth,
+    /// Finds the box whose committed size answers offsetHeight, or brings layout up to date for it.
+    OffsetHeight,
+    /// Brings layout up to date for the element, as offsetParent reads it.
+    OffsetParent,
+    /// Says whether the element, the body element, is potentially scrollable, which brings the whole layout up to date.
+    IsPotentiallyScrollable,
+    /// Finds the box whose committed rect answers getClientRects() for the element, or brings layout up to date for
+    /// it, where the document has a navigable.
+    ClientRects,
+    /// Brings the whole layout up to date, as scroll() reads it.
+    ElementScroll,
+    /// Brings the whole layout up to date, as setting scrollTop reads it.
+    ElementSetScrollTop,
+    /// Brings the whole layout up to date, as setting scrollLeft reads it.
+    ElementSetScrollLeft,
+    /// Brings the whole layout up to date, as getClientRects() of a range reads it, where the document of the node, a
+    /// boundary point's node, has a navigable.
+    RangeClientRects,
+    /// Brings the layout of the element up to date, as getBBox() of an SVG graphics element reads it.
+    SVGGraphicsElementGetBBox,
+    /// Brings the layout of the element up to date, as getScreenCTM() of an SVG graphics element reads it.
+    SVGGraphicsElementGetScreenCTM,
+    /// Brings the layout of the element up to date, as getCTM() of an SVG graphics element reads it.
+    SVGGraphicsElementGetCTM,
+}
+
+/// What C++ answers for a [`GeometryRead`]: the facts of the element's document after it brought layout up to date.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GeometryReadFacts {
+    /// Whether the document is the active document of its navigable.
+    pub is_active: bool,
+    /// Whether the document has the committed box of its viewport.
+    pub is_rendered: bool,
+    /// For [`GeometryRead::IsPotentiallyScrollable`], whether the element is potentially scrollable.
+    pub is_potentially_scrollable: bool,
+    /// The device pixels per CSS pixel of the document's page.
+    pub device_pixels_per_css_pixel: f64,
+    /// The viewport of the document's navigable, as raw CSS pixels: where it is scrolled to and its size, or zero
+    /// without a navigable.
+    pub viewport_x: i32,
+    pub viewport_y: i32,
+    pub viewport_width: i32,
+    pub viewport_height: i32,
+    /// The index of the slot of the box whose committed size or rect answers the read, or the invalid index where
+    /// layout was brought up to date instead.
+    pub committed_box: u32,
+    /// For [`GeometryRead::ClientRects`], the scroll offset of the viewport, as raw CSS pixels, that the committed rect
+    /// of the box is to be moved back by.
+    pub committed_rect_scroll_offset_x: i32,
+    pub committed_rect_scroll_offset_y: i32,
+    /// Whether the document has a navigable.
+    pub has_navigable: bool,
+    /// Whether the document has the box of its layout root.
+    pub has_layout_root: bool,
+}
+
+/// Has C++ bring layout up to date for `read` of the geometry of `element`, and answers the facts of its document.
+///
+/// Can allocate and run layout. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn prepare_geometry_read(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    read: GeometryRead,
+) -> GeometryReadFacts {
+    let mut facts = GeometryReadFacts::default();
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.prepare_geometry_read)(element, read, &mut facts) };
+    facts
+}
+
+/// What scrolling an element asks C++ to do or answer, see [`scroll_step`].
+/// https://drafts.csswg.org/cssom-view/#element-scrolling-members
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollStep {
+    /// Resolves the promise.
+    ResolvePromise,
+    /// Invokes scroll() on the window of the element's document with x and y as arguments, and resolves the promise,
+    /// if any, with the promise that returns.
+    ScrollWindow,
+    /// Performs a scroll of the element to the position, with the behavior, where its document has a navigable, and
+    /// resolves the promise, if any, with the promise that returns, or else resolves it.
+    ScrollElement,
+    /// Whether the element's own scroll offset is zero and, once style is up to date, its computed scroll snap
+    /// strictness is none.
+    IsUnscrolledAndDoesNotSnap,
+}
+
+/// The arguments of a [`ScrollStep`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScrollStepArguments {
+    /// For [`ScrollStep::ScrollWindow`], the arguments of scroll().
+    pub x: f64,
+    pub y: f64,
+    /// For [`ScrollStep::ScrollElement`], the position to scroll to, as raw CSS pixels.
+    pub position_x: i32,
+    pub position_y: i32,
+    /// For [`ScrollStep::ScrollElement`], the Bindings::ScrollBehavior of the scroll.
+    pub behavior: u8,
+    /// The displacement of a scrollBy() call that the scroll is, as raw CSS pixels, where it is one.
+    pub has_relative_displacement: bool,
+    pub relative_displacement_x: i32,
+    pub relative_displacement_y: i32,
+}
+
+/// Has C++ do `step` of scrolling `element`, with `promise`, a WebIDL::Promise, or null. Can allocate and run layout.
+/// Can run script where `promise` is not null: resolving it with the promise of the scroll reads the `then` of that
+/// promise. The events of a scroll fire later.
+#[inline]
+pub(crate) fn scroll_step(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    step: ScrollStep,
+    arguments: &ScrollStepArguments,
+    promise: *mut c_void,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element and a live promise or null.
+    unsafe { (hooks(main_thread).element_steps.scroll_step)(element, step, arguments, promise) }
+}
+
 /// What the HTML fragment serialization algorithm asks C++ about a node, see [`html_serialization_step`].
 /// https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
 #[repr(u8)]
@@ -4304,4 +4688,56 @@ pub enum DirectionalityStep {
 pub(crate) fn directionality_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: DirectionalityStep) -> u8 {
     // SAFETY: The callback is called on the main thread with a live node.
     unsafe { (hooks(main_thread).element_steps.directionality_step)(node, step) }
+}
+
+/// Inserts `data` at `offset` into the data of the CharacterData node `node`, as insertData() does, and records the
+/// change in the editing history. The offset must be at most the length of the node.
+///
+/// Allocates. Runs no script.
+#[inline]
+pub(crate) fn editing_insert_data(main_thread: &mut MainThread<'_>, node: NodeRef, offset: usize, data: &[u16]) {
+    // SAFETY: The callback is called on the main thread with a live node, and C++ copies the data during the call.
+    unsafe { (hooks(main_thread).editing.insert_data)(node, offset, data.as_ptr(), data.len()) }
+}
+
+/// Deletes `count` code units at `offset` from the data of the CharacterData node `node`, as deleteData() does, and
+/// records the change in the editing history. The offset must be at most the length of the node.
+///
+/// Allocates. Runs no script.
+#[inline]
+pub(crate) fn editing_delete_data(main_thread: &mut MainThread<'_>, node: NodeRef, offset: usize, count: usize) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).editing.delete_data)(node, offset, count) }
+}
+
+/// Removes `node`, which must have a parent, from its parent, and records the change in the editing history.
+///
+/// Allocates. Runs no script.
+#[inline]
+pub(crate) fn editing_remove_node(main_thread: &mut MainThread<'_>, node: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).editing.remove_node)(node) }
+}
+
+/// The units into which a text node's cached segmenter splits its data.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSegmenterGranularity {
+    Grapheme,
+    Word,
+}
+
+/// The Unicode::Segmenter of `granularity` that the CharacterData node `text` keeps of its data, which it makes the
+/// first time it is asked for, see DOM::CharacterData::grapheme_segmenter(). The node segments its new data with it
+/// whenever its data changes, and keeps it until it dies.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn cached_text_segmenter(
+    main_thread: &mut MainThread<'_>,
+    text: NodeRef,
+    granularity: TextSegmenterGranularity,
+) -> NonNull<c_void> {
+    // SAFETY: The callback is called on the main thread with a live CharacterData node.
+    unsafe { (hooks(main_thread).element_steps.cached_text_segmenter)(text, granularity) }
 }

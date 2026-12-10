@@ -24,7 +24,6 @@
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Editing/SpellCheckController.h>
 #include <LibWeb/Editing/WritingSuggestionController.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -38,7 +37,6 @@
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Selection/CaretNavigation.h>
 #include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWebCommon/Infra/Strings.h>
 
@@ -153,7 +151,7 @@ bool FormAssociatedElement::show_validation_message()
     auto& anchor = validation_anchor ? *validation_anchor : element;
     if (!anchor.check_visibility({}))
         return false;
-    run_focusing_steps(&anchor);
+    DOM::RustFFI::rust_html_run_focusing_steps(&anchor, nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
     // A focus handler can hide the anchor. Keep the focus decision, and omit the prompt for the hidden field.
     if (!anchor.check_visibility({}))
         return true;
@@ -170,7 +168,8 @@ bool FormAssociatedElement::show_validation_message()
     auto message = Utf16String::adopt_raw(DOM::RustFFI::rust_html_validation_message_to_show(&element));
     if (message.is_empty())
         return false;
-    auto rect = anchor.get_bounding_client_rect();
+    CSSPixelRect rect;
+    DOM::RustFFI::rust_dom_element_bounding_client_rect(&anchor, &rect);
     auto position = navigable->to_page_position(CSSPixelPoint { rect.left(), rect.bottom() });
     document.page().client().page_did_show_validation_message(navigable->local_root()->id(), position, move(message));
     return true;
@@ -788,7 +787,7 @@ void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, Collaps
     // NB: Moving the cursor by a page scrolls the text control by the same page, so the cursor keeps its place in the
     //     view. Extending the selection by a page only reveals its end, as any selection change does.
     if (collapse == CollapseSelection::Yes)
-        element.set_scroll_top(element.scroll_top() + (forward ? distance : -distance));
+        DOM::RustFFI::rust_dom_element_set_scroll_position(&element, DOM::RustFFI::LayoutMetric::ScrollTop, DOM::RustFFI::rust_dom_element_layout_metric(&element, DOM::RustFFI::LayoutMetric::ScrollTop) + (forward ? distance : -distance));
 
     move_cursor_on_lines(forward ? Layout::RustFFI::FfiTextCaretMovement::NextPage : Layout::RustFFI::FfiTextCaretMovement::PreviousPage, collapse, distance);
 }
@@ -796,6 +795,18 @@ void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, Collaps
 void FormAssociatedTextControlElement::move_cursor_to_physical_line_boundary(bool left, CollapseSelection collapse)
 {
     move_cursor_on_lines(left ? Layout::RustFFI::FfiTextCaretMovement::LineLeft : Layout::RustFFI::FfiTextCaretMovement::LineRight, collapse);
+}
+
+// One grapheme step in the text. At a soft wrap, the offset has a caret position at the end of the earlier line and at
+// the start of the next, and a step visits both.
+static Optional<DOM::RustFFI::CaretLocation> location_after_character_step(DOM::Text& text, size_t offset, TextAffinity affinity, DOM::RustFFI::SelectionDirection direction)
+{
+    auto& document = text.document();
+    Layout::ForcedReadScope read { document };
+    DOM::RustFFI::CaretLocation location {};
+    if (!DOM::RustFFI::rust_selection_location_after_character_step(&document, document.layout_node_arena().host(), read, &text, offset, affinity == TextAffinity::Downstream, direction, &location))
+        return {};
+    return location;
 }
 
 void FormAssociatedTextControlElement::increment_cursor_position_offset(CollapseSelection collapse)
@@ -808,8 +819,8 @@ void FormAssociatedTextControlElement::increment_cursor_position_offset(Collapse
         collapse_selection_to_offset(max(m_text_control_core.selection_start, m_text_control_core.selection_end));
     }
     // Otherwise, move forward if possible
-    else if (auto new_position = Selection::location_after_character_step(*text_node, m_text_control_core.selection_end, selection_end_affinity(), Selection::SelectionDirection::Forward); new_position.has_value()) {
-        move_selection_end_to(new_position->offset, new_position->affinity, collapse);
+    else if (auto new_position = location_after_character_step(*text_node, m_text_control_core.selection_end, selection_end_affinity(), DOM::RustFFI::SelectionDirection::Forward); new_position.has_value()) {
+        move_selection_end_to(new_position->offset, new_position->downstream ? TextAffinity::Downstream : TextAffinity::Upstream, collapse);
     }
     selection_was_changed(SelectionSource::UI);
 }
@@ -824,8 +835,8 @@ void FormAssociatedTextControlElement::decrement_cursor_position_offset(Collapse
         collapse_selection_to_offset(min(m_text_control_core.selection_start, m_text_control_core.selection_end));
     }
     // Otherwise, move backward if possible
-    else if (auto new_position = Selection::location_after_character_step(*text_node, m_text_control_core.selection_end, selection_end_affinity(), Selection::SelectionDirection::Backward); new_position.has_value()) {
-        move_selection_end_to(new_position->offset, new_position->affinity, collapse);
+    else if (auto new_position = location_after_character_step(*text_node, m_text_control_core.selection_end, selection_end_affinity(), DOM::RustFFI::SelectionDirection::Backward); new_position.has_value()) {
+        move_selection_end_to(new_position->offset, new_position->downstream ? TextAffinity::Downstream : TextAffinity::Upstream, collapse);
     }
     selection_was_changed(SelectionSource::UI);
 }

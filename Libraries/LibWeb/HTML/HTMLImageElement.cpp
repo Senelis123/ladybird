@@ -10,7 +10,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/Weak.h>
 #include <LibGfx/Bitmap.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Parser/Parser.h>
@@ -29,7 +28,6 @@
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Response.h>
-#include <LibWeb/HTML/BitmapDecodedImageData.h>
 #include <LibWeb/HTML/CORSSettingAttribute.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
@@ -62,15 +60,27 @@ namespace Web::HTML {
 static_assert(sizeof(HTMLImageElement) == 416);
 #endif
 
-// NB: The steps of an image that finished loading run as a task of their own, in the order the images finished. An image
-//     can finish loading in a document that is not fully active, where a task of the document would never run. The steps
-//     run even if the document goes away first, as they end what delays a load event and may belong to another document
-//     by then.
+extern "C" {
+void web_rust_html_image_element_settle_decode(GC::Cell* waiter, bool resumed);
+void web_html_image_element_when_fully_active(HTMLImageElement&, GC::Cell*, void (*steps)(void*));
+void web_html_image_element_queue_microtask(HTMLImageElement&, GC::Cell*, void (*steps)(void*));
+void web_html_image_element_queue_task(DOM::Document*, GC::Cell*, void (*steps)(void*));
+void web_html_image_element_fetch(HTMLImageElement&, SharedResourceRequest&, FlatPtr selected_source, u8 flags, bool for_environment);
+void web_html_image_element_defer_fetch(HTMLImageElement&, DOM::Document&, SharedResourceRequest&, FlatPtr selected_source, u8 flags, GC::Cell*, bool (*resume)(void*));
+}
+
 static void queue_image_task(GC::Ptr<DOM::Document const> document, GC::Ref<GC::Function<void()>> steps)
 {
     if (document && !document->is_fully_active() && !document->is_decoded_svg())
         document = nullptr;
     main_thread_event_loop().task_queue().add(Task::create(Task::Source::DOMManipulation, document, steps, Task::Priority::Normal, steps));
+}
+
+static GC::Ref<GC::Function<void()>> steps_with_cell(GC::Cell& cell, void (*steps)(void*))
+{
+    return GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { cell }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
+    });
 }
 
 void HTMLImageElement::set_needs_layout_update_or_repaint_after_image_data_change()
@@ -257,6 +267,12 @@ void HTMLImageElement::inserted()
     //          picture is inserted somewhere else.
     if (is<HTMLPictureElement>(parent()) && !exchange(m_is_child_of_picture, true))
         update_the_image_data();
+
+    // AD-HOC: Paint timing only records an image that finished loading while it was in a document, so one that loaded
+    //         while it was not is recorded once it is inserted into one. Other engines note an image's load once it
+    //         is first painted, so its load time is no earlier than its insertion.
+    if (is<DOM::Document>(root()) && current_request_state() == DOM::RustFFI::IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE)
+        PaintTiming::process_an_image_that_finished_loading(*this, PaintTiming::image_request_info(current_src(), decoded_image_data()));
 }
 
 static ReferrerPolicy::ReferrerPolicy referrer_policy_attribute_state(Optional<Utf16String> const& value)
@@ -623,142 +639,6 @@ Utf16String HTMLImageElement::current_src() const
     return Utf16String::adopt_raw(DOM::RustFFI::rust_html_image_current_src(&m_image_core));
 }
 
-// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
-void HTMLImageElement::decode(GC::Ref<WebIDL::Promise> promise) const
-{
-    // 1. Let promise be a new promise.
-
-    // 2. Queue a microtask to perform the following steps:
-    queue_a_microtask(&document(), GC::create_function(GC::Heap::the(), GC::captures(*this, promise), [](auto& self, auto& promise) {
-        // 1. Let global be this's relevant global object.
-        // NB: queue_global_task() takes the relevant settings object of global.
-        auto& global_settings_object = relevant_settings_object(self);
-
-        auto reject_promise = GC::create_function(GC::Heap::the(), GC::captures(self, promise), [](auto& self, auto& promise, Utf16String const& message) {
-            auto exception = WebIDL::EncodingError::create(message);
-            HTML::TemporaryExecutionContext context(self.document().relevant_settings_object());
-            WebIDL::reject_promise(promise, exception);
-        });
-
-        auto queue_reject_task = GC::create_function(GC::Heap::the(), GC::captures(reject_promise, global_settings_object), [](auto& reject_promise, auto& global_settings_object, Utf16String const& message) {
-            queue_global_task(Task::Source::DOMManipulation, global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(reject_promise, message), [](auto& reject_promise, auto& message) {
-                reject_promise->function()(message);
-            }));
-        });
-
-        auto queue_resolve_task = GC::create_function(GC::Heap::the(), GC::captures(self, promise, global_settings_object), [](auto& self, auto& promise, auto& global_settings_object) {
-            queue_global_task(Task::Source::DOMManipulation, global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(self, promise), [](auto& self, auto& promise) {
-                HTML::TemporaryExecutionContext context(self.document().relevant_settings_object());
-                WebIDL::resolve_promise(promise);
-            }));
-        });
-
-        // 2. If any of the following are true:
-        //    - this's node document is not fully active;
-        if (!self.document().is_fully_active()) {
-            // then reject promise with an "EncodingError" DOMException.
-            reject_promise->function()("Node document not fully active"_utf16);
-            return;
-        }
-
-        //    - or this's current request's state is broken,
-        auto const& current_request = self.current_request();
-        if (current_request.state == DOM::RustFFI::IMAGE_REQUEST_STATE_BROKEN) {
-            // then reject promise with an "EncodingError" DOMException.
-            reject_promise->function()("Current request state is broken"_utf16);
-            return;
-        }
-
-        // NB: The serial of a request tells it apart from the requests the img element has after it.
-        u32 expected_request = current_request.serial;
-        auto weak_this = GC::Weak<HTMLImageElement> { self };
-
-        // 3. Otherwise, in parallel wait for one of the following cases to occur, and perform the corresponding actions:
-        if (current_request.state == DOM::RustFFI::IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE) {
-            queue_resolve_task->function()();
-            return;
-        }
-
-        if (!current_request.shared_resource_request) {
-            queue_reject_task->function()("Current request changed or was mutated"_utf16);
-            return;
-        }
-
-        auto wait_for_fetch = GC::create_function(GC::Heap::the(), GC::captures(weak_this, expected_request, queue_resolve_task, queue_reject_task), [](auto& weak_this, auto& expected_request, auto& queue_resolve_task, auto& queue_reject_task) {
-            // NB: A deferred lazy image runs this when it resumes, or when a newer update of its image data retires the
-            //     deferred continuation, after which the current request may already have changed.
-            if (!weak_this || weak_this->current_request().serial != expected_request) {
-                queue_reject_task->function()("Current request changed or was mutated"_utf16);
-                return;
-            }
-            (void)weak_this->current_shared_resource_request()->add_removable_callbacks(
-                // AD-HOC: Queue a task to preserve ordering relative to update_the_image_data's step 16, which is queued the
-                //         same way. Otherwise decode() can resolve before the current request transitions to
-                //         CompletelyAvailable, leaving the image dimensions at zero when callers inspect them.
-                GC::create_function(GC::Heap::the(), GC::captures(weak_this, expected_request, queue_resolve_task, queue_reject_task), [](auto& weak_this, auto& expected_request, auto& queue_resolve_task, auto& queue_reject_task) {
-                    queue_image_task(weak_this ? &weak_this->document() : nullptr, GC::create_function(GC::Heap::the(), GC::captures(weak_this, expected_request, queue_resolve_task, queue_reject_task), [](auto& weak_this, auto& expected_request, auto& queue_resolve_task, auto& queue_reject_task) {
-                        if (!weak_this) {
-                            queue_reject_task->function()("Image element no longer available"_utf16);
-                            return;
-                        }
-                        auto& image = *weak_this;
-
-                        if (!image.document().is_fully_active()) {
-                            queue_reject_task->function()("Node document not fully active"_utf16);
-                            return;
-                        }
-                        if (image.current_request().serial != expected_request) {
-                            queue_reject_task->function()("Current request changed or was mutated"_utf16);
-                            return;
-                        }
-                        if (image.current_request().state == DOM::RustFFI::IMAGE_REQUEST_STATE_BROKEN) {
-                            queue_reject_task->function()("Current request state is broken"_utf16);
-                            return;
-                        }
-                        queue_resolve_task->function()();
-                    }));
-                }),
-                GC::create_function(GC::Heap::the(), GC::captures(weak_this, expected_request, queue_reject_task), [](auto& weak_this, auto& expected_request, auto& queue_reject_task) {
-                    if (!weak_this) {
-                        queue_reject_task->function()("Image element no longer available"_utf16);
-                        return;
-                    }
-                    auto& image = *weak_this;
-
-                    if (!image.document().is_fully_active()) {
-                        queue_reject_task->function()("Node document not fully active"_utf16);
-                        return;
-                    }
-
-                    if (image.current_request().serial != expected_request) {
-                        queue_reject_task->function()("Current request changed or was mutated"_utf16);
-                        return;
-                    }
-                    queue_reject_task->function()("Current request state is broken"_utf16);
-                }),
-                {}, SharedResourceRequest::DelaysLoadEvent::No);
-        });
-
-        // NB: A deferred lazy image only adds its own callbacks to the shared request once it resumes. Waiting on the
-        //     request before then could resolve the promise when another image completes the same fetch, while this
-        //     image's request is still unavailable.
-        if (self.has_lazy_load_resumption_steps()) {
-            const_cast<HTMLImageElement&>(self).m_decodes_waiting_for_lazy_load.append(GC::create_function(GC::Heap::the(), GC::captures(wait_for_fetch, queue_reject_task), [](auto& wait_for_fetch, auto& queue_reject_task, LazyLoadOutcome outcome) {
-                if (outcome == LazyLoadOutcome::Superseded) {
-                    queue_reject_task->function()("Current request changed or was mutated"_utf16);
-                    return;
-                }
-                wait_for_fetch->function()();
-            }));
-            return;
-        }
-
-        wait_for_fetch->function()();
-    }));
-
-    // 3. Return promise.
-}
-
 // https://html.spec.whatwg.org/multipage/image-maps.html#image-map-processing-model
 GC::Ptr<HTMLImageElement> HTMLImageElement::first_associated_with_area(HTMLElement const& area, Function<bool(HTMLImageElement&)> const& predicate)
 {
@@ -806,36 +686,6 @@ GC::Ptr<HTMLMapElement> HTMLImageElement::associated_map_element()
     return m_cached_associated_map_element;
 }
 
-Optional<ARIA::Role> HTMLImageElement::default_role() const
-{
-    // https://www.w3.org/TR/html-aria/#el-img
-    // https://www.w3.org/TR/html-aria/#el-img-no-alt
-    // https://w3c.github.io/aria/#image
-    // NOTE: The "image" role value is a synonym for the older "img" role value; however, the el-img test in
-    //       https://wpt.fyi/results/html-aam/roles.html expects the value to be "image" (not "img").
-    // NB: Only an alt attribute that is present and empty makes an img decorative. A missing alt is not a
-    //     declaration that the image says nothing.
-    if (!has_attribute(AttributeNames::alt) || !alt().is_empty())
-        return ARIA::Role::image;
-    // https://www.w3.org/TR/html-aam/#el-img-empty-alt
-    // An img whose alt is empty is decorative, and its implicit role none keeps it out of the accessibility tree. But
-    // an accessible name from another naming mechanism restores the image role — and that's aria-label or
-    // aria-labelledby: a title doesn't override an empty alt, and an empty or whitespace-only aria-label names
-    // nothing (the el-img-empty-alt-* tests in https://wpt.fyi/results/html-aam/roles-contextual.html). The
-    // aria-labelledby check is the one the name computation makes, so the role comes back exactly when a name would.
-    // WebKit does the same (hasARIAAccNameAttribute() in AccessibilityRenderObject::computeIsIgnored()); Blink
-    // (AXNodeObject::ShouldIncludeBasedOnSemantics()) and Gecko (nsAccessibilityService::ShouldCreateImgAccessible())
-    // keep the img for any ARIA attribute, an empty one included, and fail the empty and whitespace-only tests.
-    if (auto label = aria_label(); label.has_value() && !label->utf16_view().is_ascii_whitespace())
-        return ARIA::Role::image;
-    if (auto labelled_by = aria_labelled_by(); labelled_by.has_value() && DOM::Node::first_valid_id(*labelled_by, document()).has_value())
-        return ARIA::Role::image;
-    // https://www.w3.org/TR/html-aria/#el-img-empty-alt
-    // NOTE: The "none" role value is a synonym for the older "presentation" role value; however, the el-img-alt-no-value
-    //       test in https://wpt.fyi/results/html-aam/roles.html expects the value to be "none" (not "presentation").
-    return ARIA::Role::none;
-}
-
 // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
 void HTMLImageElement::update_the_image_data(bool restart_animations, bool maybe_omit_events)
 {
@@ -856,42 +706,69 @@ void HTMLImageElement::settle_decodes_waiting_for_lazy_load(LazyLoadOutcome outc
 {
     GC::RootVector decodes { move(m_decodes_waiting_for_lazy_load) };
     for (auto& decode : decodes)
-        decode->function()(outcome);
+        web_rust_html_image_element_settle_decode(decode.ptr(), outcome == LazyLoadOutcome::Resumed);
 }
 
-// NB: The function continues at `continuation` with what `state` holds, which it keeps alive until then.
-GC::Ref<GC::Function<void()>> HTMLImageElement::continuation(DOM::RustFFI::ImageContinuation continuation, DOM::RustFFI::ImageContinuationState const& state)
+void web_html_image_element_decode_facts(HTMLImageElement const& image, ImageDecodeFacts* out_facts)
 {
-    auto string = [](FlatPtr raw) { return raw ? Utf16String::from_raw(raw) : Utf16String {}; };
-    return GC::create_function(GC::Heap::the(),
-        GC::captures(*this, continuation, state.image_request, GC::Ptr { static_cast<SharedResourceRequest*>(state.shared_resource_request) }, static_cast<DOM::Document*>(state.document), string(state.url), string(state.previous_url), string(state.selected_source), state.update_the_image_data_count, state.flags, state.cors_setting),
-        [](auto& self, auto& continuation, auto& image_request, auto& shared_resource_request, auto& document, auto& url, auto& previous_url, auto& selected_source, auto& count, auto& flags, auto& cors_setting) {
-            DOM::RustFFI::ImageContinuationState state { image_request, shared_resource_request.ptr(), static_cast<DOM::Document*>(document), url.raw_identity(), previous_url.raw_identity(), selected_source.raw_identity(), count, flags, cors_setting };
-            (void)DOM::RustFFI::rust_html_image_continue(&self, &self.m_image_core, continuation, &state);
-        });
+    auto const& current_request = image.current_request();
+    *out_facts = {
+        .shared_resource_request = static_cast<SharedResourceRequest*>(current_request.shared_resource_request),
+        .node_document_is_fully_active = image.document().is_fully_active(),
+        .has_lazy_load_resumption_steps = image.has_lazy_load_resumption_steps(),
+        .state = current_request.state,
+        .serial = current_request.serial,
+    };
 }
 
-// NB: Answers the id that removes the callbacks from the shared resource request, or 0 where they already ran.
-u64 HTMLImageElement::await_the_fetch(DOM::RustFFI::ImageContinuationState const& state)
+void web_html_image_element_wait_for_lazy_load(HTMLImageElement& image, GC::Cell* waiter)
 {
-    using enum DOM::RustFFI::ImageContinuation;
-    auto& shared_resource_request = *static_cast<SharedResourceRequest*>(state.shared_resource_request);
-    return shared_resource_request.add_removable_callbacks(continuation(FetchFinished, state), continuation(FetchFailed, state), GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) { self.m_load_event_delayer.clear(); }), state.flags & DOM::RustFFI::IMAGE_CONTINUATION_DELAYS_LOAD_EVENT ? SharedResourceRequest::DelaysLoadEvent::Yes : SharedResourceRequest::DelaysLoadEvent::No).value_or(0);
+    image.m_decodes_waiting_for_lazy_load.append(*waiter);
 }
 
-static void fetch_image(DOM::RustFFI::ImageContinuationState const& state, NonnullRefPtr<Fetch::Infrastructure::Request> request)
+void web_html_image_element_when_fully_active(HTMLImageElement& image, GC::Cell* cell, void (*steps)(void*))
 {
-    auto& shared_resource_request = *static_cast<SharedResourceRequest*>(state.shared_resource_request);
+    image.m_document_observer->set_document_became_active(steps_with_cell(*cell, steps));
+}
+
+void web_html_image_element_queue_microtask(HTMLImageElement& image, GC::Cell* cell, void (*steps)(void*))
+{
+    queue_a_microtask(&image.document(), steps_with_cell(*cell, steps));
+}
+
+void web_html_image_element_queue_task(DOM::Document* document, GC::Cell* cell, void (*steps)(void*))
+{
+    queue_image_task(document, steps_with_cell(*cell, steps));
+}
+
+void web_html_image_element_fetch(HTMLImageElement& image, SharedResourceRequest& shared_resource_request, FlatPtr selected_source, u8 flags, bool for_environment)
+{
     if (shared_resource_request.needs_fetching())
-        shared_resource_request.fetch_resource(request);
+        shared_resource_request.fetch_resource(image.create_image_fetch_request(Utf16String::from_raw(selected_source), flags, for_environment));
+}
+
+void web_html_image_element_defer_fetch(HTMLImageElement& image, DOM::Document& observing_document, SharedResourceRequest& shared_resource_request, FlatPtr selected_source, u8 flags, GC::Cell* cell, bool (*resume)(void*))
+{
+    auto request = image.create_image_fetch_request(Utf16String::from_raw(selected_source), flags, false);
+    image.set_lazy_load_resumption_steps(GC::create_function(GC::Heap::the(),
+        GC::captures(image, request, GC::Ref { observing_document }, GC::Ref { shared_resource_request }, GC::Ref { *cell }, resume),
+        [](auto& self, auto& request, auto& observing_document, auto& shared_resource_request, auto& cell, auto& resume) {
+            // NB: Unobserve in the document which registered the image, including after adoption.
+            observing_document->stop_intersection_observing_a_lazy_loading_element(self);
+            auto resumes = resume(cell.ptr());
+            if (resumes && shared_resource_request->needs_fetching())
+                shared_resource_request->fetch_resource(request);
+            self.settle_decodes_waiting_for_lazy_load(resumes ? HTMLImageElement::LazyLoadOutcome::Resumed : HTMLImageElement::LazyLoadOutcome::Superseded);
+        }));
+    image.document().start_intersection_observing_a_lazy_loading_element(image);
 }
 
 // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
 // https://html.spec.whatwg.org/multipage/images.html#img-environment-changes
-NonnullRefPtr<Fetch::Infrastructure::Request> HTMLImageElement::create_image_fetch_request(DOM::RustFFI::ImageContinuation continuation, DOM::RustFFI::ImageContinuationState const& state)
+NonnullRefPtr<Fetch::Infrastructure::Request> HTMLImageElement::create_image_fetch_request(Utf16String const& selected_source, u8 flags, bool for_environment)
 {
     // AD-HOC: create_potential_CORS_request expects a url, but the following step passes a URL string.
-    auto url_record = document().encoding_parse_url(Utf16String::from_raw(state.selected_source));
+    auto url_record = document().encoding_parse_url(selected_source);
     VERIFY(url_record.has_value());
 
     // Let request be the result of creating a potential-CORS request given urlString, "image", and the current state of
@@ -905,7 +782,7 @@ NonnullRefPtr<Fetch::Infrastructure::Request> HTMLImageElement::create_image_fet
     request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::IMG);
 
     // If element uses srcset or picture, set request's initiator to "imageset".
-    if (state.flags & DOM::RustFFI::IMAGE_CONTINUATION_INITIATOR_IS_IMAGESET)
+    if (flags & DOM::RustFFI::IMAGE_CONTINUATION_INITIATOR_IS_IMAGESET)
         request->set_initiator(Fetch::Infrastructure::Request::Initiator::ImageSet);
 
     // Set request's referrer policy to the current state of element's referrerpolicy attribute.
@@ -913,74 +790,9 @@ NonnullRefPtr<Fetch::Infrastructure::Request> HTMLImageElement::create_image_fet
 
     // Set request's priority to the current state of element's fetchpriority attribute.
     // FIXME: "React to changes in the environment" does not set the priority yet.
-    if (continuation != DOM::RustFFI::ImageContinuation::FetchTheImageForEnvironment)
+    if (!for_environment)
         request->set_priority(Fetch::Infrastructure::request_priority_from_string(attribute(HTML::AttributeNames::fetchpriority).value_or({})).value_or(Fetch::Infrastructure::Request::Priority::Auto));
     return request;
-}
-
-u64 HTMLImageElement::rust_queue_image_continuation(DOM::Node* node, DOM::RustFFI::ImageContinuation continuation, DOM::RustFFI::ImageContinuationState const* state)
-{
-    using enum DOM::RustFFI::ImageContinuation;
-    auto& image = as<HTMLImageElement>(*node);
-    switch (continuation) {
-    case UpdateTheImageDataWhenFullyActive:
-        image.m_document_observer->set_document_became_active(GC::create_function(GC::Heap::the(), GC::captures(image, image.continuation(continuation, *state)), [](auto& self, auto& steps) {
-            queue_a_microtask(&self.document(), steps);
-        }));
-        return 0;
-    case RestOfUpdateTheImageData:
-        queue_a_microtask(&image.document(), image.continuation(continuation, *state));
-        return 0;
-    case AvailableImageTask:
-    case NoSelectedSourceTask:
-    case InvalidSelectedSourceTask:
-    case RestartTheAnimationTask:
-    case EnvironmentImageTask:
-        image.queue_an_element_task(HTML::Task::Source::DOMManipulation, image.continuation(continuation, *state));
-        return 0;
-    case FetchSucceeded:
-    case EnvironmentFetchSucceeded:
-        queue_image_task(image.document(), image.continuation(continuation, *state));
-        return 0;
-    case AwaitTheFetch:
-        return image.await_the_fetch(*state);
-    case FetchTheImage: {
-        auto request = image.create_image_fetch_request(continuation, *state);
-        auto id = image.await_the_fetch(*state);
-        fetch_image(*state, request);
-        return id;
-    }
-    case DeferFetchingTheImage:
-        image.set_lazy_load_resumption_steps(GC::create_function(GC::Heap::the(),
-            GC::captures(image, image.create_image_fetch_request(continuation, *state), state->image_request, GC::Ptr { static_cast<SharedResourceRequest*>(state->shared_resource_request) }, static_cast<DOM::Document*>(state->document), Utf16String::from_raw(state->url), Utf16String::from_raw(state->previous_url), state->update_the_image_data_count, state->flags, state->cors_setting),
-            [](auto& self, auto& request, auto& image_request, auto& shared_resource_request, auto& observing_document, auto& url, auto& previous_url, auto& count, auto& flags, auto& cors_setting) {
-                // NB: Unobserve in the document which registered the image, including after adoption.
-                observing_document->stop_intersection_observing_a_lazy_loading_element(self);
-                DOM::RustFFI::ImageContinuationState state { image_request, shared_resource_request.ptr(), static_cast<DOM::Document*>(observing_document), url.raw_identity(), previous_url.raw_identity(), 0, count, flags, cors_setting };
-                auto resumes = DOM::RustFFI::rust_html_image_continue(&self, &self.m_image_core, LazyLoadResumption, &state);
-                if (resumes)
-                    fetch_image(state, request);
-                self.settle_decodes_waiting_for_lazy_load(resumes ? LazyLoadOutcome::Resumed : LazyLoadOutcome::Superseded);
-            }));
-        image.document().start_intersection_observing_a_lazy_loading_element(image);
-        return 0;
-    case FetchTheImageForEnvironment: {
-        auto request = image.create_image_fetch_request(continuation, *state);
-        auto id = static_cast<SharedResourceRequest*>(state->shared_resource_request)->add_removable_callbacks(image.continuation(EnvironmentFetchFinished, *state), GC::create_function(GC::Heap::the(), GC::captures(image, image.continuation(EnvironmentFetchFailedTask, *state)), [](auto& self, auto& steps) {
-                                                                                         self.queue_an_element_task(HTML::Task::Source::DOMManipulation, steps);
-                                                                                     }))
-                      .value_or(0);
-        fetch_image(*state, request);
-        return id;
-    }
-    case FetchFinished:
-    case FetchFailed:
-    case LazyLoadResumption:
-    case EnvironmentFetchFinished:
-    case EnvironmentFetchFailedTask:
-        break;
-    }
-    VERIFY_NOT_REACHED();
 }
 
 size_t HTMLImageElement::rust_image_request_step(DOM::Node* node, DOM::RustFFI::ImageRequestStep step, void* cell, size_t string, double number, DOM::Node* document)
