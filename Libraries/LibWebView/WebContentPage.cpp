@@ -1360,10 +1360,9 @@ void WebContentPage::did_complete_debugger_breakpoint_operation(u64 request_id, 
         view().did_complete_debugger_breakpoint_operation(request_id, move(error));
 }
 
-void WebContentPage::did_take_screenshot(Gfx::ShareableBitmap screenshot)
+void WebContentPage::did_cancel_screenshot(Compositing::ScreenshotRequestId request_id)
 {
-    if (displays_tab())
-        view().did_receive_screenshot({}, screenshot);
+    Application::the().web_content_did_cancel_screenshot(client(), request_id);
 }
 
 void WebContentPage::did_get_internal_page_info(WebView::PageInfoType type, Optional<Core::AnonymousBuffer> info)
@@ -4255,7 +4254,7 @@ void WebContentPage::did_request_prompt(Utf16String message, Utf16String default
         view().on_request_prompt(message, default_);
 }
 
-void WebContentPage::did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Gfx::ShareableBitmap favicon)
+void WebContentPage::did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Gfx::ShareableBitmap favicon, Web::HTML::FaviconChangeCause cause)
 {
     if (!favicon.is_valid()) {
         dbgln("DidChangeFavicon: Received invalid favicon");
@@ -4263,8 +4262,9 @@ void WebContentPage::did_change_favicon(Web::HTML::CrossProcessId document_id, O
     }
 
     if (displays_tab() && hosts_active_document_of(traversable()) && traversable().active_document().id() == document_id) {
-        maybe_record_history_visit_for_current_load(view().url(), history_title(view().title(), view().url()), "favicon change"sv);
-        view().set_favicon({}, *favicon.bitmap(), icon_url);
+        if (cause == Web::HTML::FaviconChangeCause::Page)
+            maybe_record_history_visit_for_current_load(view().url(), history_title(view().title(), view().url()), "favicon change"sv);
+        view().set_favicon({}, *favicon.bitmap(), icon_url, cause);
     }
 }
 

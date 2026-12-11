@@ -22,7 +22,7 @@ use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject,
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::report_an_exception_to_global_object;
 use crate::bindings::promise::create_rejected_promise;
-use crate::bindings::realm_data::is_of_another_world;
+use crate::bindings::realm_data::{is_of_another_world, wrapper_world_of};
 use crate::bindings::world::{
     self, ArgumentValues, BrandedCallContext, CallbackArguments, StoredPromise, StoredValue, ToWorldValue,
 };
@@ -32,6 +32,7 @@ use crate::html::environments::{
     clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
     prepare_to_run_a_callback, prepare_to_run_script, run_in_realm_of_world,
 };
+use crate::html::microtask_queue::verify_script_is_allowed;
 
 unsafe extern "C" {
     /// Whether the origins of the settings objects are same origin-domain.
@@ -225,6 +226,8 @@ impl CallbackType {
                 ak::Utf16String::from_utf8("Cannot run a callback from a window whose document is not fully active"),
             ));
         }
+
+        verify_script_is_allowed(vm);
 
         // Prepare to run script with relevant settings.
         prepare_to_run_script(vm, &relevant_settings);
@@ -627,7 +630,7 @@ impl CallbackFunction {
 /// NB: Script of a wrapper world other than that of the callback gets null, as it must never get an object of another
 ///     world, which would give it the global of that world.
 impl ToJs for CallbackFunction {
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         // The result of converting an IDL callback function type value to a JS value is the callback function object.
         let object = self.callback_object();
         if is_of_another_world(cx.vm(), cx.realm(), object.shape().realm()) {
@@ -924,4 +927,17 @@ pub unsafe extern "C" fn web_bindings_callback_associated_window(callback: *mut 
     let callback = unsafe { CallbackType::from_raw(callback) };
     window_from_global_object(callback.associated_realm().global_object())
         .map_or(core::ptr::null_mut(), |window| window.as_ptr())
+}
+
+/// The Web::Bindings::WrapperWorld of the associated realm of the WebIDL::CallbackType, for C++,
+/// https://webidl.spec.whatwg.org/#dfn-associated-realm
+///
+/// # Safety
+///
+/// `callback` must be a live WebIDL::CallbackType.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_bindings_callback_associated_wrapper_world(callback: *mut c_void) -> *mut c_void {
+    // SAFETY: The caller passes a live callback.
+    let callback = unsafe { CallbackType::from_raw(callback) };
+    wrapper_world_of(Vm::of_this_thread(), callback.associated_realm()).as_ptr()
 }

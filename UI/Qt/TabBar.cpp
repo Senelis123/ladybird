@@ -709,8 +709,9 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     TabDragCancellationFilter() = default;
-    explicit TabDragCancellationFilter(Function<void()> on_cancel)
-        : m_on_cancel(move(on_cancel))
+    TabDragCancellationFilter(QObject& parent, Function<void()> on_cancel)
+        : QObject(&parent)
+        , m_on_cancel(move(on_cancel))
     {
     }
 
@@ -2403,8 +2404,9 @@ void TabBar::drag_tab_loose(Tab& tab, QPixmap card)
 {
     hide_drop_preview();
 
+    QPointer<TabBar> tab_bar = this;
     QPointer<Tab> dragged_tab = &tab;
-    auto* drag = new QDrag(this);
+    auto* drag = new QDrag(QApplication::instance());
     auto* mime_data = new QMimeData;
     mime_data->setData(LADYBIRD_TAB_MIME_TYPE, QByteArray {});
     drag->setMimeData(mime_data);
@@ -2438,6 +2440,17 @@ void TabBar::drag_tab_loose(Tab& tab, QPixmap card)
     auto was_canceled = cancellation_filter.was_canceled();
 
     auto drop_target = s_pending_tab_drop_target;
+
+    // The drag runs an event loop of its own, in which a page can close the window this tab bar is in.
+    if (!tab_bar) {
+        s_active_tab_drag_source = nullptr;
+        s_active_tab_dragged_tab = nullptr;
+        s_pending_tab_drop_target = nullptr;
+        s_pending_tab_drop_index = -1;
+        if (drop_target)
+            drop_target->tab_bar()->clear_drop_preview();
+        return;
+    }
 
     if (auto* source_window = qobject_cast<BrowserWindow*>(window()); source_window && dragged_tab) {
         if (auto current_index = source_window->tab_index(dragged_tab); current_index >= 0) {
@@ -2489,7 +2502,7 @@ void TabBar::start_strip_drag(int index)
 
     m_strip_drag_card->show();
     m_strip_drag_card->raise();
-    m_strip_drag_cancellation_filter = new TabDragCancellationFilter([this] {
+    m_strip_drag_cancellation_filter = new TabDragCancellationFilter(*this, [this] {
         end_strip_drag();
         clear_drop_preview();
     });
@@ -2591,7 +2604,7 @@ void TabBar::drag_tab_in_own_window(Tab& tab)
     QPixmap no_image(1, 1);
     no_image.fill(Qt::transparent);
 
-    auto* drag = new QDrag(dragged_window);
+    auto* drag = new QDrag(QApplication::instance());
     drag->setMimeData(mime_data);
     drag->setPixmap(no_image);
 

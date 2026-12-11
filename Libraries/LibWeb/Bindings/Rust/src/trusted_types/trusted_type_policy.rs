@@ -24,8 +24,9 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, cell_into_abi, create_dictionary_object, wrap};
 use crate::bindings::pending_exception::set_pending_exception;
 use crate::bindings::services::web_bindings_a_require_trusted_types_for_directive_was_made;
-use crate::bindings::world::Variadic;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{BrandedCallContext, StoredValue, Variadic};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::relevant_global_object_of_node_document;
 use crate::html::sanitizer::SetHTMLUnsafeOptions;
 use crate::html::sanitizer_configuration::{
@@ -158,16 +159,16 @@ impl TrustedTypePolicy {
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicy-name
-    pub(crate) fn name(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.name.clone())
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicy-createhtml
     pub(crate) fn create_html(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'_>,
         input: Utf16String,
-        arguments: MarkedVec<'_, Value>,
+        arguments: MarkedVec<'_, StoredValue>,
     ) -> WebIdlResult<Ref<TrustedHTML>> {
         // 1. Returns the result of executing the Create a Trusted Type algorithm, with the following arguments:
         //    policy
@@ -187,9 +188,9 @@ impl TrustedTypePolicy {
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicy-createscript
     pub(crate) fn create_script(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'_>,
         input: Utf16String,
-        arguments: MarkedVec<'_, Value>,
+        arguments: MarkedVec<'_, StoredValue>,
     ) -> WebIdlResult<Ref<TrustedScript>> {
         // 1. Returns the result of executing the Create a Trusted Type algorithm, with the following arguments:
         //    policy
@@ -209,9 +210,9 @@ impl TrustedTypePolicy {
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicy-createscripturl
     pub(crate) fn create_script_url(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'_>,
         input: Utf16String,
-        arguments: MarkedVec<'_, Value>,
+        arguments: MarkedVec<'_, StoredValue>,
     ) -> WebIdlResult<Ref<TrustedScriptURL>> {
         // 1. Returns the result of executing the Create a Trusted Type algorithm, with the following arguments:
         //    policy
@@ -231,9 +232,9 @@ impl TrustedTypePolicy {
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicy-createparseroptions
     pub(crate) fn create_parser_options(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'_>,
         options: SetHTMLUnsafeOptions,
-        arguments: MarkedVec<'_, Value>,
+        arguments: MarkedVec<'_, StoredValue>,
     ) -> WebIdlResult<Ref<TrustedHTMLParserOptions>> {
         let vm = cx.vm();
 
@@ -253,7 +254,7 @@ impl TrustedTypePolicy {
                 self.realm,
                 self.create_parser_options.as_ref(),
                 &options,
-                &arguments.values(),
+                StoredValue::raw_values(&arguments.values()),
                 true,
             )?,
         )?;
@@ -289,13 +290,18 @@ impl TrustedTypePolicy {
         vm: &Vm,
         trusted_type_name: TrustedTypeName,
         value: &Utf16String,
-        arguments: &MarkedVec<'_, Value>,
+        arguments: &MarkedVec<'_, StoredValue>,
     ) -> WebIdlResult<TrustedType> {
         // 1. Let policyValue be the result of executing Get Trusted Type policy value with the same arguments
         // as this algorithm and additionally true as throwIfMissing.
         // 2. If the algorithm threw an error, rethrow the error and abort the following steps.
-        let policy_value =
-            self.get_trusted_type_policy_value(vm, trusted_type_name, value, &arguments.values(), true)?;
+        let policy_value = self.get_trusted_type_policy_value(
+            vm,
+            trusted_type_name,
+            value,
+            StoredValue::raw_values(&arguments.values()),
+            true,
+        )?;
 
         // 3. Let dataString be the result of stringifying policyValue.
         // 4. If policyValue is null or undefined, set dataString to the empty string.
@@ -365,34 +371,35 @@ fn create_a_parser_options_callback_argument(
     let run_scripts_input = dictionary.run_scripts;
 
     // 2. Let argument be the ordered map «[ "runScripts" → runScriptsInput ]».
-    let cx = CallContext::new(vm, realm);
-    let argument = create_dictionary_object(&cx);
-    argument.create_data_property(
-        vm,
-        &PropertyKey::from_utf8("runScripts"),
-        Value::from_bool(run_scripts_input),
-        None,
-        None,
-    )?;
-
-    // 3. Let sanitizerInput be the result of getting a sanitizer from realm and dictionary.
-    // https://w3c.github.io/trusted-types/dist/spec/#get-a-sanitizer-from-dictionary
-    // 1. Let sanitizerInput be dictionary["sanitizer"], defaulting to null.
-    // 2. If sanitizerInput is null, return null.
-    // 4. If sanitizerInput is not null, set argument["sanitizer"] to sanitizerInput.
-    if let Some(sanitizer_input) = &dictionary.sanitizer {
-        let sanitizer = get_a_sanitizer_from_sanitizer_input(vm, sanitizer_input)?;
+    with_call_context(vm, realm, |cx| {
+        let argument = create_dictionary_object(cx);
         argument.create_data_property(
             vm,
-            &PropertyKey::from_utf8("sanitizer"),
-            Value::from_object(wrap(&cx, sanitizer)),
+            &PropertyKey::from_utf8("runScripts"),
+            Value::from_bool(run_scripts_input),
             None,
             None,
         )?;
-    }
 
-    // 5. Return argument.
-    Ok(Value::from_object(argument))
+        // 3. Let sanitizerInput be the result of getting a sanitizer from realm and dictionary.
+        // https://w3c.github.io/trusted-types/dist/spec/#get-a-sanitizer-from-dictionary
+        // 1. Let sanitizerInput be dictionary["sanitizer"], defaulting to null.
+        // 2. If sanitizerInput is null, return null.
+        // 4. If sanitizerInput is not null, set argument["sanitizer"] to sanitizerInput.
+        if let Some(sanitizer_input) = &dictionary.sanitizer {
+            let sanitizer = get_a_sanitizer_from_sanitizer_input(vm, sanitizer_input)?;
+            argument.create_data_property(
+                vm,
+                &PropertyKey::from_utf8("sanitizer"),
+                Value::from_object(wrap(cx, sanitizer)),
+                None,
+                None,
+            )?;
+        }
+
+        // 5. Return argument.
+        Ok(Value::from_object(argument))
+    })
 }
 
 // NB: Converts the return value of a CreateParserOptionsCallback, whose return type is SetHTMLUnsafeOptions?, to an
@@ -675,7 +682,7 @@ pub(crate) fn process_value_with_a_default_policy(
 /// https://w3c.github.io/trusted-types/dist/spec/#get-trusted-type-compliant-string-algorithm
 pub(crate) fn get_trusted_type_compliant_string_for_script(
     this: &DomNode,
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     expected_type: TrustedTypeName,
     input: TrustedTypeOrString,
     sink: &str,

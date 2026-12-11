@@ -42,7 +42,7 @@
 #include <LibWeb/DOM/MutationType.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/NodeList.h>
-#include <LibWeb/Editing/WritingSuggestionController.h>
+#include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Geolocation/GeolocationCoordinates.h>
@@ -284,8 +284,8 @@ void PageClient::set_has_focus(bool has_focus)
         if (has_focus && navigable->is_local_root())
             document->reset_cursor_blink_cycle();
         // A writing suggestion is for the user typing in the window, so leaving the window drops it.
-        if (auto* controller = document->writing_suggestion_controller_if_exists(); controller && !has_focus)
-            controller->dismiss();
+        if (!has_focus)
+            Web::Editing::dismiss_writing_suggestion(*document);
         Web::Painting::request_document_repaint(*document, Web::InvalidateDisplayList::PaintCommands);
     }
 
@@ -1726,9 +1726,9 @@ void PageClient::page_did_request_dismiss_dialog()
     client().async_did_request_dismiss_dialog(m_id);
 }
 
-void PageClient::page_did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> const& icon_url, Gfx::Bitmap const& favicon)
+void PageClient::page_did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> const& icon_url, Gfx::Bitmap const& favicon, Web::HTML::FaviconChangeCause cause)
 {
-    client().async_did_change_favicon(m_id, document_id, icon_url, favicon.to_shareable_bitmap());
+    client().async_did_change_favicon(m_id, document_id, icon_url, favicon.to_shareable_bitmap(), cause);
 }
 
 Optional<Core::SharedVersion> PageClient::page_did_request_document_cookie_version(Core::SharedVersionIndex document_index)
@@ -2748,11 +2748,6 @@ void PageClient::send_dom_mutation(Web::DOM::Node const& target, WebView::Mutati
     schedule_accessibility_tree_update();
 }
 
-void PageClient::page_did_take_screenshot(Gfx::ShareableBitmap const& screenshot)
-{
-    client().async_did_take_screenshot(m_id, screenshot);
-}
-
 WebDriverConnection& PageClient::ensure_webdriver_session()
 {
     if (!m_webdriver)
@@ -2760,11 +2755,11 @@ WebDriverConnection& PageClient::ensure_webdriver_session()
     return *m_webdriver;
 }
 
-void PageClient::run_webdriver_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments)
+void PageClient::run_webdriver_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId> screenshot_request_id)
 {
     if (Web::WebDriver::is_input_state_command(name) && !prepare_webdriver_input_command(command_id, navigable_id, payload))
         return;
-    ensure_webdriver_session().run_command(command_id, navigable_id, name, move(payload), move(arguments));
+    ensure_webdriver_session().run_command(command_id, navigable_id, name, move(payload), move(arguments), screenshot_request_id);
 }
 
 void PageClient::webdriver_did_set_current_browsing_context(u64 command_id, Web::HTML::CrossProcessId navigable_id)
@@ -3160,9 +3155,14 @@ Web::Compositor::CompositorHost const* PageClient::compositor_host() const
     return m_owner.compositor_host();
 }
 
-void PageClient::queue_screenshot_task(Optional<Web::UniqueNodeID> node_id, Web::ScreenshotOrigin origin)
+void PageClient::queue_screenshot_task(Compositing::ScreenshotRequestId request_id, Optional<Web::UniqueNodeID> node_id, Web::ScreenshotOrigin origin)
 {
-    page().queue_screenshot_task(node_id, origin);
+    page().queue_screenshot_task(request_id, node_id, origin);
+}
+
+void PageClient::page_did_cancel_screenshot(Compositing::ScreenshotRequestId request_id)
+{
+    client().async_did_cancel_screenshot(m_id, request_id);
 }
 
 }

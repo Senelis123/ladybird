@@ -208,36 +208,12 @@ set(SOURCES
     DOM/XMLDocument.cpp
     DOMURL/DOMURL.cpp
     Dump.cpp
-    Editing/CommandNames.cpp
-    Editing/Commands.cpp
     Editing/ClipboardSanitizer.cpp
-    Editing/ClipboardSerializer.cpp
-    Editing/EditCommand.cpp
     Editing/EditingHistory.cpp
-    Editing/ExecCommand.cpp
-    Editing/InlineInsertion.cpp
-    Editing/InsertedContent.cpp
-    Editing/InsertedNodes.cpp
-    Editing/ReplacementEndpoints.cpp
-    Editing/InterchangeWhitespace.cpp
     Editing/LegacyFontStyle.cpp
     Editing/Internal/Algorithms.cpp
-    Editing/MutationTrackedRange.cpp
-    Editing/ParagraphIntegration.cpp
-    Editing/ParagraphOperations.cpp
-    Editing/ParagraphTransfer.cpp
-    Editing/ReplacementFragment.cpp
-    Editing/ReplacementRangeCleanup.cpp
     Editing/ReplacementStyleCleanup.cpp
-    Editing/SpellCheckController.cpp
     Editing/TextReplacement.cpp
-    Editing/WritingSuggestionController.cpp
-    Editing/SpellingMarkers.cpp
-    Editing/StyledMarkupAccumulator.cpp
-    Editing/StyledMarkupSelection.cpp
-    Editing/StyledMarkupSerializer.cpp
-    Editing/VisiblePosition.cpp
-    Editing/ReplaceSelection.cpp
     EventTiming/EventTiming.cpp
     Fetch/Fetching/AgentFetching.cpp
     Fetch/Fetching/BodyStreamPullSource.cpp
@@ -331,7 +307,6 @@ set(SOURCES
     HTML/HTMLIFrameElement.cpp
     HTML/HTMLImageElement.cpp
     HTML/HTMLInputElement.cpp
-    HTML/HTMLInputElementDateTimeFields.cpp
     HTML/HTMLInsertion.cpp
     HTML/HTMLLinkElement.cpp
     HTML/HTMLMediaElement.cpp
@@ -342,7 +317,6 @@ set(SOURCES
     HTML/HTMLOrSVGOrMathMLElement.cpp
     HTML/HTMLOrSVGScriptElement.cpp
     HTML/HTMLScriptElement.cpp
-    HTML/HTMLSelectElement.cpp
     HTML/HTMLStyleElement.cpp
     HTML/HTMLTextAreaElement.cpp
     HTML/HTMLTrackElement.cpp
@@ -493,8 +467,6 @@ set(SOURCES
     NavigationTiming/PerformanceNavigationTiming.cpp
     NotificationsAPI/Notification.cpp
     Page/AutoScrollHandler.cpp
-    Page/DragAndDropEventHandler.cpp
-    Page/ElementResizeAction.cpp
     Page/EventHandler.cpp
     Page/MiddleButtonScrollHandler.cpp
     Page/Page.cpp
@@ -532,7 +504,6 @@ set(SOURCES
     ResizeObserver/ResizeObserver.cpp
     ResourceTiming/PerformanceResourceTiming.cpp
     Selection/Selection.cpp
-    Selection/SelectionModifier.cpp
     ServiceWorker/Cache.cpp
     ServiceWorker/EventNames.cpp
     ServiceWorker/HandleFetch.cpp
@@ -777,6 +748,7 @@ sync_rust_crate_ffi_headers(
         HTML/HTMLPreElement.h
         HTML/HTMLProgressElement.h
         HTML/HTMLQuoteElement.h
+        HTML/HTMLSelectElement.h
         HTML/HTMLSelectedContentElement.h
         HTML/HTMLSlotElement.h
         HTML/HTMLSourceElement.h

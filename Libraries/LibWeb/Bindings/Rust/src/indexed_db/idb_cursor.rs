@@ -327,7 +327,7 @@ impl IDBCursor {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-source
-    pub(crate) fn source(&self, _: &mut CallContext) -> WebIdlResult<IDBObjectStoreOrIDBIndex> {
+    pub(crate) fn source(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<IDBObjectStoreOrIDBIndex> {
         // The source getter steps are to return this’s source handle.
         Ok(match self.source_handle {
             CursorSourceHandle::ObjectStore(object_store) => IDBObjectStoreOrIDBIndex::IDBObjectStore(object_store),
@@ -336,13 +336,13 @@ impl IDBCursor {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-direction
-    pub(crate) fn direction(&self, _: &mut CallContext) -> WebIdlResult<IDBCursorDirection> {
+    pub(crate) fn direction(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<IDBCursorDirection> {
         // The direction getter steps are to return this’s direction.
         Ok(self.direction)
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-request
-    pub(crate) fn request(&self, _: &mut CallContext) -> WebIdlResult<Ref<IDBRequest>> {
+    pub(crate) fn request(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<IDBRequest>> {
         // The request getter steps are to return this’s request.
         Ok(self.request.get().expect("a cursor has a request once it is returned"))
     }
@@ -534,7 +534,7 @@ impl IDBCursor {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-advance
-    pub(crate) fn advance(&self, cx: &mut CallContext, count: u32) -> WebIdlResult<()> {
+    pub(crate) fn advance(&self, cx: &BrandedCallContext<'_>, count: u32) -> WebIdlResult<()> {
         let vm = cx.vm();
 
         // 1. If count is 0 (zero), throw a TypeError.
@@ -861,7 +861,7 @@ impl IDBCursor {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-delete
-    pub(crate) fn delete(&self, cx: &mut CallContext) -> WebIdlResult<Ref<IDBRequest>> {
+    pub(crate) fn delete(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<IDBRequest>> {
         let vm = cx.vm();
 
         // 1. Let transaction be this’s transaction.
@@ -939,7 +939,7 @@ impl Deref for AnyIDBCursor {
 }
 
 impl ToJs for AnyIDBCursor {
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         match self {
             Self::IDBCursor(cursor) => cursor.to_js(cx),
             Self::IDBCursorWithValue(cursor) => cursor.to_js(cx),

@@ -8,6 +8,7 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/Optional.h>
 #include <AK/TypeCasts.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -89,14 +90,19 @@ static void run_listener(Event& event, DOMEventListener& listener, bool invocati
     // 9. Let currentEvent be undefined.
     Event* current_event = nullptr;
 
+    // NB: Each world has a current event of its own, see Window::m_current_event_of_other_worlds.
+    GC::Ptr<Bindings::WrapperWorld> listener_world;
+
     // 10. If listenerGlobal is a Window object:
     if (listener_window) {
+        listener_world = Bindings::wrapper_world_from_callback(callback);
+
         // 1. Set currentEvent to listenerGlobal's current event.
-        current_event = listener_window->current_event();
+        current_event = listener_window->current_event(*listener_world);
 
         // 2. If invocationTargetInShadowTree is false, then set listenerGlobal's current event to event.
         if (!invocation_target_in_shadow_tree)
-            listener_window->set_current_event(&event);
+            listener_window->set_current_event(*listener_world, &event);
     }
 
     // 11. If listener’s passive is true, then set event’s in passive listener flag.
@@ -119,7 +125,7 @@ static void run_listener(Event& event, DOMEventListener& listener, bool invocati
 
     // 15. If listenerGlobal is a Window object, then set listenerGlobal's current event to currentEvent.
     if (listener_window)
-        listener_window->set_current_event(current_event);
+        listener_window->set_current_event(*listener_world, current_event);
 }
 
 // The callbacks of the dispatch in libweb_rust, see Rust/src/dom/dispatch.rs.
@@ -172,20 +178,9 @@ struct RustEventHooks {
         UIEvents::set_target_of_coalesced_events(*event);
     }
 
-    static void run_legacy_pre_activation_behavior(EventTarget* activation_target)
-    {
-        activation_target->legacy_pre_activation_behavior();
-    }
-
     static void run_activation_behavior(Event* event, EventTarget* activation_target)
     {
         activation_target->activation_behavior(*event);
-        activation_target->legacy_cancelled_activation_behavior_was_not_called();
-    }
-
-    static void run_legacy_canceled_activation_behavior(EventTarget* activation_target)
-    {
-        activation_target->legacy_cancelled_activation_behavior();
     }
 };
 
@@ -199,9 +194,7 @@ static constexpr RustFFI::EventHooks s_rust_event_hooks {
     .is_disabled_form_control = RustEventHooks::is_disabled_form_control,
     .set_touch_target_list = RustEventHooks::set_touch_target_list,
     .set_target_of_coalesced_events = RustEventHooks::set_target_of_coalesced_events,
-    .run_legacy_pre_activation_behavior = RustEventHooks::run_legacy_pre_activation_behavior,
     .run_activation_behavior = RustEventHooks::run_activation_behavior,
-    .run_legacy_canceled_activation_behavior = RustEventHooks::run_legacy_canceled_activation_behavior,
 };
 
 static struct RustEventHooksRegistration {

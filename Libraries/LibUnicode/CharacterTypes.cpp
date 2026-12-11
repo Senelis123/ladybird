@@ -292,6 +292,16 @@ bool code_point_has_extended_pictographic_property(u32 code_point)
     return code_point_has_property(code_point, UCHAR_EXTENDED_PICTOGRAPHIC);
 }
 
+bool code_point_has_regional_indicator_property(u32 code_point)
+{
+    return code_point_has_property(code_point, UCHAR_REGIONAL_INDICATOR);
+}
+
+bool code_point_has_variation_selector_property(u32 code_point)
+{
+    return code_point_has_property(code_point, UCHAR_VARIATION_SELECTOR);
+}
+
 bool code_point_has_default_ignorable_code_point_property(u32 code_point)
 {
     return code_point_has_property(code_point, UCHAR_DEFAULT_IGNORABLE_CODE_POINT);
@@ -918,6 +928,7 @@ bool unicode_code_point_has_separator_general_category(u32);
 bool unicode_code_point_has_space_separator_general_category(u32);
 bool unicode_code_point_has_symbol_general_category(u32);
 bool unicode_code_point_extends_grapheme_cluster(u32);
+bool unicode_code_point_has_mark_general_category(u32);
 
 bool unicode_code_point_has_identifier_start_property(u32);
 bool unicode_code_point_has_identifier_continue_property(u32);
@@ -1040,6 +1051,11 @@ extern "C" bool unicode_code_point_has_symbol_general_category(u32 code_point)
 extern "C" bool unicode_code_point_extends_grapheme_cluster(u32 code_point)
 {
     return Unicode::code_point_extends_grapheme_cluster(code_point);
+}
+
+extern "C" bool unicode_code_point_has_mark_general_category(u32 code_point)
+{
+    return Unicode::code_point_has_mark_general_category(code_point);
 }
 
 extern "C" bool unicode_code_point_has_identifier_start_property(u32 code_point)
