@@ -58,7 +58,7 @@
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -98,6 +98,10 @@ static Utf16String sanitize_value(HTMLInputElement const& input, Utf16String val
 HTMLInputElement::HTMLInputElement(DOM::RustMadePrefix prefix)
     : HTMLElement(prefix)
 {
+    // NB: libweb_rust reads the image an image button shows at the start of its type specific state, see
+    //     Rust/src/html/image_provider.rs.
+    static_assert(offsetof(HTMLInputElement, m_type_specific_state) == DOM::RustFFI::HTML_INPUT_ELEMENT_TYPE_SPECIFIC_STATE_OFFSET);
+    static_assert(offsetof(TypeSpecificState, image_provider_core) == 0);
     // NB: The element keeps its type attribute state in its core, which libweb_rust reads, see
     //     Rust/src/dom/element_core.rs.
     static_assert(to_underlying(TypeAttributeState::Hidden) == DOM::RustFFI::INPUT_TYPE_STATE_HIDDEN);
@@ -162,9 +166,8 @@ void HTMLInputElement::visit_edges(Cell::Visitor& visitor)
         visitor.visit(state->slider_thumb_container);
         visitor.visit(state->slider_thumb);
         visitor.visit(state->slider_ticks_element);
-        state->image_button_image_provider.visit_edges(visitor);
         visitor.visit(state->image_button_alt_text_node);
-        visitor.visit(state->resource_request);
+        visitor.visit(state->resource_request());
         visitor.visit(state->color_well_element);
         visitor.visit(state->file_button);
         visitor.visit(state->file_label);
@@ -181,7 +184,7 @@ void HTMLInputElement::finalize()
 {
     Base::finalize();
     if (auto* state = m_type_specific_state.ptr())
-        state->image_button_image_provider.unregister_with_decoded_image_data_if_needed();
+        web_rust_image_client_unregister(this, &state->image_provider_core.registered_image_data);
 }
 
 HTMLInputElement::TextInputParts& HTMLInputElement::ensure_text_input_parts()
@@ -194,13 +197,8 @@ HTMLInputElement::TextInputParts& HTMLInputElement::ensure_text_input_parts()
 HTMLInputElement::TypeSpecificState& HTMLInputElement::ensure_type_specific_state()
 {
     if (!m_type_specific_state)
-        m_type_specific_state = make<TypeSpecificState>(*this);
+        m_type_specific_state = make<TypeSpecificState>();
     return *m_type_specific_state;
-}
-
-Layout::ImageProvider const& HTMLInputElement::image_button_image_provider() const
-{
-    return const_cast<HTMLInputElement&>(*this).ensure_type_specific_state().image_button_image_provider;
 }
 
 void HTMLInputElement::adopted_from(DOM::Document& old_document)
@@ -612,12 +610,6 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
     case DOM::RustFFI::InputStep::UpdateShadowTree:
         update_shadow_tree();
         return false;
-    case DOM::RustFFI::InputStep::FireChangeEvent: {
-        auto change_event = create_event_for_element(*this, HTML::EventNames::change);
-        change_event->set_bubbles(true);
-        dispatch_event(*change_event);
-        return false;
-    }
     case DOM::RustFFI::InputStep::RelevantValueParsesAsACSSColor:
         return parse_a_css_color_value(relevant_value());
     case DOM::RustFFI::InputStep::CheckednessChanged:
@@ -691,12 +683,6 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
 
         update_shadow_tree();
         return false;
-    case DOM::RustFFI::InputStep::UserInteractionDidChangeValue:
-        if (flag)
-            user_interaction_did_change_input_value(UIEvents::InputTypes::insertText, value());
-        else
-            user_interaction_did_change_input_value();
-        return false;
     case DOM::RustFFI::InputStep::ForgetUndoHistory:
         if (document().has_editing_history())
             DOM::RustFFI::rust_editing_history_forget_steps_for(this);
@@ -706,9 +692,6 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
         return false;
     case DOM::RustFFI::InputStep::EnsureTextNode:
         ensure_text_node();
-        return false;
-    case DOM::RustFFI::InputStep::FireInputEvent:
-        dispatch_event(create_event_for_element(*this, HTML::EventNames::input, { .bubbles = true, .composed = true }));
         return false;
     case DOM::RustFFI::InputStep::ShowThePickerIfApplicable:
         show_the_picker_if_applicable();
@@ -1186,8 +1169,20 @@ void HTMLInputElement::create_text_input_shadow_tree()
         state.search_clear_button = MUST(DOM::create_element(document(), TagNames::button, Namespace::HTML));
         state.search_clear_button->set_attribute_value(AttributeNames::type, "button"_utf16);
         state.search_clear_button->set_attribute_value(ARIA::AttributeNames::aria_label, "Clear search"_utf16);
-        MUST(state.search_clear_button->set_text_content(u"\N{MULTIPLICATION SIGN}"_utf16));
         MUST(element->append_child(*state.search_clear_button));
+
+        auto icon = MUST(DOM::create_element(document(), SVG::TagNames::svg, Namespace::SVG));
+        icon->set_attribute_value(HTML::AttributeNames::style, "display: block; width: 100%; height: 100%;"_utf16);
+        icon->set_attribute_value(SVG::AttributeNames::xmlns, Namespace::SVG.to_utf16_string());
+        icon->set_attribute_value(SVG::AttributeNames::viewBox, "0 0 16 16"_utf16);
+        MUST(state.search_clear_button->append_child(icon));
+
+        // A filled circle with an X cut out of its center.
+        auto icon_path = MUST(DOM::create_element(document(), SVG::TagNames::path, Namespace::SVG));
+        icon_path->set_attribute_value(SVG::AttributeNames::fill, "currentColor"_utf16);
+        icon_path->set_attribute_value(HTML::AttributeNames::style, "fill-rule: evenodd;"_utf16);
+        icon_path->set_attribute_value(SVG::AttributeNames::d, "M8 0a8 8 0 1 0 0 16A8 8 0 1 0 8 0ZM4.5 5.7 5.7 4.5 8 6.8 10.3 4.5 11.5 5.7 9.2 8 11.5 10.3 10.3 11.5 8 9.2 5.7 11.5 4.5 10.3 6.8 8Z"_utf16);
+        MUST(icon->append_child(icon_path));
         state.search_clear_button->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::WebkitSearchCancelButton);
     }
     if (type_state() == TypeAttributeState::Number) {
@@ -1489,22 +1484,6 @@ void HTMLInputElement::set_slider_value_from_user(double number, CommitChange co
     DOM::RustFFI::rust_html_input_set_slider_value_from_user(this, number, commit == CommitChange::Yes);
 }
 
-void HTMLInputElement::user_interaction_did_change_input_value(Utf16FlyString const& input_type, Optional<Utf16String> const& data)
-{
-    if (type_state() == TypeAttributeState::Range)
-        set_has_uncommitted_changes(true);
-
-    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
-    // For input elements without a defined input activation behavior, but to which these events apply,
-    // Although HTML specifies queuing this event, Blink, WebKit, and Gecko dispatch it
-    // synchronously. Controlled form controls rely on observing each edit before rendering
-    // can restore an older value.
-    fire_input_event(*this, input_type, data);
-    // and any time the user commits the change, the user agent must queue an element task on the user interaction task source given the input
-    // element to set its user validity to true and fire an event named change at the input element, with the bubbles attribute initialized to true.
-    // NOTE: This is done manually as needed
-}
-
 void HTMLInputElement::update_slider_shadow_tree_elements()
 {
     double value = convert_string_to_number(value_sanitization_algorithm(m_text_control_core.value)).value_or(0);
@@ -1675,9 +1654,9 @@ void HTMLInputElement::input_type_changed(TypeAttributeState new_state)
         state->search_clear_button = nullptr;
         // NB: Only an image button shows the image it fetched, so only one hears of changes to the image.
         if (new_state == TypeAttributeState::ImageButton)
-            state->image_button_image_provider.register_with_decoded_image_data_if_needed();
+            web_rust_image_client_register(this, &state->image_provider_core.registered_image_data, image_data().ptr());
         else
-            state->image_button_image_provider.unregister_with_decoded_image_data_if_needed();
+            web_rust_image_client_unregister(this, &state->image_provider_core.registered_image_data);
     }
     // NB: Which box the element gets depends on its state.
     set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLInputElementTypeAttribute);
@@ -1793,12 +1772,12 @@ WebIDL::ExceptionOr<void> HTMLInputElement::handle_src_attribute(Utf16View value
     //     the networking task source once the resource has been fetched (defined below) has been run.
     state.load_event_delayer.emplace(document());
 
-    state.image_button_image_provider.unregister_with_decoded_image_data_if_needed();
-    state.resource_request = SharedResourceRequest::get_or_create(document(), *request);
+    web_rust_image_client_unregister(this, &state.image_provider_core.registered_image_data);
+    state.image_provider_core.resource_request = SharedResourceRequest::get_or_create(document(), *request).ptr();
     CSS::record_element_replaced_content_input(*this);
-    state.resource_request->add_callbacks(
+    state.resource_request()->add_callbacks(
         GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
-            self.m_type_specific_state->image_button_image_provider.register_with_decoded_image_data_if_needed();
+            web_rust_image_client_register(&self, &self.m_type_specific_state->image_provider_core.registered_image_data, self.image_data().ptr());
             CSS::record_element_replaced_content_input(self);
             // 1. If the download was successful and the image is available, queue an element task on the user interaction
             //    task source given the input element to fire an event named load at the input element.
@@ -1832,8 +1811,8 @@ WebIDL::ExceptionOr<void> HTMLInputElement::handle_src_attribute(Utf16View value
             self.m_type_specific_state->load_event_delayer.clear();
         }));
 
-    if (state.resource_request->needs_fetching()) {
-        state.resource_request->fetch_resource(request);
+    if (state.resource_request()->needs_fetching()) {
+        state.resource_request()->fetch_resource(request);
     }
     update_image_button_alt_text_shadow_tree();
 
@@ -2105,8 +2084,8 @@ EventResult HTMLInputElement::handle_return_key(Utf16FlyString const&)
 
 GC::Ptr<DecodedImageData> HTMLInputElement::image_data() const
 {
-    if (auto const* state = m_type_specific_state.ptr(); state && state->resource_request)
-        return state->resource_request->image_data();
+    if (auto const* state = m_type_specific_state.ptr(); state && state->resource_request())
+        return state->resource_request()->image_data();
     return nullptr;
 }
 
@@ -2114,7 +2093,10 @@ bool HTMLInputElement::is_image_pending() const
 {
     // NB: A freshly created request that has not started fetching yet counts as pending too.
     auto const* state = m_type_specific_state.ptr();
-    return state && state->resource_request && (state->resource_request->needs_fetching() || state->resource_request->is_fetching());
+    if (!state)
+        return false;
+    auto request = state->resource_request();
+    return request && (request->needs_fetching() || request->is_fetching());
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
@@ -2179,7 +2161,7 @@ WebIDL::UnsignedLong HTMLInputElement::height() const
     // with that image's natural width, natural height, and natural aspect ratio, if any, using a default object size
     // of 300 by 150.
     if (auto data = image_data())
-        return CSS::run_default_sizing_algorithm({}, {}, { data->intrinsic_width(), data->intrinsic_height(), data->intrinsic_aspect_ratio() }, { 300, 150 }).height().to_int();
+        return CSS::run_default_sizing_algorithm({}, {}, data->natural_size(), { 300, 150 }).height().to_int();
 
     return 0;
 }
@@ -2209,7 +2191,7 @@ WebIDL::UnsignedLong HTMLInputElement::width() const
     // with that image's natural width, natural height, and natural aspect ratio, if any, using a default object size
     // of 300 by 150.
     if (auto data = image_data())
-        return CSS::run_default_sizing_algorithm({}, {}, { data->intrinsic_width(), data->intrinsic_height(), data->intrinsic_aspect_ratio() }, { 300, 150 }).width().to_int();
+        return CSS::run_default_sizing_algorithm({}, {}, data->natural_size(), { 300, 150 }).width().to_int();
 
     return 0;
 }
@@ -2424,6 +2406,15 @@ bool web_html_input_element_show_picker(DOM::RustFFI::HookException* exception, 
 {
     auto result = element->show_picker();
     return DOM::completed_normally(*exception, result);
+}
+
+}
+
+namespace Web::DOM::RustFFI {
+
+DOM::Node* web_html_input_element_scrolling_box_element(DOM::Node* element)
+{
+    return as<HTML::HTMLInputElement>(*element).text_control_scroll_container().ptr();
 }
 
 }

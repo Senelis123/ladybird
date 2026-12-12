@@ -8,8 +8,9 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::sync::Arc;
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 use libjs_rust::api::{MarkedVec, Trace, Value, Vm};
 use liburl_rust::origin::{Host, Origin};
 use liburl_rust::{FfiOrigin, FfiUrlHost, Url};
@@ -43,28 +44,57 @@ use crate::bindings::dom_node::{
     wrapped_cpp_object,
 };
 use crate::bindings::dom_range::DomRange;
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
+use crate::bindings::event_target::{CppEvent, UIEventKind, current_high_resolution_time_of_node_document};
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::css::font_face_set::FontFaceSet;
+use crate::dom::custom_event::create_custom_event_for_create_event;
+use crate::dom::event::create_event_for_create_event;
+use crate::html::before_unload_event::create_before_unload_event_for_create_event;
 use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::drag_event::initialize_drag_event_for_create_event;
+use crate::html::exports::create_storage_event_for_create_event;
+use crate::html::hash_change_event::create_hash_change_event_for_create_event;
+use crate::html::message_event::MessageEvent;
 use crate::html::navigable::CppNavigable;
+use crate::html::navigator::maximum_touch_points;
+use crate::html::sanitizer::{ParseHTMLUnsafeOptions, SetHTMLOptions, SetHTMLUnsafeOptions};
+use crate::html::sanitizer_configuration::{
+    SanitizerConfiguration, SanitizerOptions, get_a_sanitizer_config_from_options,
+};
 use crate::html::visibility_state::VisibilityState;
 use crate::navigation_timing::performance_navigation_timing::PerformanceNavigationTiming;
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
 use crate::selection::selection::Selection;
 use crate::trusted_types::trusted_html::TrustedHTMLOrDOMString;
-use crate::trusted_types::trusted_type_policy::{
-    TrustedTypeName, TrustedTypeOrString, get_trusted_type_compliant_string_for_script,
+use crate::trusted_types::trusted_html_parser_options::{
+    SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions, TrustedHTMLParserOptions,
 };
+use crate::trusted_types::trusted_type_policy::{
+    DocumentType, TrustedTypeName, TrustedTypeOrString, get_trusted_type_compliant_input,
+    get_trusted_type_compliant_string_for_script,
+};
+use crate::ui_events::composition_event::initialize_composition_event_for_create_event;
+use crate::ui_events::focus_event::initialize_focus_event;
+use crate::ui_events::keyboard_event::initialize_keyboard_event_for_create_event;
+use crate::ui_events::mouse_event::initialize_mouse_event_for_create_event;
+use crate::ui_events::text_event::initialize_text_event_for_create_event;
+use crate::ui_events::touch_event::initialize_touch_event_for_create_event;
+use crate::ui_events::ui_event::create_ui_event_for_create_event;
 use crate::x_path::x_path_expression::XPathExpression;
 use crate::x_path::x_path_result::XPathResult;
 use crate::x_path::{self, XPathNSResolver};
 
 unsafe extern "C" {
     fn web_dom_document_create_for_constructor(window: *mut c_void) -> *mut c_void;
+    fn web_dom_document_create_for_parse_html(settings_object: *mut c_void) -> NonNull<NodeCell>;
+    fn web_dom_document_set_origin_for_parse_html(document: &NodeCell, settings_object: *mut c_void);
+    /// `configuration` is a reference to a sanitizer configuration that C++ takes, or null.
+    fn web_dom_document_parse_html_from_a_string(document: &NodeCell, html: usize, configuration: *const c_void);
     fn web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(
         host_suffix_string: usize,
         original_host: *const FfiUrlHost,
@@ -308,7 +338,10 @@ pub(crate) fn timeline(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlRes
 }
 
 /// https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations
-pub(crate) fn get_animations<'vm>(this: &DomNode, cx: &CallContext<'vm>) -> WebIdlResult<MarkedVec<'vm, AnyAnimation>> {
+pub(crate) fn get_animations<'vm>(
+    this: &DomNode,
+    cx: &BrandedCallContext<'vm>,
+) -> WebIdlResult<MarkedVec<'vm, AnyAnimation>> {
     document_or_shadow_root::get_animations(this, cx)
 }
 
@@ -847,12 +880,6 @@ unsafe extern "C" {
         registry: *mut c_void,
         result: *mut *mut c_void,
     ) -> bool;
-    fn web_dom_document_create_event(
-        exception: *mut HookException,
-        document: *mut c_void,
-        interface: usize,
-        result: *mut *mut c_void,
-    ) -> bool;
     fn web_dom_document_open(exception: *mut HookException, document: *mut c_void) -> bool;
     fn web_dom_document_open_window(
         exception: *mut HookException,
@@ -1248,13 +1275,113 @@ pub(crate) fn create_event(
     cx: &BrandedCallContext<'_>,
     interface: Utf16String,
 ) -> WebIdlResult<CppInterface> {
+    let vm = cx.vm();
+    // SAFETY: The node is a live document.
+    let time_stamp = unsafe { current_high_resolution_time_of_node_document(document_ptr(this)) };
+
+    // NB: A RustUIEvent whose type is the empty string, for an object of an interface that inherits from UIEvent to own.
+    let ui_event = |kind| {
+        // SAFETY: The view is null.
+        unsafe {
+            CppEvent::create_ui_event_for_owner_at(
+                time_stamp,
+                &Utf16String::default(),
+                false,
+                false,
+                false,
+                core::ptr::null_mut(),
+                0,
+                kind,
+            )
+        }
+    };
+    let owned_by = |initialize: fn(&Vm, CppEvent), kind| {
+        let event = ui_event(kind);
+        let cell = event.as_ptr();
+        initialize(vm, event);
+        cell
+    };
+
+    // NB: This is named event here, since we do step 5 and 6 as soon as possible for each case.
+    // 1. Let constructor be null.
     let mut event = core::ptr::null_mut();
-    // SAFETY: The node is a live document, and the string is lent for the call.
-    run_document_steps(this, |exception| unsafe {
-        web_dom_document_create_event(exception, document_ptr(this), interface.raw_identity(), &raw mut event)
-    })?;
-    // SAFETY: LibWeb wrote a live event where the call completed normally.
-    Ok(unsafe { wrapped_cpp_object(cx, event) }.expect("LibWeb creates an event"))
+
+    // 2. If interface is an ASCII case-insensitive match for any of the strings in the first column in the following
+    //    table, then set constructor to the interface in the second column on the same row as the matching string:
+    if let Utf16StringUnits::Ascii(interface) = interface.as_units() {
+        let is = |name: &str| interface.eq_ignore_ascii_case(name.as_bytes());
+        if is("beforeunloadevent") {
+            event = create_before_unload_event_for_create_event(vm, time_stamp);
+        } else if is("compositionevent") {
+            event = owned_by(initialize_composition_event_for_create_event, UIEventKind::UIEvent);
+        } else if is("customevent") {
+            event = create_custom_event_for_create_event(vm, time_stamp);
+        } else if is("devicemotionevent") {
+            // FIXME: Create DeviceMotionEvent
+            event = create_event_for_create_event(time_stamp);
+        } else if is("deviceorientationevent") {
+            // FIXME: Create DeviceOrientationEvent
+            event = create_event_for_create_event(time_stamp);
+        } else if is("dragevent") {
+            event = owned_by(initialize_drag_event_for_create_event, UIEventKind::MouseEvent);
+        } else if is("event") || is("events") {
+            event = create_event_for_create_event(time_stamp);
+        } else if is("focusevent") {
+            event = owned_by(initialize_focus_event, UIEventKind::UIEvent);
+        } else if is("hashchangeevent") {
+            event = create_hash_change_event_for_create_event(vm, time_stamp);
+        } else if is("htmlevents") {
+            event = create_event_for_create_event(time_stamp);
+        } else if is("keyboardevent") {
+            event = owned_by(initialize_keyboard_event_for_create_event, UIEventKind::UIEvent);
+        } else if is("messageevent") {
+            event = MessageEvent::create_for_create_event(vm, time_stamp).event().as_ptr();
+        } else if is("mouseevent") || is("mouseevents") {
+            event = owned_by(initialize_mouse_event_for_create_event, UIEventKind::MouseEvent);
+        } else if is("storageevent") {
+            event = create_storage_event_for_create_event(vm, time_stamp);
+        } else if is("svgevents") {
+            event = create_event_for_create_event(time_stamp);
+        } else if is("textevent") {
+            event = owned_by(initialize_text_event_for_create_event, UIEventKind::UIEvent);
+        } else if is("touchevent") {
+            // INTEROP: Blink gates this legacy factory on touch feature detection even though its constructor is
+            //          exposed.
+            if maximum_touch_points() > 0 {
+                event = owned_by(initialize_touch_event_for_create_event, UIEventKind::UIEvent);
+            }
+        } else if is("uievent") || is("uievents") {
+            event = create_ui_event_for_create_event(time_stamp);
+        }
+    }
+
+    // 3. If constructor is null, then throw a "NotSupportedError" DOMException.
+    if event.is_null() {
+        return Err(dom_exception("NotSupportedError", "No constructor for interface found"));
+    }
+
+    // FIXME: 4. If the interface indicated by constructor is not exposed on the relevant global object of this, then
+    //           throw a "NotSupportedError" DOMException.
+
+    // NOTE: These are done in the if-chain above
+    // 5. Let event be the result of creating an event given constructor.
+    // 6. Initialize event’s type attribute to the empty string.
+    // 7. Initialize event’s timeStamp attribute to the result of calling current high resolution time with this’s
+    //    relevant global object.
+    // NOTE: This is handled by each constructor.
+
+    // SAFETY: The event is a new live event.
+    let event = unsafe { CppEvent::from_raw(event) };
+
+    // 8. Initialize event’s isTrusted attribute to false.
+    event.set_is_trusted(false);
+
+    // 9. Unset event’s initialized flag.
+    event.set_initialized(false);
+
+    // 10. Return event.
+    // SAFETY: The event is live.
+    Ok(unsafe { wrapped_cpp_object(cx, event.as_ptr()) }.expect("the event is not null"))
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-createrange
@@ -1506,4 +1633,132 @@ pub(crate) fn construct(cx: &BrandedCallContext<'_>) -> WebIdlResult<DomNode> {
     let document = unsafe { web_dom_document_create_for_constructor(window.as_ptr()) };
     // SAFETY: LibWeb returns a live Document.
     Ok(unsafe { DomNode::from_ptr(document) }.expect("LibWeb creates the document"))
+}
+
+/// (ParseHTMLUnsafeOptions or TrustedHTMLParserOptions), which the IDL of Document.parseHTMLUnsafe() names without a
+/// typedef.
+pub(crate) enum ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions {
+    ParseHTMLUnsafeOptions(ParseHTMLUnsafeOptions),
+    TrustedHTMLParserOptions(Ref<TrustedHTMLParserOptions>),
+}
+
+/// A new Document for parseHTML() and parseHTMLUnsafe(), whose content type is "text/html" and whose allow
+/// declarative shadow roots is true.
+fn create_document_for_parse_html(settings_object: &CppEnvironmentSettingsObject) -> DomNode {
+    // SAFETY: The settings object is live, and the bindings run on the main thread.
+    let document = unsafe { web_dom_document_create_for_parse_html(settings_object.as_ptr()) };
+    // SAFETY: LibWeb returns a new live Document.
+    node_of(unsafe { document.as_ref() })
+}
+
+fn set_origin_for_parse_html(document: &DomNode, settings_object: &CppEnvironmentSettingsObject) {
+    // SAFETY: The document and the settings object are live, and the bindings run on the main thread.
+    unsafe { web_dom_document_set_origin_for_parse_html(document.cell(), settings_object.as_ptr()) }
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#parse-html-from-a-string
+fn parse_html_from_a_string(document: &DomNode, html: &Utf16String, sanitizer_config: Option<SanitizerConfiguration>) {
+    let configuration = sanitizer_config.map_or(core::ptr::null(), |configuration| {
+        Arc::into_raw(Arc::new(configuration)).cast()
+    });
+    // SAFETY: The document is live, C++ takes the reference to the configuration, and the bindings run on the main
+    //         thread.
+    unsafe { web_dom_document_parse_html_from_a_string(document.cell(), html.raw_identity(), configuration) }
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsehtmlunsafe
+pub(crate) fn parse_html_unsafe(
+    cx: &BrandedCallContext<'_>,
+    html: TrustedHTMLOrDOMString,
+    options: ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+) -> WebIdlResult<DomNode> {
+    // NB: The realm of the call is the current realm, and the global object of its settings object is the current
+    //     global object, in the principal realm.
+    let settings_object = relevant_settings_object(cx.realm().global_object());
+    let global = settings_object.global_object();
+
+    // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
+    //    with the current global object, html, options, and "Document parseHTMLUnsafe".
+    // NB: A ParseHTMLUnsafeOptions has no runScripts member, which these algorithms read with default false.
+    let options = match options {
+        ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions::ParseHTMLUnsafeOptions(options) => {
+            SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(SetHTMLUnsafeOptions {
+                sanitizer: options.sanitizer,
+                run_scripts: false,
+            })
+        }
+        ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions::TrustedHTMLParserOptions(trusted_options) => {
+            SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::TrustedHTMLParserOptions(trusted_options)
+        }
+    };
+    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
+        cx.vm(),
+        global,
+        html,
+        options,
+        "Document parseHTMLUnsafe",
+        DocumentType::Html,
+        true,
+    )?;
+
+    // 2. Let document be a new Document, whose content type is "text/html" and origin is this's relevant global
+    //    object's associated Document's origin.
+    // NOTE: Since document does not have a browsing context, scripting is disabled.
+    // 3. Set document's allow declarative shadow roots to true.
+    // NB: This sets the origin after parsing, as LibWeb always has.
+    let document = create_document_for_parse_html(&settings_object);
+
+    // 4. Let sanitizerConfig be the result of getting a sanitizer config from options given compliantOptions and
+    //    false.
+    let sanitizer_options = match compliant_options {
+        SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(options) => {
+            SanitizerOptions::Dictionary(options.sanitizer)
+        }
+        SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::TrustedHTMLParserOptions(trusted_options) => {
+            SanitizerOptions::Trusted(trusted_options)
+        }
+    };
+    let sanitizer_config = get_a_sanitizer_config_from_options(&sanitizer_options, false)?;
+
+    // 5. Parse HTML from a string given document, compliantHTML, and sanitizerConfig.
+    parse_html_from_a_string(&document, &compliant_html, sanitizer_config);
+
+    set_origin_for_parse_html(&document, &settings_object);
+
+    // 6. Return document.
+    Ok(document)
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsehtml
+pub(crate) fn parse_html(
+    cx: &BrandedCallContext<'_>,
+    html: Utf16String,
+    options: SetHTMLOptions,
+) -> WebIdlResult<DomNode> {
+    // NB: The global object of the realm of the call is this's relevant global object.
+    let settings_object = relevant_settings_object(cx.realm().global_object());
+
+    // 1. Let document be a new Document, whose content type is "text/html" and origin is this's relevant global
+    //    object's associated Document's origin.
+    // NOTE: Since document does not have a browsing context, scripting is disabled.
+    // 2. Set document's allow declarative shadow roots to true.
+    let document = create_document_for_parse_html(&settings_object);
+    set_origin_for_parse_html(&document, &settings_object);
+
+    // 3. Let sanitizerConfig be the result of getting a sanitizer config from options given options and true.
+    let sanitizer_config =
+        get_a_sanitizer_config_from_options(&SanitizerOptions::Dictionary(Some(options.sanitizer)), true)?;
+
+    // 4. Assert: sanitizerConfig is non-null.
+    // NOTE: The sanitizer member of SetHTMLOptions defaults to "default".
+    assert!(
+        sanitizer_config.is_some(),
+        "a SetHTMLOptions always has a sanitizer config"
+    );
+
+    // 5. Parse HTML from a string given document, html, and sanitizerConfig.
+    parse_html_from_a_string(&document, &html, sanitizer_config);
+
+    // 6. Return document.
+    Ok(document)
 }

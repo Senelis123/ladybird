@@ -1606,7 +1606,7 @@ VSyncScheduler& CompositorState::vsync_scheduler_for_display(Optional<u64> displ
 
 namespace {
 
-struct VideoFrameImageForRust {
+struct ImageForRust {
     AK_ALLOC_WITH_KMALLOC;
 
     sk_sp<SkImage> image;
@@ -1623,6 +1623,7 @@ static_assert(to_underlying(Gfx::ExportFormat::Luminance8) == 0);
 static_assert(to_underlying(Gfx::ExportFormat::Red8) == 3);
 static_assert(to_underlying(Gfx::ExportFormat::RGBA8888) == 9);
 static_assert(to_underlying(Gfx::ExportFormat::RGBA32F) == 16);
+static_assert(to_underlying(Gfx::ExportFormat::RGBA16F) == 23);
 
 struct SharedMemoryMapping {
     AK_ALLOC_WITH_KMALLOC;
@@ -1831,12 +1832,13 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .gl_proc_address = [](void*, char const* name) { return OpenGLContext::address_of_function(name); },
         .create_webgl_context = [](void* host, u64 client, Compositing::CanvasId canvas_id, RustFFI::ContextOptions options) {
             auto version = options.webgl2 ? Compositing::WebGL::WebGLVersion::WebGL2 : Compositing::WebGL::WebGLVersion::WebGL1;
-            return state_of(host).canvas_host_of(WebContentClientId { client }).create_webgl_context(canvas_id, version, { .depth = options.depth, .stencil = options.stencil, .antialias = options.antialias }, options.size); },
+            return state_of(host).canvas_host_of(WebContentClientId { client }).create_webgl_context(canvas_id, version, { .depth = options.depth, .stencil = options.stencil, .antialias = options.antialias, .premultiplied_alpha = options.premultiplied_alpha || !options.alpha }, options.size); },
         .destroy_webgl_context = [](void* host, u64 client, Compositing::CanvasId canvas_id) { state_of(host).canvas_host_of(WebContentClientId { client }).destroy_webgl_context(canvas_id); },
         .make_webgl_context_current = [](void* host, u64 client, Compositing::CanvasId canvas_id, RustFFI::DefaultBuffers* defaults) {
             auto& gl_context = state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id);
             gl_context.make_current();
-            *defaults = { .framebuffer = gl_context.default_framebuffer(), .renderbuffer = gl_context.default_renderbuffer() }; },
+            *defaults = { .framebuffer = gl_context.default_framebuffer(), .renderbuffer = gl_context.default_renderbuffer(), .resolve_framebuffer = gl_context.resolve_framebuffer() }; },
+        .resolve_webgl_drawing_buffer = [](void* host, u64 client, Compositing::CanvasId canvas_id) { state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).resolve_drawing_buffer(); },
         .set_webgl_drawing_buffer_size = [](void* host, u64 client, Compositing::CanvasId canvas_id, Gfx::IntSize size) { state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).set_size(size); },
         .present_webgl_context = [](void* host, u64 client, Compositing::CanvasId canvas_id, bool preserve_drawing_buffer, bool show_presented_frame) { return state_of(host).canvas_host_of(WebContentClientId { client }).present_webgl_context(canvas_id, preserve_drawing_buffer, show_presented_frame); },
         .read_back_webgl_drawing_buffer = [](void* host, u64 client, Compositing::CanvasId canvas_id, bool from_presented_frame, Gfx::IntRect rect, u8* pixels, size_t pixels_size, Gfx::IntSize* size) {
@@ -1854,19 +1856,30 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             frame->object = make<VideoFrameForRust>(held_frame.release_nonnull()).leak_ptr();
             frame->destroy = [](void* object) { delete static_cast<VideoFrameForRust*>(object); };
             return true; },
+        .canvas_2d_image = [](void* host, u64 client, Compositing::CanvasId canvas_id, RustFFI::FfiCppObject* image, Gfx::IntSize* size) {
+            auto surface = state_of(host).canvas_host_of(WebContentClientId { client }).canvas_2d_surface(canvas_id);
+            if (!surface)
+                return false;
+            auto sk_image = surface->sk_image_snapshot<sk_sp<SkImage>>();
+            if (!sk_image)
+                return false;
+            *size = surface->size();
+            image->object = make<ImageForRust>(move(sk_image)).leak_ptr();
+            image->destroy = [](void* object) { delete static_cast<ImageForRust*>(object); };
+            return true; },
         .video_frame_image = [](void* host, void* frame, RustFFI::FfiCppObject* image) {
             auto sk_image = sk_image_from_video_frame(*static_cast<VideoFrameForRust*>(frame)->frame, state_of(host).m_skia_backend_context);
             if (!sk_image)
                 return;
-            image->object = make<VideoFrameImageForRust>(move(sk_image)).leak_ptr();
-            image->destroy = [](void* object) { delete static_cast<VideoFrameImageForRust*>(object); }; },
-        .copy_video_frame_image_into_bound_texture = [](void* host, u64 client, Compositing::CanvasId canvas_id, void* image, RustFFI::VideoFrameCopy copy) {
+            image->object = make<ImageForRust>(move(sk_image)).leak_ptr();
+            image->destroy = [](void* object) { delete static_cast<ImageForRust*>(object); }; },
+        .copy_image_into_bound_texture = [](void* host, u64 client, Compositing::CanvasId canvas_id, void* image, RustFFI::ImageCopy copy) {
             auto& gl_context = state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id);
-            return gl_context.copy_image_into_bound_texture(*static_cast<VideoFrameImageForRust*>(image)->image, copy.source_size, copy.size, copy.target, copy.level, copy.xoffset, copy.yoffset, copy.flip_y, copy.premultiply_alpha); },
+            return gl_context.copy_image_into_bound_texture(*static_cast<ImageForRust*>(image)->image, copy.source_size, copy.size, copy.target, copy.level, copy.xoffset, copy.yoffset, copy.flip_y, copy.premultiply_alpha); },
         .convert_image_source_for_webgl = [](void* host, u64 client_id, RustFFI::FfiImageSource source, RustFFI::FfiImageConversion conversion, RustFFI::FfiConvertedPixels* converted) {
             auto* client = state_of(host).web_content_client_if_present(WebContentClientId { client_id });
             VERIFY(client);
-            VERIFY(conversion.export_format <= to_underlying(Gfx::ExportFormat::RGBA32F));
+            VERIFY(conversion.export_format <= to_underlying(Gfx::ExportFormat::RGBA16F));
             int export_flags = 0;
             if (conversion.flip_y)
                 export_flags |= Gfx::ExportFlags::FlipY;

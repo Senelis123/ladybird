@@ -14,6 +14,7 @@
 //! it to rust_html_input_date_time_fields_mousedown(). The fields are the span elements among the children of the
 //! container, in order, each holding one text node, and the text nodes between them are the separators.
 
+use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, fire_an_event};
 use core::cell::Cell;
 use core::cell::OnceCell;
 use core::cell::RefCell;
@@ -50,6 +51,8 @@ use crate::dom::strings::units_equal;
 use crate::dom::strings::units_equal_ascii;
 use crate::html::dates::is_leap_year;
 use crate::html::focus::focused_area;
+use crate::html::input_interaction;
+use crate::html::input_interaction::UserInputValue;
 use crate::html::input_state;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
@@ -745,7 +748,7 @@ fn commit_value(main_thread: &mut MainThread<'_>, input: NodeRef, new_value: ak:
     hooks::input_step(main_thread, input, InputStep::UpdateShadowTree, false);
 
     // the user agent must queue an element task on the user interaction task source
-    hooks::input_step(main_thread, input, InputStep::UserInteractionDidChangeValue, false);
+    input_interaction::user_interaction_did_change_input_value(main_thread, input, UserInputValue::NotTyped);
 
     // https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
     // [...] any time the user commits the change, [...] set its user validity to true
@@ -753,7 +756,7 @@ fn commit_value(main_thread: &mut MainThread<'_>, input: NodeRef, new_value: ak:
     hooks::invalidate_style_after_validity_change(main_thread, input);
 
     // and fire an event named change at the input element, with the bubbles attribute initialized to true.
-    hooks::input_step(main_thread, input, InputStep::FireChangeEvent, false);
+    fire_an_event(main_thread, input, CHANGE, EVENT_INIT_BUBBLES);
 }
 
 /// A key that edits the fields of a focused date and time input, as html/key_input.rs maps the key code of a keydown

@@ -12,6 +12,7 @@
 //! focus algorithms reach, the focus events they fire, and the style engine that hears about focus moving are C++ too,
 //! and reached through hooks.
 
+use crate::dom::dispatch::{self, FocusEventAt, FocusEventType};
 use crate::dom::element_core::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER;
 use crate::dom::element_core::ELEMENT_IS_INERT;
 use crate::dom::element_core::{
@@ -1013,26 +1014,26 @@ fn fire_a_focus_event(
     main_thread: &mut MainThread<'_>,
     target: FocusEventTarget,
     related_target: Option<NodeRef>,
-    event: FocusAction,
+    event: FocusEventType,
 ) {
     // To fire a focus event named e at an element or a Window object target given a related target relatedTarget:
     // 1. Let view be target if target is a Window object; otherwise target's node document's relevant global object.
     // 2. Fire an event named e at target, using FocusEvent, with the relatedTarget attribute initialized to
     //    relatedTarget, the view attribute initialized to view, and the composed flag set.
-    // NB: C++ creates the event in the realm of view, and dispatches it.
-    let (node, at_window) = match target {
-        FocusEventTarget::Element(element) => (element, false),
-        FocusEventTarget::WindowOf(document) => (document, true),
+    // NB: The Rust bindings create the event in the realm of view.
+    let (node, at) = match target {
+        FocusEventTarget::Element(element) => (element, FocusEventAt::Node),
+        FocusEventTarget::WindowOf(document) => (document, FocusEventAt::RelevantGlobalObject),
     };
-    hooks::focus_action(main_thread, node, event, related_target, u8::from(at_window));
+    dispatch::fire_focus_event(main_thread, node, at, event, related_target);
 }
 
 /// Fires the focus and focusin events, or the blur and focusout events, at the focused element of `document`, and at
 /// its relevant global object, as the page of `document` gains or loses system focus.
 pub(crate) fn dispatch_system_focus_events(main_thread: &mut MainThread<'_>, document: NodeRef, has_focus: bool) {
     let (event_type, bubbling_event_type) = match has_focus {
-        true => (FocusAction::FireFocusEvent, FocusAction::FireFocusinEvent),
-        false => (FocusAction::FireBlurEvent, FocusAction::FireFocusoutEvent),
+        true => (FocusEventType::Focus, FocusEventType::Focusin),
+        false => (FocusEventType::Blur, FocusEventType::Focusout),
     };
 
     with_rooted_nodes(main_thread, |main_thread, pins| {
@@ -1280,7 +1281,7 @@ fn dispatch_explicit_container_focus_events(
         main_thread,
         FocusEventTarget::Element(container),
         related_focus_target,
-        FocusAction::FireFocusEvent,
+        FocusEventType::Focus,
     );
 
     if !can_dispatch(main_thread) {
@@ -1291,7 +1292,7 @@ fn dispatch_explicit_container_focus_events(
         main_thread,
         FocusEventTarget::Element(container),
         related_focus_target,
-        FocusAction::FireFocusinEvent,
+        FocusEventType::Focusin,
     );
 }
 
@@ -1425,7 +1426,7 @@ pub(crate) fn run_focus_update_steps(
                         main_thread,
                         blur_event_target,
                         related_blur_target,
-                        FocusAction::FireBlurEvent,
+                        FocusEventType::Blur,
                     );
 
                     // AD-HOC: dispatch focusout
@@ -1433,7 +1434,7 @@ pub(crate) fn run_focus_update_steps(
                         main_thread,
                         blur_event_target,
                         related_blur_target,
-                        FocusAction::FireFocusoutEvent,
+                        FocusEventType::Focusout,
                     );
 
                     // AD-HOC: A handler moved focus; the nested update owns the designation. See above.
@@ -1561,7 +1562,7 @@ pub(crate) fn run_focus_update_steps(
                     main_thread,
                     focus_event_target,
                     related_focus_target,
-                    FocusAction::FireFocusEvent,
+                    FocusEventType::Focus,
                 );
 
                 // AD-HOC: A focus handler moved focus; the nested update owns the designation and has fired the
@@ -1585,7 +1586,7 @@ pub(crate) fn run_focus_update_steps(
                     main_thread,
                     focus_event_target,
                     related_focus_target,
-                    FocusAction::FireFocusinEvent,
+                    FocusEventType::Focusin,
                 );
 
                 // AD-HOC: A handler moved focus; the nested update owns the designation. See above.
@@ -2325,4 +2326,35 @@ pub unsafe extern "C" fn rust_html_run_focus_fixup_rule(document: &NodeCell) {
     // SAFETY: The document is live.
     let document = unsafe { NodeRef::from_cell(document, &main_thread) };
     run_focus_fixup_rule(&mut main_thread, document);
+}
+
+/// Publishes whether the rows built for `node`, a node of the user agent shadow tree of a text control, sit in the
+/// focused text control, which is what a caret is painted inside. The overflow pass reserves a pixel for the caret, so
+/// it reads the published answer rather than asking the document who has focus.
+///
+/// The answer moves only when the focused area does, or when a node arrives in the focused control's shadow tree, and a
+/// node in no user agent shadow tree never holds it, so the published set holds one control's shadow tree at a time.
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_publish_is_in_focused_text_control(
+    node: &NodeCell,
+    is_in_focused_text_control: bool,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let read = node.read(&main_thread);
+    let (Some(style_node), Some(host)) = (read.core().style_node_id(), read.document_core().style_engine_host()) else {
+        return;
+    };
+    // A node that is not in the focused text control is published as such only once a layout tree exists, before which
+    // nothing has published that it is.
+    if !is_in_focused_text_control && !host.host_tables().has_layout_arena() {
+        return;
+    }
+    crate::layout::layout_changes::set_identity_in_focused_text_control(host, style_node, is_in_focused_text_control);
 }

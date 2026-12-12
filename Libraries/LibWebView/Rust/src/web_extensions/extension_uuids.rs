@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use super::profile_files::{self, MissingDirectory};
+
 /// Whether the text is a UUID as this makes them: 36 lowercase hexadecimal digits and dashes, in groups of 8-4-4-4-12.
 pub fn is_valid_uuid(text: &str) -> bool {
     let groups: Vec<&str> = text.split('-').collect();
@@ -65,6 +67,9 @@ struct Entry {
 pub enum UuidError {
     /// The ID belongs to the extension that was first loaded from another directory, whose path this is.
     BoundToAnotherDirectory(String),
+    /// Another process of the profile bound the ID to the same directory meanwhile, with another UUID, which is now the
+    /// one that lookup() gives.
+    BoundMeanwhile(String),
     /// The file could not be written.
     Write(String),
 }
@@ -175,8 +180,14 @@ impl ExtensionUuids {
     /// directory gets none.
     pub fn uuid_for(&mut self, id: &str, directory: &Path) -> Result<String, UuidError> {
         let uuid = self.lookup(id, directory)?;
-        self.bind(id, directory, &uuid).map_err(UuidError::Write)?;
-        Ok(uuid)
+        match self.bind(id, directory, &uuid) {
+            Err(UuidError::BoundMeanwhile(_)) => {
+                let uuid = self.lookup(id, directory)?;
+                self.bind(id, directory, &uuid)?;
+                Ok(uuid)
+            }
+            result => result.map(|()| uuid),
+        }
     }
 
     /// The UUID that the extension with the ID that is loaded from the directory, a canonical path, would get from
@@ -202,9 +213,14 @@ impl ExtensionUuids {
         })
     }
 
+    /// Whether the file binds the ID to a UUID, as it held it when it was last read. A pinned UUID is never bound.
+    pub fn is_bound(&self, id: &str) -> bool {
+        !self.pinned_uuids.contains_key(id) && self.entries.contains_key(id)
+    }
+
     /// Binds the ID to the directory with the UUID that lookup() gave, and writes it to the file if that is new. Keeps
     /// nothing if the file cannot be written.
-    pub fn bind(&mut self, id: &str, directory: &Path, uuid: &str) -> Result<(), String> {
+    pub fn bind(&mut self, id: &str, directory: &Path, uuid: &str) -> Result<(), UuidError> {
         if self.pinned_uuids.contains_key(id) {
             return Ok(());
         }
@@ -212,11 +228,13 @@ impl ExtensionUuids {
             uuid: uuid.to_owned(),
             directory: Some(directory.as_os_str().as_encoded_bytes().to_vec()),
         };
-        self.update(|entries| {
+        let mut bound_to_this_directory = false;
+        let result = self.update(|entries| {
             // NB: Another process of the profile may have bound the ID, or given out the UUID, since lookup().
             match entries.get(id) {
                 Some(existing) if existing == &entry => return Ok(false),
                 Some(existing) if existing.uuid != entry.uuid || existing.directory.is_some() => {
+                    bound_to_this_directory = existing.directory == entry.directory;
                     return Err(format!("Another process bound the extension ID {id} meanwhile"));
                 }
                 _ => {}
@@ -231,19 +249,79 @@ impl ExtensionUuids {
             }
             entries.insert(id.to_owned(), entry.clone());
             Ok(true)
+        });
+        result.map_err(|message| {
+            if bound_to_this_directory {
+                UuidError::BoundMeanwhile(message)
+            } else {
+                UuidError::Write(message)
+            }
         })
     }
 
     /// Forgets the UUID of the extension with the ID, and the directory the ID is bound to, so that the extension is
-    /// new to the profile the next time that it loads, from whatever directory. Returns whether there was anything to
-    /// forget.
-    pub fn forget(&mut self, id: &str) -> Result<bool, String> {
-        let mut forgotten = false;
-        self.update(|entries| {
-            forgotten = entries.remove(id).is_some();
-            Ok(forgotten)
-        })?;
-        Ok(forgotten)
+    /// new to the profile the next time that it loads, from whatever directory. Returns the UUID it had, if there was
+    /// anything to forget. Under the lock of the file, so that no other process of the profile binds the ID meanwhile,
+    /// what was kept for the UUID is deleted first, and a failure to delete it leaves the UUID for the next attempt.
+    pub fn forget(
+        &mut self,
+        id: &str,
+        delete_what_was_kept: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<Option<String>, String> {
+        self.forget_if(id, |_| true, delete_what_was_kept)
+    }
+
+    /// Forgets the UUID of the extension with the ID as forget() does, but only if the ID is bound to the directory, a
+    /// canonical path, so that what another extension with the ID uses is kept.
+    pub fn forget_if_bound_to(
+        &mut self,
+        id: &str,
+        directory: &Path,
+        delete_what_was_kept: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<Option<String>, String> {
+        let directory = directory.as_os_str().as_encoded_bytes();
+        self.forget_if(
+            id,
+            |entry| entry.directory.as_deref() == Some(directory),
+            delete_what_was_kept,
+        )
+    }
+
+    fn forget_if(
+        &mut self,
+        id: &str,
+        condition: impl Fn(&Entry) -> bool,
+        delete_what_was_kept: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<Option<String>, String> {
+        let Some(path) = self.path.clone() else {
+            let Some(entry) = self.entries.get(id).filter(|entry| condition(entry)) else {
+                return Ok(None);
+            };
+            let uuid = entry.uuid.clone();
+            delete_what_was_kept(&uuid)?;
+            self.entries.remove(id);
+            return Ok(Some(uuid));
+        };
+        // NB: A file that holds nothing to forget is not locked, so that forgetting writes nothing to a new profile.
+        self.entries = Self::read_entries(&path)?;
+        if !self.entries.get(id).is_some_and(&condition) {
+            return Ok(None);
+        }
+
+        // NB: The lock is released when it is dropped, as when this returns.
+        let _lock = profile_files::lock(&path.with_extension("json.lock"), MissingDirectory::Create)?;
+        self.entries = Self::read_entries(&path)?;
+        let mut entries = self.entries.clone();
+        if !entries.get(id).is_some_and(&condition) {
+            return Ok(None);
+        }
+        let Some(entry) = entries.remove(id) else {
+            return Ok(None);
+        };
+        delete_what_was_kept(&entry.uuid)?;
+        Self::save(Some(&path), &entries)?;
+        self.entries = entries;
+        Ok(Some(entry.uuid))
     }
 
     /// Changes the entries as the file holds them right then, and keeps what it then holds only if writing it worked,
@@ -267,25 +345,8 @@ impl ExtensionUuids {
             return Ok(());
         }
 
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| format!("Could not write {}: {error}", path.display()))?;
-        }
-        // NB: The lock is a file of its own, as the file of the UUIDs is replaced whole on each write. It is released
-        //     when the file is closed, as when this returns.
-        let lock_path = path.with_extension("json.lock");
-        let lock_error = |error: std::io::Error| format!("Could not lock {}: {error}", lock_path.display());
-        let lock = std::fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(lock_error)?;
-        match lock.lock() {
-            Ok(()) => {}
-            // NB: A profile on a file system without locks still loads extensions, if without the lock.
-            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
-            Err(error) => return Err(lock_error(error)),
-        }
+        // NB: The lock is released when it is dropped, as when this returns.
+        let lock = profile_files::lock(&path.with_extension("json.lock"), MissingDirectory::Create)?;
         self.entries = Self::read_entries(&path)?;
         let mut entries = self.entries.clone();
         if change(&mut entries)? {
@@ -318,16 +379,8 @@ impl ExtensionUuids {
             .collect();
         let text = serde_json::to_string_pretty(&Value::Object(object)).map_err(|error| error.to_string())?;
 
-        let write = || -> std::io::Result<()> {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            // The file is replaced whole, so that it is never left half written.
-            let temporary_path = path.with_extension("json.tmp");
-            std::fs::write(&temporary_path, text)?;
-            std::fs::rename(&temporary_path, path)
-        };
-        write().map_err(|error| format!("Could not write {}: {error}", path.display()))
+        profile_files::replace(path, text.as_bytes(), MissingDirectory::Create)
+            .map_err(|error| format!("Could not write {}: {error}", path.display()))
     }
 }
 
@@ -434,8 +487,9 @@ mod tests {
         let mut uuids = ExtensionUuids::load(Some(&path)).unwrap();
         let uuid = uuids.uuid_for("a@example.com", installed).unwrap();
 
-        // A directory in the way of the temporary file makes every save fail.
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        // A directory in the way of the lock makes every change fail.
+        std::fs::remove_file(path.with_extension("json.lock")).unwrap();
+        std::fs::create_dir(path.with_extension("json.lock")).unwrap();
         assert!(matches!(
             uuids.uuid_for("b@example.com", Path::new("/b")),
             Err(UuidError::Write(_))
@@ -445,7 +499,11 @@ mod tests {
             uuids.uuid_for("b@example.com", Path::new("/c")),
             Err(UuidError::Write(_))
         ));
-        assert!(uuids.forget("a@example.com").is_err());
+        assert!(
+            uuids
+                .forget("a@example.com", |_| panic!("deleted without the lock"))
+                .is_err()
+        );
         assert_eq!(uuids.uuid_for("a@example.com", installed).unwrap(), uuid);
         assert!(uuids.uuid_for("a@example.com", Path::new("/impostor")).is_err());
     }
@@ -470,8 +528,8 @@ mod tests {
         assert_eq!(uuids.uuid_for("a@example.com", installed).unwrap(), uuid);
 
         // Forgetting the ID makes the extension new, wherever it loads from next, and so it gets a new UUID.
-        assert_eq!(uuids.forget("a@example.com"), Ok(true));
-        assert_eq!(uuids.forget("a@example.com"), Ok(false));
+        assert_eq!(uuids.forget("a@example.com", |_| Ok(())), Ok(Some(uuid.clone())));
+        assert_eq!(uuids.forget("a@example.com", |_| Ok(())), Ok(None));
         let mut uuids = ExtensionUuids::load(Some(&path)).unwrap();
         let new_uuid = uuids.uuid_for("a@example.com", impostor).unwrap();
         assert_ne!(new_uuid, uuid);
@@ -499,7 +557,15 @@ mod tests {
         ));
         assert!(third.uuid_for("a@example.com", Path::new("/impostor")).is_err());
         assert_eq!(third.uuid_for("a@example.com", Path::new("/a")).unwrap(), a);
-        assert_eq!(first.forget("b@example.com"), Ok(true));
+        // The first process forgets the binding that the file holds, which it had not read yet, and deletes what was
+        // kept for that one.
+        let mut deleted = None;
+        let forgotten = first.forget("b@example.com", |uuid| {
+            deleted = Some(uuid.to_owned());
+            Ok(())
+        });
+        assert_eq!(forgotten, Ok(Some(b.clone())));
+        assert_eq!(deleted, Some(b.clone()));
         let mut uuids = ExtensionUuids::load(Some(&path)).unwrap();
         assert_ne!(uuids.uuid_for("b@example.com", Path::new("/other")).unwrap(), b);
     }
@@ -511,7 +577,7 @@ mod tests {
         let mut first = ExtensionUuids::load(Some(&path)).unwrap();
         let uuid = first.uuid_for("a@example.com", Path::new("/a")).unwrap();
         let mut second = ExtensionUuids::load(Some(&path)).unwrap();
-        assert_eq!(second.forget("a@example.com"), Ok(true));
+        assert_eq!(second.forget("a@example.com", |_| Ok(())), Ok(Some(uuid.clone())));
         assert_ne!(second.uuid_for("a@example.com", Path::new("/b")).unwrap(), uuid);
 
         assert!(matches!(
@@ -525,11 +591,54 @@ mod tests {
     }
 
     #[test]
+    fn an_id_that_another_process_bound_to_the_same_directory_meanwhile_gets_its_uuid() {
+        let directory = TemporaryDirectory::new("extension-uuids-bound-meanwhile");
+        let path = directory.path.join("uuids.json");
+        let mut first = ExtensionUuids::load(Some(&path)).unwrap();
+        let mut second = ExtensionUuids::load(Some(&path)).unwrap();
+        let mut third = ExtensionUuids::load(Some(&path)).unwrap();
+
+        let looked_up = second.lookup("a@example.com", Path::new("/a")).unwrap();
+        let bound = first.uuid_for("a@example.com", Path::new("/a")).unwrap();
+        assert!(matches!(
+            second.bind("a@example.com", Path::new("/a"), &looked_up),
+            Err(UuidError::BoundMeanwhile(_))
+        ));
+        assert_eq!(second.lookup("a@example.com", Path::new("/a")), Ok(bound.clone()));
+
+        // uuid_for() looks the UUID up once more by itself.
+        assert_eq!(third.uuid_for("a@example.com", Path::new("/a")), Ok(bound));
+    }
+
+    #[test]
+    fn a_lock_that_another_process_keeps_is_given_up_on() {
+        let directory = TemporaryDirectory::new("extension-uuids-kept-lock");
+        let path = directory.path.join("uuids.json");
+        let kept_lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("json.lock"))
+            .unwrap();
+        kept_lock.lock().unwrap();
+        let mut uuids = ExtensionUuids::load(Some(&path)).unwrap();
+        assert!(matches!(
+            uuids.uuid_for("a@example.com", Path::new("/a")),
+            Err(UuidError::Write(_))
+        ));
+        assert!(!path.exists());
+
+        drop(kept_lock);
+        assert!(uuids.uuid_for("a@example.com", Path::new("/a")).is_ok());
+        assert!(path.exists());
+    }
+
+    #[test]
     fn forgetting_what_the_file_does_not_hold_writes_nothing() {
         let directory = TemporaryDirectory::new("extension-uuids-forget-nothing");
         let path = directory.path.join("profile/uuids.json");
         let mut uuids = ExtensionUuids::load(Some(&path)).unwrap();
-        assert_eq!(uuids.forget("a@example.com"), Ok(false));
+        assert_eq!(uuids.forget("a@example.com", |_| Ok(())), Ok(None));
         assert!(!directory.path.join("profile").exists());
     }
 

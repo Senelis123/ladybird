@@ -5954,7 +5954,7 @@ asm_handler_GetByValue:
     lsr x9, x0, #48
     mov w10, #65530
     cmp x9, x10
-    b.ne .Lasm_GetByValue.assert_predicate_failure_298
+    b.ne .Lasm_GetByValue.assert_predicate_failure_300
     ldrb w9, [x21, #3]
     str x0, [x27, x9, lsl #3]
     ldrb w9, [x21, #8]
@@ -5977,7 +5977,7 @@ asm_handler_GetByValue:
     add x2, x2, x24
     cmp x1, #3
     b.eq .Lasm_GetByValue.ssa_block_6
-    cbz x0, .Lasm_GetByValue.assert_predicate_failure_232
+    cbz x0, .Lasm_GetByValue.assert_predicate_failure_234
     ldr x0, [x0, #152]
     cbz x0, .Lasm_GetByValue.assert_failure_3
     ldrh w1, [x21, #6]
@@ -6781,6 +6781,9 @@ asm_handler_IteratorClose_hot_end:
 
 .p2align 4
 asm_handler_IteratorNextUnpack:
+    ldrb w3, [x21, #4]
+    ldr x0, [x27, x3, lsl #3]
+    tbnz x0, #0, .Lasm_IteratorNextUnpack.ssa_block_2
     ldrb w2, [x21, #2]
     ldr x0, [x27, x2, lsl #3]
     lsr x9, x0, #48
@@ -6788,11 +6791,6 @@ asm_handler_IteratorNextUnpack:
     b.ne .Lasm_IteratorNextUnpack.ssa_block_1
     sxtw x0, w0
     tbz w0, #31, 1f
-    b .Lasm_IteratorNextUnpack.ssa_block_1
-1:
-    ldrb w3, [x21, #4]
-    ldr x1, [x27, x3, lsl #3]
-    tbz x1, #0, 1f
     b .Lasm_IteratorNextUnpack.ssa_block_1
 1:
     ldrb w1, [x21, #3]
@@ -6812,7 +6810,7 @@ asm_handler_IteratorNextUnpack:
 1:
     ldr w4, [x1, #16]
     cmp x0, x4
-    b.lo .Lasm_IteratorNextUnpack.ssa_block_7
+    b.lo .Lasm_IteratorNextUnpack.ssa_block_8
     ldrb w9, [x21, #1]
     movz x10, #0x7ffe, lsl #48
     str x10, [x27, x9, lsl #3]
@@ -6823,7 +6821,7 @@ asm_handler_IteratorNextUnpack:
     add x21, x21, #5
     ldr x10, [x19, x9, lsl #3]
     br x10
-.Lasm_IteratorNextUnpack.ssa_block_7:
+.Lasm_IteratorNextUnpack.ssa_block_8:
     ldrb w3, [x1, #14]
     cmp x3, #1
     b.lo .Lasm_IteratorNextUnpack.ssa_block_1
@@ -6844,6 +6842,14 @@ asm_handler_IteratorNextUnpack:
     str x1, [x27, x9, lsl #3]
     movk x0, #0x7ffa, lsl #48
     str x0, [x27, x2, lsl #3]
+    ldrb w9, [x21, #5]
+    add x21, x21, #5
+    ldr x10, [x19, x9, lsl #3]
+    br x10
+.Lasm_IteratorNextUnpack.ssa_block_2:
+    ldrb w9, [x21, #1]
+    movz x10, #0x7ffe, lsl #48
+    str x10, [x27, x9, lsl #3]
     ldrb w9, [x21, #5]
     add x21, x21, #5
     ldr x10, [x19, x9, lsl #3]
@@ -15034,6 +15040,9 @@ asm_handler_GetByValue_cold:
     add x0, x24, w0, uxtw #3
     mov x1, x0
     eor x1, x1, x3
+    mov x4, x3
+    lsr x4, x4, #32
+    eor x1, x1, x4
     mov w4, w1
     movz x9, #0x79b9, lsl #0
     movk x9, #0x9e37, lsl #16
@@ -21451,11 +21460,11 @@ asm_assertion_failure_traps:
     brk #0
 .Lasm_GetByValue.assert_failure_0:
     brk #0
-.Lasm_GetByValue.assert_predicate_failure_298:
+.Lasm_GetByValue.assert_predicate_failure_300:
     brk #0
 .Lasm_GetByValue.assert_failure_2:
     brk #0
-.Lasm_GetByValue.assert_predicate_failure_232:
+.Lasm_GetByValue.assert_predicate_failure_234:
     brk #0
 .Lasm_GetByValue.assert_failure_3:
     brk #0

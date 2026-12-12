@@ -15,6 +15,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use liburl_rust::url::percent_decode_bytes;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourcePathError {
     /// The path does not start with "/".
@@ -29,39 +31,12 @@ pub enum ResourcePathError {
     OutsideOfRoot,
     /// The file is longer than the browser reads.
     TooLarge,
+    /// The file is in a packed extension, which has corrupt data for it.
+    Corrupt,
 }
 
 /// The longest file of an extension that the browser reads.
 pub const MAX_RESOURCE_LENGTH: u64 = 64 * 1024 * 1024;
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-// https://url.spec.whatwg.org/#percent-decode
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-        {
-            output.push(high << 4 | low);
-            index += 3;
-            continue;
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    output
-}
 
 /// The decoded segments of the path of an extension URL, such as ["js", "main.js"] for "/js/main.js".
 pub fn decode_url_path(url_path: &str) -> Result<Vec<String>, ResourcePathError> {
@@ -71,7 +46,7 @@ pub fn decode_url_path(url_path: &str) -> Result<Vec<String>, ResourcePathError>
     relative_path
         .split('/')
         .map(|segment| {
-            let decoded = percent_decode(segment);
+            let decoded = percent_decode_bytes(segment.as_bytes());
             if decoded.iter().any(|byte| matches!(byte, b'/' | b'\\' | 0)) {
                 return Err(ResourcePathError::InvalidCharacter);
             }
@@ -130,11 +105,6 @@ pub fn resolve(root: &Path, url_path: &str) -> Result<ResolvedResource, Resource
         path: canonical_path,
         relative_path,
     })
-}
-
-/// Reads a file that resolve() found.
-pub fn read(resource: &ResolvedResource) -> Result<Vec<u8>, ResourcePathError> {
-    read_at_most(&resource.path, MAX_RESOURCE_LENGTH)
 }
 
 /// Reads the file at the path, which resolve() found, if it is a regular file of at most the length. Its type and
@@ -212,7 +182,7 @@ pub(crate) mod tests {
         let (_directory, root) = fixture();
         let resource = resolve(&root, "/js/main.js").unwrap();
         assert_eq!(resource.relative_path, "js/main.js");
-        assert_eq!(read(&resource).unwrap(), b"main");
+        assert_eq!(read_at_most(&resource.path, MAX_RESOURCE_LENGTH).unwrap(), b"main");
         assert_eq!(
             resolve(&root, "/name%20with%20space.js").unwrap().relative_path,
             "name with space.js"
@@ -226,7 +196,10 @@ pub(crate) mod tests {
         assert_eq!(resolve(&root, "/missing.js").unwrap_err(), ResourcePathError::NotFound);
         assert_eq!(resolve(&root, "/js/").unwrap_err(), ResourcePathError::InvalidSegment);
         let directory = resolve(&root, "/js").unwrap();
-        assert_eq!(read(&directory).unwrap_err(), ResourcePathError::NotFound);
+        assert_eq!(
+            read_at_most(&directory.path, MAX_RESOURCE_LENGTH).unwrap_err(),
+            ResourcePathError::NotFound
+        );
         assert_eq!(resolve(&root, "/").unwrap_err(), ResourcePathError::InvalidSegment);
     }
 
@@ -241,7 +214,10 @@ pub(crate) mod tests {
         assert!(status.success());
         // NB: Opening a FIFO for reading blocks until something opens it for writing, so this would never return.
         let resource = resolve(&root, "/icon.png").unwrap();
-        assert_eq!(read(&resource).unwrap_err(), ResourcePathError::NotFound);
+        assert_eq!(
+            read_at_most(&resource.path, MAX_RESOURCE_LENGTH).unwrap_err(),
+            ResourcePathError::NotFound
+        );
     }
 
     #[test]
@@ -251,9 +227,15 @@ pub(crate) mod tests {
         // NB: The file is sparse, so it takes no room on disk.
         file.set_len(MAX_RESOURCE_LENGTH + 1).unwrap();
         let resource = resolve(&root, "/large.bin").unwrap();
-        assert_eq!(read(&resource).unwrap_err(), ResourcePathError::TooLarge);
+        assert_eq!(
+            read_at_most(&resource.path, MAX_RESOURCE_LENGTH).unwrap_err(),
+            ResourcePathError::TooLarge
+        );
         file.set_len(MAX_RESOURCE_LENGTH).unwrap();
-        assert_eq!(read(&resource).unwrap().len() as u64, MAX_RESOURCE_LENGTH);
+        assert_eq!(
+            read_at_most(&resource.path, MAX_RESOURCE_LENGTH).unwrap().len() as u64,
+            MAX_RESOURCE_LENGTH
+        );
         assert_eq!(
             read_at_most(&resource.path, 4).unwrap_err(),
             ResourcePathError::TooLarge

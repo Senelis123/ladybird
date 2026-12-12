@@ -49,7 +49,7 @@
 #include <LibWeb/HTML/TagNames.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/NotificationsAPI/Notification.h>
@@ -358,7 +358,9 @@ void Page::process_screenshot_requests()
                 cancel_screenshot(task.request_id);
                 continue;
             }
-            auto rect = enclosing_device_rect(Painting::border_box_rect_of_fragments(*layout_node));
+            CSSPixelRect border_box_rect_of_fragments;
+            Layout::RustFFI::layout_script_paintable_border_box_rect_of_fragments(layout_node->document_host(), Layout::Node::slot_id(layout_node), &border_box_rect_of_fragments);
+            auto rect = enclosing_device_rect(border_box_rect_of_fragments);
             // The box's client rect is where it shows in the viewport, past every scroll that moves it (or none, for a
             // fixed box).
             auto client_rect = Painting::bounding_client_rect(*layout_node, Painting::viewport_mapping(layout_node->document()));
@@ -1599,19 +1601,49 @@ void Page::file_picker_closed(Span<HTML::SelectedFile> selected_files)
     }
 }
 
-void Page::did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Vector<Web::HTML::SelectItem> items)
+bool Page::did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Vector<Web::HTML::SelectItem> items)
 {
-    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::None) {
-        m_pending_non_blocking_dialog = PendingNonBlockingDialog::Select;
-        m_pending_non_blocking_dialog_target = move(target);
-        m_client->page_did_request_select_dropdown(local_root_id, content_position, minimum_width, move(items));
+    // A picker left pending by a select that's gone, or by one in a document that's no longer fully active, blocks
+    // nothing: That select can't take the choice.
+    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select) {
+        auto pending_target = m_pending_non_blocking_dialog_target.ptr();
+        if (!pending_target || !pending_target->document().is_fully_active()) {
+            m_pending_non_blocking_dialog = PendingNonBlockingDialog::None;
+            m_pending_non_blocking_dialog_target = nullptr;
+            m_select_dropdown_items.clear();
+        }
     }
+
+    // The select whose picker shows sends its options again when they change.
+    bool updates_the_picker = m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select && m_pending_non_blocking_dialog_target.ptr() == target.ptr();
+    if (m_pending_non_blocking_dialog != PendingNonBlockingDialog::None && !updates_the_picker)
+        return false;
+    // A choice comes back with the ID of the request that showed its picker, so one made in a picker that has since
+    // closed doesn't reach the select of the next.
+    if (!updates_the_picker)
+        ++m_select_dropdown_request_id;
+    m_pending_non_blocking_dialog = PendingNonBlockingDialog::Select;
+    m_pending_non_blocking_dialog_target = move(target);
+    m_select_dropdown_items = items;
+    m_client->page_did_request_select_dropdown(m_select_dropdown_request_id, local_root_id, content_position, minimum_width, move(items));
+    return true;
 }
 
-void Page::select_dropdown_closed(Optional<u32> const& selected_item_id)
+void Page::close_select_dropdown_of(HTML::HTMLSelectElement const& select)
 {
-    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select) {
+    if (m_pending_non_blocking_dialog != PendingNonBlockingDialog::Select || m_pending_non_blocking_dialog_target.ptr().ptr() != &select)
+        return;
+    m_pending_non_blocking_dialog = PendingNonBlockingDialog::None;
+    m_pending_non_blocking_dialog_target = nullptr;
+    m_select_dropdown_items.clear();
+    m_client->page_did_close_select_dropdown();
+}
+
+void Page::select_dropdown_closed(u64 request_id, Optional<u32> const& selected_item_id)
+{
+    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select && request_id == m_select_dropdown_request_id) {
         m_pending_non_blocking_dialog = PendingNonBlockingDialog::None;
+        m_select_dropdown_items.clear();
 
         if (m_pending_non_blocking_dialog_target) {
             auto& select_element = as<HTML::HTMLSelectElement>(*m_pending_non_blocking_dialog_target);
@@ -2301,7 +2333,7 @@ void Page::copy_context_menu_image()
         return;
     // NB: The copy holds the image's own pixels, which an image shown smaller than its natural size may only have once it
     //     is decoded at its full size, so that waits until the copy is asked for.
-    auto frame = image_element->default_image_frame();
+    auto frame = HTML::shown_image_of(*image_element)->default_frame();
     if (!frame.has_value())
         return;
     auto encoded = Gfx::PNGWriter::encode(*frame->bitmap_sharing_pixels());

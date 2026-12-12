@@ -10,6 +10,7 @@
 #include <AK/Error.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
+#include <AK/RefPtr.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
 #include <LibWebView/Export.h>
@@ -23,6 +24,55 @@ struct ExtensionRegistry;
 }
 
 namespace WebView {
+
+// What the user is asked before an extension is installed from a file. The text comes from the package, made fit to
+// show in the browser's UI.
+struct ExtensionInstallPrompt {
+    u64 request_id { 0 };
+    String id;
+    String name;
+    String version;
+    Vector<String> api_permissions;
+    Vector<String> hosts;
+    bool all_websites { false };
+    Optional<String> installed_version;
+};
+
+// An extension that the user installed.
+struct InstalledExtension {
+    String id;
+    String name;
+    String version;
+    bool enabled { false };
+    bool is_loaded { false };
+    bool is_update_pending { false };
+    // Marked removed, as while it was loaded.
+    bool removed { false };
+    // Removed, and deleted at the next start, rather than removed by a removal that failed.
+    bool is_removal_pending { false };
+};
+
+// What became of an extension that the user installed, enabled or removed.
+enum class InstalledExtensionChange : u8 {
+    // Nothing, as for an install that the user declined.
+    Nothing,
+    // The change takes effect at the next start, as the extension is loaded.
+    AtNextStart,
+    // The extension may load now, which load_installed() does.
+    LoadNow,
+    // The extension is loaded, and stops now, which unloading it does.
+    UnloadNow,
+    // The extension is loaded, and a new version of it runs now, which unloading it and then load_installed() do.
+    ReloadNow,
+    Done,
+};
+
+// Whether a browser owns its profile, as the one browser of the profile that runs with a UI does, rather than running
+// next to that one, as a headless browser may.
+enum class ProfileOwnership : u8 {
+    Owner,
+    NotOwner,
+};
 
 // The WebExtensions that the browser has loaded. The Hub is the authority on them: which extensions there are, what
 // their files are, and what each may do.
@@ -42,10 +92,42 @@ public:
     // --forget-extension.
     ErrorOr<void, String> forget(StringView id);
 
+    // Gives the extension with the ID the UUID, which is never written to the file, so that tests know its URLs.
+    ErrorOr<void, String> pin_uuid_for_testing(StringView id, StringView uuid);
+
     // Loads the extension in the directory, which must be an absolute path.
     ErrorOr<NonnullRefPtr<Extension>, String> load(StringView directory);
+    // Loads the extension in the directory as a new one, with an ID of its own if its manifest declares none, so that a
+    // test can load it once for each copy of itself that runs.
+    ErrorOr<NonnullRefPtr<Extension>, String> load_with_new_id_for_testing(StringView directory);
+    // Forgets the extension, which stops it, so that another with its ID may load. See Application::unload_extension().
+    void unload(Extension&);
+    // Loads the extension with the ID, which was unloaded, again from where it last loaded, so that what changed in its
+    // files applies.
+    ErrorOr<NonnullRefPtr<Extension>, String> load_again(StringView id);
+
+    // The extensions that the user installed from files. See installed.rs.
+    Vector<String> take_installed_warnings();
+    // Gives the IDs of the installed extensions that load at the start. The browser that owns the profile first deletes
+    // those that the user removed, and the packages of installs that were never answered.
+    Vector<String> prepare_installed_for_start(ProfileOwnership, Vector<String>& warnings);
+    ErrorOr<NonnullRefPtr<Extension>, String> load_installed(StringView id);
+    // Copies the package at the path into the profile and checks it, for the user to accept or decline.
+    ErrorOr<ExtensionInstallPrompt, String> begin_install(StringView path);
+    struct InstallAnswer {
+        String id;
+        InstalledExtensionChange change { InstalledExtensionChange::Nothing };
+    };
+    ErrorOr<InstallAnswer, String> answer_install(u64 request_id, bool accepted);
+    Vector<InstalledExtension> installed() const;
+    ErrorOr<InstalledExtensionChange, String> set_installed_enabled(StringView id, bool enabled);
+    ErrorOr<InstalledExtensionChange, String> remove_installed(StringView id);
 
     Vector<NonnullRefPtr<Extension>> const& extensions() const { return m_extensions; }
+    RefPtr<Extension> find_by_id(StringView id) const;
+    RefPtr<Extension> find_by_uuid(StringView uuid) const;
+    // The extension whose files the URL names, if it is an extension URL of a loaded extension.
+    RefPtr<Extension> extension_for_url(URL::URL const&) const;
 
 private:
     FFI::ExtensionRegistry* m_registry { nullptr };

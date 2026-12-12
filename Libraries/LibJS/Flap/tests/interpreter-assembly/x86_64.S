@@ -5982,7 +5982,7 @@ asm_handler_GetByValue:
     mov r11, rax
     shr r11, 48
     cmp r11w, 65530
-    jne .Lasm_GetByValue.assert_predicate_failure_298
+    jne .Lasm_GetByValue.assert_predicate_failure_300
     movzx r11d, BYTE PTR [r14 + r13 + 3]
     mov QWORD PTR [rbx + r11 * 8], rax
     add r13d, 8
@@ -6007,7 +6007,7 @@ asm_handler_GetByValue:
     cmp rcx, 3
     je .Lasm_GetByValue.ssa_block_6
     test rax, rax
-    jz .Lasm_GetByValue.assert_predicate_failure_232
+    jz .Lasm_GetByValue.assert_predicate_failure_234
     mov rax, QWORD PTR [rax + 152]
     test rax, rax
     jz .Lasm_GetByValue.assert_failure_3
@@ -6864,6 +6864,10 @@ asm_handler_IteratorClose_hot_end:
 
 .p2align 6
 asm_handler_IteratorNextUnpack:
+    movzx esi, BYTE PTR [r14 + r13 + 4]
+    mov rax, QWORD PTR [rbx + rsi * 8]
+    test eax, 1
+    jnz .Lasm_IteratorNextUnpack.ssa_block_2
     movzx edx, BYTE PTR [r14 + r13 + 2]
     mov rax, QWORD PTR [rbx + rdx * 8]
     mov r11, rax
@@ -6873,10 +6877,6 @@ asm_handler_IteratorNextUnpack:
     movsxd rax, eax
     test eax, eax
     js .Lasm_IteratorNextUnpack.ssa_block_1
-    movzx esi, BYTE PTR [r14 + r13 + 4]
-    mov rcx, QWORD PTR [rbx + rsi * 8]
-    test ecx, 1
-    jnz .Lasm_IteratorNextUnpack.ssa_block_1
     movzx ecx, BYTE PTR [r14 + r13 + 3]
     mov rcx, QWORD PTR [rbx + rcx * 8]
     mov r11, rcx
@@ -6893,7 +6893,7 @@ asm_handler_IteratorNextUnpack:
     jnz .Lasm_IteratorNextUnpack.ssa_block_1
     mov edi, DWORD PTR [rcx + 16]
     cmp rax, rdi
-    jb .Lasm_IteratorNextUnpack.ssa_block_7
+    jb .Lasm_IteratorNextUnpack.ssa_block_8
     movabs r11, 9222809086901354496
     movzx eax, BYTE PTR [r14 + r13 + 1]
     mov QWORD PTR [rbx + rax * 8], r11
@@ -6902,7 +6902,7 @@ asm_handler_IteratorNextUnpack:
     add r13d, 5
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
-.Lasm_IteratorNextUnpack.ssa_block_7:
+.Lasm_IteratorNextUnpack.ssa_block_8:
     movzx esi, BYTE PTR [rcx + 14]
     cmp rsi, 1
     jb .Lasm_IteratorNextUnpack.ssa_block_1
@@ -6926,6 +6926,13 @@ asm_handler_IteratorNextUnpack:
     movabs r11, 9221683186994511872
     or rax, r11
     mov QWORD PTR [rbx + rdx * 8], rax
+    add r13d, 5
+    movzx eax, BYTE PTR [r14 + r13]
+    jmp [r12 + rax * 8]
+.Lasm_IteratorNextUnpack.ssa_block_2:
+    movabs r11, 9222809086901354496
+    movzx eax, BYTE PTR [r14 + r13 + 1]
+    mov QWORD PTR [rbx + rax * 8], r11
     add r13d, 5
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
@@ -14641,6 +14648,9 @@ asm_handler_GetByValue_cold:
     lea rax, [r15 + rax * 8]
     mov rcx, rax
     xor rcx, rsi
+    mov rdi, rsi
+    shr rdi, 32
+    xor rcx, rdi
     mov edi, ecx
     imul rdi, rdi, -1640531527
     shr edi, 21
@@ -20829,11 +20839,11 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_GetByValue.assert_failure_0:
     ud2
-.Lasm_GetByValue.assert_predicate_failure_298:
+.Lasm_GetByValue.assert_predicate_failure_300:
     ud2
 .Lasm_GetByValue.assert_failure_2:
     ud2
-.Lasm_GetByValue.assert_predicate_failure_232:
+.Lasm_GetByValue.assert_predicate_failure_234:
     ud2
 .Lasm_GetByValue.assert_failure_3:
     ud2

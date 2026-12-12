@@ -61,10 +61,10 @@
 #include <LibWeb/HTML/PaintConfig.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
-#include <LibWeb/Layout/TextNode.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/AutoScrollHandler.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/MiddleButtonScrollHandler.h>
@@ -81,7 +81,6 @@
 #include <LibWeb/UIEvents/KeyboardEvent.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/UIEvents/PointerTypes.h>
-#include <LibWeb/UIEvents/TextEvent.h>
 #include <LibWeb/UIEvents/Touch.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/Infra/Strings.h>
@@ -313,10 +312,10 @@ static CSS::UserSelect user_select_used_value_for_caret_position(Layout::BegunRe
         VERIFY(staleness != DOM::KnownLayoutStaleness::LayoutOutOfDate);
         VERIFY(staleness != DOM::KnownLayoutStaleness::LayoutTreeNeedsBuild);
         VERIFY(document.layout_is_up_to_date());
-        return layout_node->user_select_used_value();
+        return static_cast<CSS::UserSelect>(DOM::RustFFI::rust_layout_user_select_used_value(&layout_node->document(), layout_node->document_host(), &read, Layout::Node::slot_id(layout_node)));
     }
     if (auto* layout_node = caret_position.layout_node(read))
-        return layout_node->user_select_used_value();
+        return static_cast<CSS::UserSelect>(DOM::RustFFI::rust_layout_user_select_used_value(&layout_node->document(), layout_node->document_host(), &read, Layout::Node::slot_id(layout_node)));
     return CSS::UserSelect::Auto;
 }
 
@@ -775,8 +774,13 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
         if (caret_position.has_value()) {
             document->set_caret_hit_test_debug_rect(caret_position->debug_rect);
             auto layout_node_description = "(gone)"_string;
-            if (auto const* layout_node = caret_position->layout_node(read))
-                layout_node_description = layout_node->debug_description();
+            if (auto const* layout_node = caret_position->layout_node(read)) {
+                StringBuilder builder;
+                DOM::RustFFI::rust_layout_row_describe(&layout_node->document(), layout_node->document_host(), read, Layout::Node::slot_id(layout_node), &builder, [](void* sink, u8 const* bytes, size_t length) {
+                    static_cast<StringBuilder*>(sink)->append(StringView { bytes, length });
+                });
+                layout_node_description = MUST(builder.to_string());
+            }
             auto boundary_description = "(gone)"_utf16;
             if (auto boundary_node = caret_position->boundary_node())
                 boundary_description = boundary_node->debug_description();
@@ -2746,62 +2750,6 @@ void EventHandler::key_input_state(EventHandler* handler, DOM::RustFFI::KeyInput
     handler->fill_key_input_state(*state);
 }
 
-// An input method's keydown has the keyCode 229 and is part of a composition, so a page's key handling leaves it alone.
-// https://w3c.github.io/uievents/#determine-keydown-keyup-keyCode
-static void set_input_method_key_code(DOM::Event& event, u32 key_code)
-{
-    UIEvents::set_keyboard_event_key_code(event, key_code);
-    if (key_code == 229)
-        UIEvents::set_keyboard_event_is_composing(event, true);
-}
-
-static Utf16FlyString const& key_event_name(DOM::RustFFI::KeyEventName name)
-{
-    switch (name) {
-    case DOM::RustFFI::KeyEventName::Keydown:
-        return UIEvents::EventNames::keydown;
-    case DOM::RustFFI::KeyEventName::Keypress:
-        return UIEvents::EventNames::keypress;
-    case DOM::RustFFI::KeyEventName::Keyup:
-        return UIEvents::EventNames::keyup;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-// NB: The content navigable of a navigable container that is a focused area takes the events of keys in its place.
-static bool has_content_navigable(DOM::Node const& focused_area)
-{
-    auto const* navigable_container = as_if<HTML::NavigableContainer>(focused_area);
-    return navigable_container && navigable_container->content_navigable();
-}
-
-DOM::RustFFI::KeyEventOutcome EventHandler::fire_key_event(DOM::Node* target, DOM::RustFFI::KeyEventDescription const* description, EventHandler* state_handler, DOM::RustFFI::KeyInputState* state)
-{
-    using Outcome = DOM::RustFFI::KeyEventOutcome;
-    auto fire = [&](DOM::Node& target, Utf16FlyString const& event_name) {
-        auto event = UIEvents::create_keyboard_event_from_platform_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(target.document())), event_name, static_cast<UIEvents::KeyCode>(description->key), description->modifiers, description->code_point, description->repeat, static_cast<UIEvents::KeyCode>(description->physical_key));
-        if (description->has_key_code)
-            set_input_method_key_code(*event, description->key_code);
-        auto not_cancelled = target.dispatch_event(event);
-        state_handler->fill_key_input_state(*state);
-        return not_cancelled;
-    };
-
-    auto focused_navigable_before = state->focused_navigable;
-    if (!fire(*target, key_event_name(description->name)))
-        return Outcome::Canceled;
-    if (!description->then_keypress || state->focused_navigable != focused_navigable_before || !state->active_document || !state->fully_active)
-        return Outcome::NotCanceled;
-
-    auto& document = as<DOM::Document>(*state->active_document);
-    GC::Ptr<DOM::Node> keypress_target = state->focused_area.ptr();
-    if (keypress_target && has_content_navigable(*keypress_target))
-        return Outcome::NotCanceled;
-    if (!keypress_target)
-        keypress_target = document.body() ?: &document.root();
-    return fire(*keypress_target, UIEvents::EventNames::keypress) ? Outcome::KeypressNotCanceled : Outcome::KeypressCanceled;
-}
-
 static Optional<Utf16String> input_data_string(DOM::RustFFI::InputData const& data)
 {
     if (data.string)
@@ -2811,67 +2759,6 @@ static Optional<Utf16String> input_data_string(DOM::RustFFI::InputData const& da
     return {};
 }
 
-// https://w3c.github.io/uievents/#event-type-textInput
-bool EventHandler::fire_text_input_event(DOM::Node* target, DOM::RustFFI::InputData const* data, EventHandler* state_handler, DOM::RustFFI::KeyInputState* state)
-{
-    auto& document = target->document();
-    UIEvents::UIEventInit event_init {};
-    event_init.bubbles = true;
-    event_init.cancelable = true;
-    event_init.composed = true;
-    event_init.view = document.navigable()->active_window_proxy();
-    auto event = UIEvents::create_text_event(UIEvents::EventNames::textInput, event_init, input_data_string(*data).value_or({}), HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(document)));
-    event->set_is_trusted(true);
-    auto not_cancelled = target->dispatch_event(event);
-    state_handler->fill_key_input_state(*state);
-    return not_cancelled;
-}
-
-static Utf16FlyString const& input_type_name(DOM::RustFFI::InputType input_type)
-{
-    using InputType = DOM::RustFFI::InputType;
-    switch (input_type) {
-    case InputType::InsertText:
-        return UIEvents::InputTypes::insertText;
-    case InputType::InsertLineBreak:
-        return UIEvents::InputTypes::insertLineBreak;
-    case InputType::InsertParagraph:
-        return UIEvents::InputTypes::insertParagraph;
-    case InputType::InsertFromPaste:
-        return UIEvents::InputTypes::insertFromPaste;
-    case InputType::InsertReplacementText:
-        return UIEvents::InputTypes::insertReplacementText;
-    case InputType::DeleteContentBackward:
-        return UIEvents::InputTypes::deleteContentBackward;
-    case InputType::DeleteContentForward:
-        return UIEvents::InputTypes::deleteContentForward;
-    case InputType::DeleteWordBackward:
-        return UIEvents::InputTypes::deleteWordBackward;
-    case InputType::DeleteWordForward:
-        return UIEvents::InputTypes::deleteWordForward;
-    case InputType::DeleteHardLineForward:
-        return UIEvents::InputTypes::deleteHardLineForward;
-    case InputType::DeleteByCut:
-        return UIEvents::InputTypes::deleteByCut;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-bool EventHandler::fire_beforeinput_event(DOM::Node* target, DOM::RustFFI::BeforeInputEventDescription const* description, EventHandler* state_handler, DOM::RustFFI::KeyInputState* state)
-{
-    GC::RootVector<GC::Ref<DOM::StaticRange>> target_ranges;
-    if (auto const& range = description->target_range; range.start_container)
-        target_ranges.append(GC::Heap::the().allocate<DOM::StaticRange>(*range.start_container, range.start_offset, *range.end_container, range.end_offset));
-    UIEvents::InputEventOptions input_event_init;
-    if (auto data = input_data_string(description->data); data.has_value())
-        input_event_init.data = data.release_value();
-    input_event_init.input_type = input_type_name(description->input_type);
-    auto event = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, input_event_init, target_ranges, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(target->document())));
-    auto not_cancelled = target->dispatch_event(event);
-    state_handler->fill_key_input_state(*state);
-    return not_cancelled;
-}
-
 static InputEventsTarget& input_events_target_of(DOM::Node& node, DOM::RustFFI::InputEventsTargetKind kind)
 {
     if (kind == DOM::RustFFI::InputEventsTargetKind::EditingHost)
@@ -2879,37 +2766,11 @@ static InputEventsTarget& input_events_target_of(DOM::Node& node, DOM::RustFFI::
     return as<HTML::FormAssociatedTextControlElement>(node);
 }
 
-DOM::RustFFI::InputEventSequenceOutcome EventHandler::fire_input_event_sequence(DOM::Node* target, DOM::RustFFI::InputEventSequence* sequence, EventHandler* state_handler, DOM::RustFFI::KeyInputState* state)
-{
-    using Outcome = DOM::RustFFI::InputEventSequenceOutcome;
-    if (!fire_beforeinput_event(target, &sequence->beforeinput, state_handler, state))
-        return Outcome::BeforeInputCanceled;
-
-    // NB: A document that is gone or not fully active fires no textInput event, which leaves the edit to be made.
-    if (state->active_document && state->fully_active) {
-        if (GC::Ptr<DOM::Node> focused_area = state->focused_area.ptr()) {
-            if (has_content_navigable(*focused_area))
-                return Outcome::TextInputLeftToTheSteps;
-            if (!fire_text_input_event(focused_area.ptr(), &sequence->text_input_data, state_handler, state))
-                return Outcome::TextInputCanceled;
-        }
-    }
-
-    // NB: libweb_rust makes an insertion itself, see Rust/src/html/key_input.rs.
-    if (sequence->edit == DOM::RustFFI::InputEventsTargetEdit::Insert) {
-        sequence->insert_input_type = input_type_name(sequence->beforeinput.input_type).raw_identity();
-        sequence->editing_services = Editing::editing_services(sequence->edit_target->document());
-        return Outcome::InsertionLeftToTheSteps;
-    }
-    input_events_target_edit(sequence->edit_target.ptr(), sequence->edit_target_kind, sequence->edit, sequence->beforeinput.input_type, &sequence->edit_data, sequence->typed_code_point, nullptr);
-    return Outcome::Edited;
-}
-
 bool EventHandler::input_events_target_edit(DOM::Node* node, DOM::RustFFI::InputEventsTargetKind kind, DOM::RustFFI::InputEventsTargetEdit edit, DOM::RustFFI::InputType input_type, DOM::RustFFI::InputData const* data, u32 typed_code_point, DOM::RustFFI::TargetRange* range)
 {
     using Edit = DOM::RustFFI::InputEventsTargetEdit;
     auto& target = input_events_target_of(*node, kind);
-    auto const& input_type_string = input_type_name(input_type);
+    auto const& input_type_string = UIEvents::InputTypes::input_type_name(input_type);
     switch (edit) {
     case Edit::Insert:
         target.handle_insert(input_type_string, input_data_string(*data).value_or({}));
@@ -3352,7 +3213,7 @@ void EventHandler::move_caret_for_context_menu_press(Layout::BegunRead const& re
         return;
 
     // The caret position may lie in selectable text beside a node that is not selectable itself.
-    if (auto const* hit_layout_node = hit_node.layout_node(read); hit_layout_node && !hit_node.is_editable_or_editing_host() && hit_layout_node->user_select_used_value() == CSS::UserSelect::None)
+    if (auto const* hit_layout_node = hit_node.layout_node(read); hit_layout_node && !hit_node.is_editable_or_editing_host() && static_cast<CSS::UserSelect>(DOM::RustFFI::rust_layout_user_select_used_value(&hit_layout_node->document(), hit_layout_node->document_host(), &read, Layout::Node::slot_id(hit_layout_node))) == CSS::UserSelect::None)
         return;
 
     auto caret_position = caret_position_for_mouse_selection(read, document, visual_viewport_position, hit_node, editing_host);
@@ -4060,7 +3921,7 @@ struct WordBoundaries {
     size_t end_offset;
 };
 
-static WordBoundaries word_boundaries_at(DOM::Document& document, DOM::Text& hit_node, Layout::TextNode const& layout_text_node, size_t offset)
+static WordBoundaries word_boundaries_at(DOM::Document& document, DOM::Text& hit_node, Layout::Node const& layout_text_node, size_t offset)
 {
     Layout::RustFFI::FfiDomTextRange range {};
     if (Layout::RustFFI::layout_text_inline_word_range(layout_text_node.document_host(), Layout::Node::slot_id(&layout_text_node), offset, &range)) {
@@ -4073,7 +3934,7 @@ static WordBoundaries word_boundaries_at(DOM::Document& document, DOM::Text& hit
             && range.start_offset <= start->length() && range.end_offset <= end->length() && end->is_following(*start))
             return { *start, range.start_offset, *end, range.end_offset };
     }
-    auto word_range = layout_text_node.word_range_at(offset);
+    auto word_range = Layout::RustFFI::layout_text_word_range(layout_text_node.document_host(), Layout::Node::slot_id(&layout_text_node), offset);
     return { hit_node, word_range.start, hit_node, word_range.start + word_range.length };
 }
 
@@ -4085,8 +3946,8 @@ bool EventHandler::initiate_word_selection(Layout::BegunRead const& read, DOM::D
 
     auto& hit_node = *boundary_node;
     auto hit_index = caret_position.boundary.offset;
-    auto const* hit_layout_text_node = as_if<Layout::TextNode>(caret_position.boundary_layout_node(read));
-    if (!hit_layout_text_node)
+    auto const* hit_layout_text_node = caret_position.boundary_layout_node(read);
+    if (!hit_layout_text_node || !hit_layout_text_node->is_text_node())
         return false;
 
     auto word = word_boundaries_at(document, hit_node, *hit_layout_text_node, hit_index);
@@ -4128,8 +3989,8 @@ bool EventHandler::select_word_at_position(Layout::BegunRead const& read, DOM::D
     //     if the pointer is on it.
     auto word_position = *caret_position;
     auto* text = as_if<DOM::Text>(word_position.boundary_node().ptr());
-    auto const* layout_text_node = as_if<Layout::TextNode>(word_position.boundary_layout_node(read));
-    if (text && layout_text_node && word_position.boundary.offset > 0) {
+    auto const* layout_text_node = word_position.boundary_layout_node(read);
+    if (text && layout_text_node && layout_text_node->is_text_node() && word_position.boundary.offset > 0) {
         auto viewport_position = document.visual_viewport()->map_to_layout_viewport(visual_viewport_position);
         auto word_contains_pointer = [&](size_t offset) {
             auto word = word_boundaries_at(document, *text, *layout_text_node, offset);
@@ -4192,8 +4053,8 @@ bool EventHandler::select_context_menu_text(Layout::BegunRead const& read, DOM::
 
     auto user_select = user_select_used_value_for_caret_position(read, *caret_position);
     auto* hit_node = as_if<DOM::Text>(caret_position->boundary_node().ptr());
-    auto const* hit_layout_text_node = as_if<Layout::TextNode>(caret_position->boundary_layout_node(read));
-    if (user_select == CSS::UserSelect::None || !hit_node || !hit_layout_text_node)
+    auto const* hit_layout_text_node = caret_position->boundary_layout_node(read);
+    if (user_select == CSS::UserSelect::None || !hit_node || !hit_layout_text_node || !hit_layout_text_node->is_text_node())
         return false;
 
     // A link's text selects the whole link, unless the link is editable. Text that reaches the link through a shadow tree
@@ -4219,7 +4080,7 @@ bool EventHandler::select_context_menu_text(Layout::BegunRead const& read, DOM::
         range = DOM::Range::create(*hit_node, token_start, *hit_node, token_end);
     if (!range) {
         for (auto offset : { caret_position->boundary.offset, max(caret_position->boundary.offset, 1u) - 1 }) {
-            auto word_range = hit_layout_text_node->word_range_at(offset);
+            auto word_range = Layout::RustFFI::layout_text_word_range(hit_layout_text_node->document_host(), Layout::Node::slot_id(hit_layout_text_node), offset);
             range = DOM::Range::create(*hit_node, word_range.start, *hit_node, word_range.start + word_range.length);
             if (range_contains_viewport_position(*range, coordinates.viewport_position))
                 break;
@@ -4312,7 +4173,7 @@ void EventHandler::apply_mouse_selection(Layout::BegunRead const& read, CSSPixel
     //         https://drafts.csswg.org/css-ui/#valdef-user-select-none
     if (!constraint_scope) {
         if (auto hit = document.hit_test(read, visual_viewport_position); hit.has_value() && !hit->is_text_fragment) {
-            if (auto const* hit_box = as_if<Layout::NodeWithStyle>(hit->layout_node(read)); hit_box && (hit_box->is_absolutely_positioned() || hit_box->is_fixed_position()) && hit_box->user_select_used_value() == CSS::UserSelect::None)
+            if (auto const* hit_box = as_if<Layout::NodeWithStyle>(hit->layout_node(read)); hit_box && (hit_box->is_absolutely_positioned() || hit_box->is_fixed_position()) && static_cast<CSS::UserSelect>(DOM::RustFFI::rust_layout_user_select_used_value(&hit_box->document(), hit_box->document_host(), &read, Layout::Node::slot_id(hit_box))) == CSS::UserSelect::None)
                 return;
         }
     }
@@ -4341,8 +4202,8 @@ void EventHandler::apply_mouse_selection(Layout::BegunRead const& read, CSSPixel
         DOM::RustFFI::GranularSelectionPoints points {};
         bool extended = false;
         if (m_selection_mode == SelectionMode::Word) {
-            auto const* text_layout_node = as_if<Layout::TextNode>(focus_boundary.node.bound_layout_node(read, *caret_position->arena));
-            if (!text_layout_node)
+            auto const* text_layout_node = focus_boundary.node.bound_layout_node(read, *caret_position->arena);
+            if (!text_layout_node || !text_layout_node->is_text_node())
                 return;
             auto word = word_boundaries_at(document, as<DOM::Text>(*focus_node), *text_layout_node, focus_index);
             extended = DOM::RustFFI::rust_selection_extend_by_granularity(m_selection_origin.ptr(), DOM::RustFFI::MouseSelectionGranularity::Word, focus_node.ptr(), focus_index, word.start_node.ptr(), word.start_offset, word.end_node.ptr(), word.end_offset, &points);
@@ -4566,14 +4427,10 @@ bool EventHandler::dispatch_touch_event(PointerState& pointer, DOM::Node& target
     if (name.is_one_of(UIEvents::EventNames::touchstart, UIEvents::EventNames::touchmove)) {
         bool has_non_passive_listener = false;
         for (auto* event_target = static_cast<DOM::EventTarget*>(&target); event_target; event_target = DOM::get_the_parent(*event_target, *event, target)) {
-            for (auto const& listener : event_target->event_listener_list_matching(name)) {
-                if (!listener->removed() && listener->passive() != true) {
-                    has_non_passive_listener = true;
-                    break;
-                }
-            }
-            if (has_non_passive_listener)
+            if (event_target->has_non_passive_event_listener(name)) {
+                has_non_passive_listener = true;
                 break;
+            }
         }
         event->set_cancelable(has_non_passive_listener);
     }
@@ -5776,9 +5633,7 @@ static Gfx::Cursor resolve_cursor(Layout::NodeWithStyle const& layout_node, Layo
         if (!cursor_style_value)
             cursor_style_value = CSS::ComputedValues::InheritedUIValues::cursor_style_value(cursor);
         VERIFY(cursor_style_value);
-        GC::Ptr<HTML::DecodedImageData> decoded_image_data;
-        if (auto const* observer = cursor_values_owner ? cursor_values_owner->cursor_image_observer(index) : nullptr)
-            decoded_image_data = observer->decoded_image_data();
+        auto decoded_image_data = cursor_values_owner ? cursor_values_owner->style_image_data(Layout::NodeWithStyle::StyleImageList::Cursor, index) : nullptr;
         if (auto image_cursor = cursor_style_value->make_image_cursor(layout_node, decoded_image_data); image_cursor.has_value())
             return image_cursor.release_value();
     }
@@ -5825,7 +5680,7 @@ void EventHandler::update_cursor(Layout::BegunRead const& read, Layout::Node con
             auto* host_node_with_style = host_layout_node ? as_if<Layout::NodeWithStyle>(*host_layout_node) : nullptr;
             auto is_selectable_text_fragment = hit_text_fragment
                 && host_layout_node
-                && host_layout_node->user_select_used_value() != CSS::UserSelect::None;
+                && static_cast<CSS::UserSelect>(DOM::RustFFI::rust_layout_user_select_used_value(&host_layout_node->document(), host_layout_node->document_host(), &read, Layout::Node::slot_id(host_layout_node))) != CSS::UserSelect::None;
 
             if (is_selectable_text_fragment || host_element->is_editable_or_editing_host() || is_over_text_control(*host_element)) {
                 if (host_node_with_style)

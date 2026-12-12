@@ -46,7 +46,7 @@ use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredValue;
 use crate::bindings::world::with_call_context;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::html::message_port::MessagePort;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
@@ -119,7 +119,7 @@ struct ProcessorConstructionTask {
     node: Ref<AudioWorkletNode>,
     scope: CppCell,
     processor_port: Ref<MessagePort>,
-    options_object: Gc<Object>,
+    options_object: StoredValue,
 }
 
 static PROCESSOR_CONSTRUCTION_TASK_CLASS: EmbedderClass<ProcessorConstructionTask> =
@@ -325,10 +325,11 @@ impl AudioWorkletNode {
             //     runs in the worklet's realm, in which it throws.
             let serialized = structured_serialize_with_transfer(cx, processor_options.raw(), &[] as &[Gc<Object>])?;
             let deserialized = with_temporary_execution_context(worklet_realm, || {
-                let worklet_cx = CallContext::new(vm, worklet_realm);
-                structured_deserialize_with_transfer(&worklet_cx, serialized)
-                    .map(|record| record.deserialized)
-                    .map_err(|exception| Exception::Thrown(exception.throw(&worklet_cx)))
+                with_call_context(vm, worklet_realm, |worklet_cx| {
+                    structured_deserialize_with_transfer(worklet_cx, serialized)
+                        .map(|record| record.deserialized)
+                        .map_err(|exception| Exception::Thrown(exception.throw(worklet_cx)))
+                })
             });
             TransferRecord::discard(serialized);
             let value = deserialized?;
@@ -492,7 +493,7 @@ impl AudioWorkletNode {
             node,
             scope,
             processor_port,
-            options_object,
+            options_object: Value::from_object(options_object).into(),
         });
         queue_a_global_task(
             vm,
@@ -513,7 +514,7 @@ impl AudioWorkletNode {
         vm: &Vm,
         scope: &CppCell,
         processor_port: Ref<MessagePort>,
-        options_object: Gc<Object>,
+        options_object: StoredValue,
     ) {
         // 1. Let constructionData be the processor construction data transferred from the control thread.
         // 2. Let processorName, nodeReference and serializedPort be constructionData’s name, node, and port respectively.
@@ -545,16 +546,17 @@ impl AudioWorkletNode {
 
             // 8. Construct a callback function from processorCtor with the argument of deserializedOptions. If any exceptions are thrown in the callback, queue a task to the control thread to fire an event named processorerror at nodeReference using ErrorEvent.
             // AD-HOC: A constructor that returns an object other than an AudioWorkletProcessor fails with a TypeError.
-            let constructed =
-                construct(vm, processor_ctor, &[Value::from_object(options_object)], None).and_then(|object| {
-                    implementation_if_wrapper::<AudioWorkletProcessor>(object).ok_or_else(|| {
-                        vm.throw_completion_with_message::<()>(
-                            ErrorKind::TypeError,
-                            "The processor constructor did not return an AudioWorkletProcessor".to_string(),
-                        )
-                        .unwrap_err()
-                    })
-                });
+            // NB: The options object is of the realm of the worklet, in which it loads as it is.
+            let options_object = with_call_context(vm, worklet_realm, |cx| options_object.load(cx).raw());
+            let constructed = construct(vm, processor_ctor, &[options_object], None).and_then(|object| {
+                implementation_if_wrapper::<AudioWorkletProcessor>(object).ok_or_else(|| {
+                    vm.throw_completion_with_message::<()>(
+                        ErrorKind::TypeError,
+                        "The processor constructor did not return an AudioWorkletProcessor".to_string(),
+                    )
+                    .unwrap_err()
+                })
+            });
             let processor = match constructed {
                 Ok(processor) => Some(processor),
                 Err(error) => {

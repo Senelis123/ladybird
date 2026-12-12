@@ -737,15 +737,6 @@ impl<'a> GraphBuilder<'a, '_> {
             return Ok(None);
         }
         let (lhs, rhs) = (self.read(lhs)?, self.read(rhs)?);
-        let (value, bits) = match (&self.graph.node(lhs).op, &self.graph.node(rhs).op) {
-            (Op::Typeof, _) if let Some(bits) = self.graph.constant_value(rhs) => {
-                (self.graph.node(lhs).inputs[0], bits)
-            }
-            (_, Op::Typeof) if let Some(bits) = self.graph.constant_value(lhs) => {
-                (self.graph.node(rhs).inputs[0], bits)
-            }
-            _ => return Ok(None),
-        };
         let kinds = [
             (strings.number, TypeofKind::Number),
             (strings.undefined, TypeofKind::Undefined),
@@ -756,7 +747,34 @@ impl<'a> GraphBuilder<'a, '_> {
             (strings.bigint, TypeofKind::Bigint),
             (strings.function, TypeofKind::Function),
         ];
-        let Some(&(_, kind)) = kinds.iter().find(|(string, _)| *string == bits) else {
+        let kind_of = |bits| kinds.iter().find(|(string, _)| *string == bits).map(|(_, kind)| *kind);
+        let canonical = |node| match self.graph.node(node).op {
+            Op::Typeof => true,
+            Op::Constant(bits) => kind_of(bits).is_some(),
+            _ => false,
+        };
+        let is_type_name = |node| match self.graph.node(node).op {
+            Op::Phi => self
+                .current_phi_inputs(node)
+                .is_some_and(|inputs| inputs.iter().copied().all(canonical)),
+            _ => canonical(node),
+        };
+        let (value, kind) = match (&self.graph.node(lhs).op, &self.graph.node(rhs).op) {
+            (Op::Typeof, _) if let Some(bits) = self.graph.constant_value(rhs) => {
+                (self.graph.node(lhs).inputs[0], kind_of(bits))
+            }
+            (_, Op::Typeof) if let Some(bits) = self.graph.constant_value(lhs) => {
+                (self.graph.node(rhs).inputs[0], kind_of(bits))
+            }
+            // A merge of type names, like a helper returning either "undefined" or
+            // typeof x, still holds one of the VM's unique strings for these names.
+            (Op::Typeof, Op::Typeof) | (Op::Phi, _) | (_, Op::Phi) if is_type_name(lhs) && is_type_name(rhs) => {
+                let result = self.emit(Op::TaggedEquals { equal }, &[lhs, rhs], Some(Repr::Bool));
+                return self.finish_comparison(result, outcome).map(Some);
+            }
+            _ => return Ok(None),
+        };
+        let Some(kind) = kind else {
             return Ok(None);
         };
         self.assume_no_htmldda_objects();
@@ -1071,10 +1089,23 @@ impl<'a> GraphBuilder<'a, '_> {
     /// string and an integer whose string the VM has.
     fn build_concatenation_paths(&mut self, paths: &mut SlowPaths<'a>, lhs: NodeId, rhs: NodeId, integers: bool) {
         let (lhs, rhs) = (self.tagged(lhs), self.tagged(rhs));
+        // A constant string fixes which operand may need conversion. Avoid building a
+        // second case when that conversion misses the integer string cache.
+        let is_string = |id| {
+            self.graph
+                .constant_value(id)
+                .is_some_and(|bits| value::tag(bits) == value::STRING_TAG)
+        };
+        if is_string(rhs) {
+            let other = self.string_on_path(paths, lhs, integers);
+            self.finish_concatenation(paths, other, rhs);
+            return;
+        }
+        let try_integer_lhs = integers && !is_string(lhs);
         let string = self.branch_to_next_case(paths, BranchCondition::String, &[lhs], true);
         let other = self.string_on_path(paths, rhs, integers);
         self.finish_concatenation(paths, string, other);
-        if integers && self.start_next_case(paths) {
+        if try_integer_lhs && self.start_next_case(paths) {
             let string = self.branch_to_next_case(paths, BranchCondition::String, &[rhs], true);
             let other = self.string_on_path(paths, lhs, true);
             self.finish_concatenation(paths, other, string);
@@ -1139,8 +1170,16 @@ impl<'a> GraphBuilder<'a, '_> {
     }
 
     fn finish_concatenation(&mut self, paths: &mut SlowPaths<'a>, lhs: NodeId, rhs: NodeId) {
-        let result = self.emit(Op::ConcatenateStrings { key: false }, &[lhs, rhs], Some(Repr::Tagged));
-        let result = self.test_not_empty(paths, result);
+        // Both operands have already been converted to strings on this path.
+        let empty = self.runtime.layout.empty_string;
+        let result = if empty != 0 && self.graph.constant_value(lhs) == Some(empty) {
+            rhs
+        } else if empty != 0 && self.graph.constant_value(rhs) == Some(empty) {
+            lhs
+        } else {
+            let result = self.emit(Op::ConcatenateStrings { key: false }, &[lhs, rhs], Some(Repr::Tagged));
+            self.test_not_empty(paths, result)
+        };
         self.end_hot_path(paths, &[result]);
     }
 

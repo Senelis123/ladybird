@@ -66,6 +66,8 @@ public:
     virtual void die() override;
 
     void request_file(Web::PageId page_id, Web::FileRequest);
+    void request_extension_resource(Web::PageId page_id, URL::URL const&, Optional<Web::HTML::CrossProcessId> client_document_id, Web::PageClient::ExtensionResourceCallback);
+    void drop_requested_extension_resources(Web::PageId page_id);
     void request_file_for_webdriver(Web::PageId page_id, u64 command_id, Web::FileRequest);
 
     PageHost& page_host() { return *m_page_host; }
@@ -277,6 +279,7 @@ private:
     virtual void set_geolocation_emulated_position(Web::PageId page_id, WebView::GeolocationPositionData, Optional<u16> error_code) override;
     virtual void geolocation_position_response(Web::PageId page_id, u64 request_id, WebView::GeolocationPositionData, Optional<u16> error_code) override;
     virtual void permission_request_completed(Web::PageId page_id, u64 request_id, Web::Permissions::EffectiveState state) override;
+    virtual void did_answer_extension_popup_request_for_testing(Web::PageId page_id, u64 request_id, String answer) override;
     virtual void notification_shown(Web::PageId page_id, u64 notification_id) override;
     virtual void notification_show_failed(Web::PageId page_id, u64 notification_id) override;
     virtual void notification_clicked(Web::PageId page_id, u64 notification_id) override;
@@ -288,6 +291,8 @@ private:
     virtual void consume_user_activation(Web::PageId page_id, Web::HTML::UserActivationConsumption) override;
     virtual void notify_about_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId document_id) override;
     virtual void set_is_scripting_enabled(Web::PageId page_id, bool) override;
+    virtual void set_top_level_traversable_is_closable_by_script(Web::PageId page_id, bool) override;
+    virtual void set_is_extension_popup(Web::PageId page_id, bool) override;
     virtual void set_zoom_level(Web::PageId page_id, double zoom_level) override;
     virtual void set_maximum_frames_per_second(Web::PageId page_id, double) override;
     virtual void set_screen_shows_high_dynamic_range(Web::PageId page_id, bool) override;
@@ -296,6 +301,12 @@ private:
     virtual void set_window_size(Web::PageId page_id, Web::DevicePixelSize) override;
     virtual void did_complete_window_rect_request(Web::PageId page_id, u64 completion_id) override;
     virtual void handle_file_return(Web::PageId page_id, i32 error, Optional<IPC::File> file, i32 request_id) override;
+    virtual void handle_extension_resource_return(Web::PageId page_id, i32 request_id, Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers) override;
+    virtual void set_hosted_extension(String uuid, String bootstrap_json) override;
+    virtual void deliver_extension_api_response(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 request_id, Optional<String> error, Optional<String> result_json) override;
+    virtual void deliver_extension_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, String event_name, String arguments_json) override;
+    virtual void retire_extension_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token) override;
+    virtual void inject_extension_content(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id, u64 token, Web::WebExtensions::ContentInjection injection) override;
     virtual void blob_url_entry_removed(Utf16String url) override;
     virtual void did_delete_all_cookies(Web::PageId page_id, u64 request_id) override;
     virtual void set_system_visibility_state(Web::PageId page_id, Web::HTML::VisibilityState) override;
@@ -314,7 +325,7 @@ private:
     virtual void color_picker_update(Web::PageId page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) override;
     virtual void date_picker_closed(Web::PageId page_id, Optional<Utf16String> picked_value) override;
     virtual void file_picker_closed(Web::PageId page_id, Vector<Web::HTML::SelectedFile> selected_files) override;
-    virtual void select_dropdown_closed(Web::PageId page_id, Optional<u32> selected_item_id) override;
+    virtual void select_dropdown_closed(Web::PageId page_id, u64 request_id, Optional<u32> selected_item_id) override;
 
     virtual void retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem>) override;
     virtual void did_check_spelling(Web::PageId page_id, u64 request_id, Vector<Web::SpellingError> errors) override;
@@ -419,6 +430,11 @@ private:
     OwnPtr<DevToolsDebugger> m_devtools_debugger;
 
     HashMap<int, Web::FileRequest> m_requested_files {};
+    struct RequestedExtensionResource {
+        Web::PageId page_id { 0 };
+        Web::PageClient::ExtensionResourceCallback on_complete {};
+    };
+    HashMap<int, RequestedExtensionResource> m_requested_extension_resources {};
     int last_id { 0 };
 
     void enqueue_input_event(Web::QueuedInputEvent);

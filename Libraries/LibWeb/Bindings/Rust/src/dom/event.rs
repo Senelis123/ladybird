@@ -24,27 +24,16 @@ mod members {
 
     use ak::{Utf16FlyString, Utf16String};
     use libjs_rust::api::{Array, Gc, MarkedVec, Object, Value};
-    use libweb_rust::dom::bindings::{self as dom_bindings, EventBoolean, EventCell, EventTargetCell};
+    use libweb_rust::dom::bindings::{self as dom_bindings, EventBoolean, EventCell, EventSteps, EventTargetCell};
 
     use super::EventInit;
+    use crate::bindings::WebIdlResult;
     use crate::bindings::conversions::window_proxy_in_realm;
     use crate::bindings::dom_event::DomEvent;
     use crate::bindings::dom_node::wrap_wrappable;
     use crate::bindings::event_target::current_high_resolution_time;
     use crate::bindings::interface::ConstructedCppCell;
     use crate::bindings::world::BrandedCallContext;
-    use crate::bindings::{CallContext, WebIdlResult};
-
-    /// The steps of an event that web_dom_event_steps() runs.
-    #[derive(Clone, Copy)]
-    #[repr(u8)]
-    enum EventSteps {
-        StopPropagation = 0,
-        StopImmediatePropagation = 1,
-        PreventDefault = 2,
-        SetCancelBubble = 3,
-        SetReturnValue = 4,
-    }
 
     /// The values of an event that web_dom_event_window_proxy() finds the WindowProxy of a Window for.
     #[derive(Clone, Copy)]
@@ -62,11 +51,15 @@ mod members {
             composed: bool,
             time_stamp: f64,
         ) -> *mut c_void;
-        fn web_dom_event_type(event: *mut c_void) -> usize;
-        fn web_dom_event_time_stamp(event: *mut c_void) -> f64;
-        fn web_dom_event_steps(event: *mut c_void, which: EventSteps, value: bool);
         fn web_dom_event_window_proxy(window: *mut c_void, which: EventWindowValue) -> *mut c_void;
         fn web_dom_event_init_event(event: *mut c_void, r#type: usize, bubbles: bool, cancelable: bool);
+    }
+
+    /// A new Event whose type is the empty string and whose time stamp is `time_stamp`, for createEvent().
+    pub(crate) fn create_event_for_create_event(time_stamp: f64) -> *mut c_void {
+        let r#type = Utf16String::default();
+        // SAFETY: The call borrows the type.
+        unsafe { web_dom_event_create_for_constructor(r#type.raw_identity(), false, false, false, time_stamp) }
     }
 
     fn boolean(this: &DomEvent, which: EventBoolean) -> bool {
@@ -74,9 +67,9 @@ mod members {
         unsafe { dom_bindings::event_boolean(this.cell(), which) }
     }
 
-    fn steps(this: &DomEvent, which: EventSteps, value: bool) {
-        // SAFETY: The event is live.
-        unsafe { web_dom_event_steps(this.as_ptr(), which, value) }
+    fn steps(this: &DomEvent, which: EventSteps) {
+        // SAFETY: The event is live, and the bindings run on the main thread.
+        unsafe { dom_bindings::run_event_steps(this.cell(), which) }
     }
 
     /// An event target as the bindings of Event convert it to a JS value in the realm of the call context: a Window
@@ -87,7 +80,7 @@ mod members {
     ///
     /// The event target must be live.
     unsafe fn event_target_to_js(
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         target: NonNull<EventTargetCell>,
         which: EventWindowValue,
     ) -> Gc<Object> {
@@ -106,7 +99,7 @@ mod members {
     }
 
     /// The event's currentTarget attribute value in the realm of the call context, which is None for null.
-    pub(crate) fn current_target_wrapper(cx: &CallContext, event: &EventCell) -> Option<Gc<Object>> {
+    pub(crate) fn current_target_wrapper(cx: &BrandedCallContext<'_>, event: &EventCell) -> Option<Gc<Object>> {
         // SAFETY: The event is live, and the bindings run on the main thread.
         let current_target = unsafe { dom_bindings::event_current_target(event) }?;
         // SAFETY: The event keeps its current target alive.
@@ -114,9 +107,9 @@ mod members {
     }
 
     /// https://dom.spec.whatwg.org/#dom-event-type
-    pub(crate) fn r#type(this: &DomEvent, _: &CallContext) -> WebIdlResult<Utf16FlyString> {
-        // SAFETY: The event is live, and LibWeb returns an owned fly string.
-        Ok(unsafe { Utf16FlyString::from_raw_owned(web_dom_event_type(this.as_ptr())) })
+    pub(crate) fn r#type(this: &DomEvent, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16FlyString> {
+        // SAFETY: The event is live, and the bindings run on the main thread.
+        Ok(unsafe { dom_bindings::event_type(this.cell()) })
     }
 
     /// https://dom.spec.whatwg.org/#dom-event-target
@@ -164,7 +157,7 @@ mod members {
 
     /// https://dom.spec.whatwg.org/#dom-event-stoppropagation
     pub(crate) fn stop_propagation(this: &DomEvent, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        steps(this, EventSteps::StopPropagation, false);
+        steps(this, EventSteps::StopPropagation);
         Ok(())
     }
 
@@ -175,13 +168,13 @@ mod members {
 
     /// https://dom.spec.whatwg.org/#dom-event-cancelbubble
     pub(crate) fn set_cancel_bubble(this: &DomEvent, _: &BrandedCallContext<'_>, value: bool) -> WebIdlResult<()> {
-        steps(this, EventSteps::SetCancelBubble, value);
+        steps(this, EventSteps::SetCancelBubble(value));
         Ok(())
     }
 
     /// https://dom.spec.whatwg.org/#dom-event-stopimmediatepropagation
     pub(crate) fn stop_immediate_propagation(this: &DomEvent, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        steps(this, EventSteps::StopImmediatePropagation, false);
+        steps(this, EventSteps::StopImmediatePropagation);
         Ok(())
     }
 
@@ -202,13 +195,13 @@ mod members {
 
     /// https://dom.spec.whatwg.org/#dom-event-returnvalue
     pub(crate) fn set_return_value(this: &DomEvent, _: &BrandedCallContext<'_>, value: bool) -> WebIdlResult<()> {
-        steps(this, EventSteps::SetReturnValue, value);
+        steps(this, EventSteps::SetReturnValue(value));
         Ok(())
     }
 
     /// https://dom.spec.whatwg.org/#dom-event-preventdefault
     pub(crate) fn prevent_default(this: &DomEvent, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        steps(this, EventSteps::PreventDefault, false);
+        steps(this, EventSteps::PreventDefault);
         Ok(())
     }
 
@@ -229,8 +222,8 @@ mod members {
 
     /// https://dom.spec.whatwg.org/#dom-event-timestamp
     pub(crate) fn time_stamp(this: &DomEvent, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
-        // SAFETY: The event is live.
-        Ok(unsafe { web_dom_event_time_stamp(this.as_ptr()) })
+        // SAFETY: The event is live, and the bindings run on the main thread.
+        Ok(unsafe { dom_bindings::event_time_stamp(this.cell()) })
     }
 
     /// https://dom.spec.whatwg.org/#dom-event-initevent

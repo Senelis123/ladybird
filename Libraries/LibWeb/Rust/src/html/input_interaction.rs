@@ -8,9 +8,11 @@
 //! buttons and arrow keys that step its value, dragging the thumb of a slider, the cancel button of a search field, and
 //! the color the user picks.
 //!
-//! Firing the events and working out where on a slider the pointer is stay in C++, which the steps here reach through
-//! hooks::input_step().
+//! Working out where on a slider the pointer is stays in C++, which the steps here reach through hooks::input_step().
 
+use std::sync::LazyLock;
+
+use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event, fire_input_event};
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
@@ -60,6 +62,47 @@ fn set_has_uncommitted_changes(input: NodeRef, value: bool) {
     text_control_core(&input).set(INPUT_HAS_UNCOMMITTED_CHANGES, value);
 }
 
+/// The interned string "insertText", which is too long to be a short string. Only the main thread reads it.
+static INSERT_TEXT: LazyLock<ak::Utf16FlyString> = LazyLock::new(|| ak::Utf16FlyString::from_utf8("insertText"));
+
+/// How the user changed the value of an input element, see [`user_interaction_did_change_input_value`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserInputValue {
+    /// The user typed the value as text, so the input event has the insertText input type and the value as its data.
+    Typed,
+    NotTyped,
+}
+
+/// Fires the input event of a change of the value of `input`, an input element, that the user made, as `how` says.
+/// The event is dispatched synchronously, so this runs script, which can change the value and the checkedness of
+/// `input` again.
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn user_interaction_did_change_input_value(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    how: UserInputValue,
+) {
+    if type_state(input) == INPUT_TYPE_STATE_RANGE {
+        set_has_uncommitted_changes(input, true);
+    }
+
+    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
+    // INTEROP: HTML queues this event, but other browsers dispatch it synchronously. Controlled form controls rely on
+    //          observing each edit before rendering can restore an older value.
+    match how {
+        UserInputValue::Typed => {
+            let value = input_state::value(main_thread, input);
+            // NB: The static keeps the input type alive.
+            fire_input_event(main_thread, input, INSERT_TEXT.raw_identity(), Some(&value));
+        }
+        UserInputValue::NotTyped => {
+            let empty = ak::utf16_short_string_raw("").expect("the empty string is a short string");
+            fire_input_event(main_thread, input, empty, None);
+        }
+    }
+}
+
 /// Fires the change event at `input`, an input element, for the change of its value or checkedness that the user made,
 /// where there is one that is not committed yet, or where the change event fires on each commit for its state.
 pub(crate) fn commit_pending_changes(main_thread: &mut MainThread<'_>, input: NodeRef) {
@@ -86,7 +129,7 @@ pub(crate) fn commit_pending_changes(main_thread: &mut MainThread<'_>, input: No
 
     set_has_uncommitted_changes(input, false);
 
-    hooks::input_step(main_thread, input, InputStep::FireChangeEvent, false);
+    fire_an_event(main_thread, input, CHANGE, EVENT_INIT_BUBBLES);
 }
 
 /// Clears the value of `input`, an input element, for a click on the cancel button of a search field.
@@ -100,7 +143,7 @@ fn clear_search_value(main_thread: &mut MainThread<'_>, input: NodeRef) {
     let set = input_state::set_value(main_thread, input, ak::Utf16String::default());
     assert!(set.is_ok(), "only setting the value of a file input can throw");
     set_has_uncommitted_changes(input, true);
-    hooks::input_step(main_thread, input, InputStep::FireInputEvent, false);
+    fire_an_event(main_thread, input, INPUT, EVENT_INIT_BUBBLES | EVENT_INIT_COMPOSED);
 }
 
 /// Clears the search field whose shadow tree holds `button`, where `button` is the cancel button of a search field,
@@ -151,8 +194,7 @@ pub(crate) fn step_for_user_interaction(
     }
 
     set_has_uncommitted_changes(input, true);
-    // NB: The flag says that the user typed the value as text.
-    hooks::input_step(main_thread, input, InputStep::UserInteractionDidChangeValue, true);
+    user_interaction_did_change_input_value(main_thread, input, UserInputValue::Typed);
     if commit_change {
         commit_pending_changes(main_thread, input);
     }
@@ -167,7 +209,7 @@ fn commit_slider_change(main_thread: &mut MainThread<'_>, input: NodeRef) {
 }
 
 fn slider_value_did_change(main_thread: &mut MainThread<'_>, input: NodeRef, commit: bool) {
-    hooks::input_step(main_thread, input, InputStep::UserInteractionDidChangeValue, false);
+    user_interaction_did_change_input_value(main_thread, input, UserInputValue::NotTyped);
     if commit {
         commit_slider_change(main_thread, input);
     }
@@ -380,7 +422,7 @@ fn did_pick_color(main_thread: &mut MainThread<'_>, input: NodeRef, picked_value
     hooks::input_step(main_thread, input, InputStep::UpdateShadowTree, false);
 
     // the user agent must queue an element task on the user interaction task source
-    hooks::input_step(main_thread, input, InputStep::UserInteractionDidChangeValue, false);
+    user_interaction_did_change_input_value(main_thread, input, UserInputValue::NotTyped);
 
     if !closed {
         return;
@@ -399,7 +441,7 @@ fn did_pick_color(main_thread: &mut MainThread<'_>, input: NodeRef, picked_value
     hooks::invalidate_style_after_validity_change(main_thread, input);
 
     // and fire an event named change at the input element, with the bubbles attribute initialized to true.
-    hooks::input_step(main_thread, input, InputStep::FireChangeEvent, false);
+    fire_an_event(main_thread, input, CHANGE, EVENT_INIT_BUBBLES);
 }
 
 /// What the user dismissing the color picker of `input`, a color input element whose value was `value_before_picker`
@@ -413,7 +455,7 @@ fn did_dismiss_color_picker(main_thread: &mut MainThread<'_>, input: NodeRef, va
     }
     drop(core.replace_value(restored_value));
     hooks::input_step(main_thread, input, InputStep::UpdateShadowTree, false);
-    hooks::input_step(main_thread, input, InputStep::UserInteractionDidChangeValue, false);
+    user_interaction_did_change_input_value(main_thread, input, UserInputValue::NotTyped);
 }
 
 /// See [`did_pick_color`], with the picked value the string whose raw word is `picked_value`, whose reference passes to

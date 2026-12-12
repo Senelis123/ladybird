@@ -35,7 +35,14 @@ set(SOURCES
     DownloadSegmentation.cpp
     DownloadStore.cpp
     Extension.cpp
+    ExtensionBackgroundPage.cpp
+    ExtensionContentScripts.cpp
+    ExtensionPopup.cpp
+    ExtensionPorts.cpp
     ExtensionRegistry.cpp
+    ExtensionTabs.cpp
+    ExtensionWebNavigation.cpp
+    ExtensionWebRequests.cpp
     ExternalURLHandler.cpp
     FaviconStore.cpp
     FetchController.cpp
@@ -128,6 +135,7 @@ set(SOURCES
     WebUI/ApplicationWebUI.cpp
     WebUI/CertificateUI.cpp
     WebUI/CrashReportsUI.cpp
+    WebUI/ExtensionsUI.cpp
     WebUI/SupportUI.cpp
     WebUI/SettingsUI.cpp
     WebWorkerClient.cpp

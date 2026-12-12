@@ -18,13 +18,15 @@ use super::document_or_shadow_root::{NodeCollection, node_collection};
 pub(crate) use super::document_or_shadow_root::{
     assigned_slot, children, custom_element_registry, move_before, query_selector, query_selector_all,
 };
-use super::node::node_of;
 pub(crate) use super::node::{
-    after, append, before, child_element_count, first_element_child, last_element_child, next_element_sibling, prepend,
-    previous_element_sibling, remove, replace_children, replace_with,
+    after, after_html, after_html_unsafe, append, before, before_html, before_html_unsafe, child_element_count,
+    first_element_child, last_element_child, next_element_sibling, prepend, previous_element_sibling, remove,
+    replace_children, replace_with, replace_with_html, replace_with_html_unsafe,
 };
+use super::node::{node_of, tree_link};
 use crate::animations::animatable::{self, GetAnimationsOptions, UnrestrictedDoubleOrKeyframeAnimationOptions};
 use crate::animations::animation::AnyAnimation;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{
@@ -38,7 +40,6 @@ use crate::bindings::services::{
     web_bindings_node_document, web_bindings_relevant_settings_object_of_node_document,
 };
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
-use crate::bindings::{CallContext, WebIdlResult};
 use crate::css::css::{
     CheckVisibilityOptions, ScrollBehavior, ScrollIntoViewContainer, ScrollIntoViewOptions, ScrollLogicalPosition,
     ScrollToOptions,
@@ -50,16 +51,23 @@ use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_list::DOMRectList;
 use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::html::environments::realm_execution_context_of_raw_settings_object;
+use crate::html::html_insertion::{
+    FragmentParserMode, InsertionOptions, filter_and_pre_insert_html, filter_and_set_html,
+    get_trusted_type_compliant_input_for_legacy_sink, target_for_html_insertion, trusted_options_for_cpp,
+};
+use crate::html::sanitizer::SetHTMLOptions;
 use crate::trusted_types::require_trusted_types_for_directive::does_sink_require_trusted_types;
-use crate::trusted_types::trusted_html::TrustedHTML;
+use crate::trusted_types::trusted_html::{TrustedHTML, TrustedHTMLOrDOMString};
+use crate::trusted_types::trusted_html_parser_options::SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions;
 use crate::trusted_types::trusted_script::TrustedScript;
 use crate::trusted_types::trusted_script_url::TrustedScriptURL;
 use crate::trusted_types::trusted_type_policy::{
-    SCRIPT_SINK_GROUP, TrustedType, TrustedTypeOrString, get_trusted_types_compliant_attribute_value,
+    DocumentType, SCRIPT_SINK_GROUP, TrustedType, TrustedTypeOrString, get_trusted_type_compliant_input,
+    get_trusted_types_compliant_attribute_value,
 };
 use libweb_rust::dom::attributes;
 use libweb_rust::dom::bindings::{
-    self as dom_bindings, ElementNamePart, HookException, SetAnAttributeResult, SetAttributeNsError,
+    self as dom_bindings, ElementNamePart, HookException, SetAnAttributeResult, SetAttributeNsError, TreeLink,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::qualified_name;
@@ -174,7 +182,7 @@ pub(crate) fn is_valid_attribute_local_name(name: &Utf16String) -> bool {
 /// https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations
 pub(crate) fn get_animations<'vm>(
     this: &DomNode,
-    cx: &CallContext<'vm>,
+    cx: &BrandedCallContext<'vm>,
     options: GetAnimationsOptions,
 ) -> WebIdlResult<MarkedVec<'vm, AnyAnimation>> {
     animatable::get_animations(this, cx, options)
@@ -733,6 +741,27 @@ enum PointerCapture {
 
 unsafe extern "C" {
     fn web_dom_element_object(element: *mut c_void, which: ElementObject) -> *mut c_void;
+    fn web_dom_element_inner_html(exception: *mut HookException, element: *mut c_void, result: *mut usize) -> bool;
+    fn web_dom_element_set_inner_html(
+        exception: *mut HookException,
+        element: *mut c_void,
+        html: usize,
+        trusted_options: *mut c_void,
+    ) -> bool;
+    fn web_dom_element_outer_html(exception: *mut HookException, element: *mut c_void, result: *mut usize) -> bool;
+    fn web_dom_element_set_outer_html(
+        exception: *mut HookException,
+        element: *mut c_void,
+        html: usize,
+        trusted_options: *mut c_void,
+    ) -> bool;
+    fn web_dom_element_insert_adjacent_html(
+        exception: *mut HookException,
+        element: *mut c_void,
+        position: usize,
+        html: usize,
+        trusted_options: *mut c_void,
+    ) -> bool;
     fn web_dom_element_matches(
         exception: *mut HookException,
         element: *mut c_void,
@@ -1197,5 +1226,285 @@ pub(crate) fn request_fullscreen(
 pub(crate) fn webkit_request_fullscreen(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     // SAFETY: The node is a live element.
     unsafe { web_dom_element_request_fullscreen(this.as_ptr(), core::ptr::null_mut()) };
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-sethtml
+pub(crate) fn set_html(
+    this: &DomNode,
+    _: &BrandedCallContext<'_>,
+    html: Utf16String,
+    options: SetHTMLOptions,
+) -> WebIdlResult<()> {
+    // 1. Let target be the target for HTML insertion given this.
+    let target = target_for_html_insertion(this);
+
+    // 2. Filter and set HTML given target, html, options, and Safe.
+    filter_and_set_html(
+        &target,
+        &html,
+        InsertionOptions::SetHTML(options),
+        FragmentParserMode::Safe,
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-appendhtml
+pub(crate) fn append_html(
+    this: &DomNode,
+    _: &BrandedCallContext<'_>,
+    html: Utf16String,
+    options: SetHTMLOptions,
+) -> WebIdlResult<()> {
+    // 1. Let target be the target for HTML insertion given this.
+    let target = target_for_html_insertion(this);
+
+    // 2. Filter and pre-insert HTML given target, null, html, options, and Safe.
+    filter_and_pre_insert_html(
+        &target,
+        None,
+        &html,
+        InsertionOptions::SetHTML(options),
+        FragmentParserMode::Safe,
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-prependhtml
+pub(crate) fn prepend_html(
+    this: &DomNode,
+    _: &BrandedCallContext<'_>,
+    html: Utf16String,
+    options: SetHTMLOptions,
+) -> WebIdlResult<()> {
+    // 1. Let target be the target for HTML insertion given this.
+    let target = target_for_html_insertion(this);
+
+    // 2. Filter and pre-insert HTML given target, target's first child, html, options, and Safe.
+    filter_and_pre_insert_html(
+        &target,
+        tree_link(&target, TreeLink::FirstChild).as_ref(),
+        &html,
+        InsertionOptions::SetHTML(options),
+        FragmentParserMode::Safe,
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-sethtmlunsafe
+pub(crate) fn set_html_unsafe(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    html: TrustedHTMLOrDOMString,
+    options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+) -> WebIdlResult<()> {
+    // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
+    //    with this's relevant global object, html, options, and "Element setHTMLUnsafe".
+    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
+        cx.vm(),
+        relevant_global_object_of_node_document(this),
+        html,
+        options,
+        "Element setHTMLUnsafe",
+        DocumentType::Html,
+        true,
+    )?;
+
+    // 2. Let target be the target for HTML insertion given this.
+    let target = target_for_html_insertion(this);
+
+    // 3. Filter and set HTML given target, compliantHTML, compliantOptions, and Unsafe.
+    filter_and_set_html(
+        &target,
+        &compliant_html,
+        compliant_options.into(),
+        FragmentParserMode::Unsafe,
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-appendhtmlunsafe
+pub(crate) fn append_html_unsafe(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    html: TrustedHTMLOrDOMString,
+    options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+) -> WebIdlResult<()> {
+    // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
+    //    with this's relevant global object, html, options, and "Element appendHTMLUnsafe".
+    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
+        cx.vm(),
+        relevant_global_object_of_node_document(this),
+        html,
+        options,
+        "Element appendHTMLUnsafe",
+        DocumentType::Html,
+        true,
+    )?;
+
+    // 2. Let target be the target for HTML insertion given this.
+    let target = target_for_html_insertion(this);
+
+    // 3. Filter and pre-insert HTML given target, null, compliantHTML, compliantOptions, and Unsafe.
+    filter_and_pre_insert_html(
+        &target,
+        None,
+        &compliant_html,
+        compliant_options.into(),
+        FragmentParserMode::Unsafe,
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-prependhtmlunsafe
+pub(crate) fn prepend_html_unsafe(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    html: TrustedHTMLOrDOMString,
+    options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+) -> WebIdlResult<()> {
+    // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
+    //    with this's relevant global object, html, options, and "Element prependHTMLUnsafe".
+    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
+        cx.vm(),
+        relevant_global_object_of_node_document(this),
+        html,
+        options,
+        "Element prependHTMLUnsafe",
+        DocumentType::Html,
+        true,
+    )?;
+
+    // 2. Let target be the target for HTML insertion given this.
+    let target = target_for_html_insertion(this);
+
+    // 3. Filter and pre-insert HTML given target, target's first child, compliantHTML, compliantOptions, and Unsafe.
+    filter_and_pre_insert_html(
+        &target,
+        tree_link(&target, TreeLink::FirstChild).as_ref(),
+        &compliant_html,
+        compliant_options.into(),
+        FragmentParserMode::Unsafe,
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-innerhtml
+pub(crate) fn inner_html(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<TrustedHTMLOrDOMString> {
+    // Element's innerHTML getter steps are to return the result of running fragment serializing algorithm steps with
+    // this and true.
+    let mut exception = HookException::new();
+    let mut html = 0;
+    // SAFETY: The node is a live element, the slot holds no exception, and the bindings run on the main thread.
+    if !unsafe { web_dom_element_inner_html(&raw mut exception, this.as_ptr(), &raw mut html) } {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
+    // SAFETY: C++ gives up its reference to the string.
+    Ok(TrustedHTMLOrDOMString::DOMString(unsafe {
+        Utf16String::from_raw_owned(html)
+    }))
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-innerhtml
+pub(crate) fn set_inner_html(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    value: TrustedHTMLOrDOMString,
+) -> WebIdlResult<()> {
+    // 1. Let (compliantString, compliantOptions) be the result of invoking the get trusted type compliant input
+    //    algorithm with this's relevant global object, the given value, a new SetHTMLUnsafeOptions dictionary,
+    //    "Element innerHTML", this's node document's type, and false.
+    let (compliant_string, trusted_options) =
+        get_trusted_type_compliant_input_for_legacy_sink(cx.vm(), this, value, "Element innerHTML", false)?;
+
+    // 2. Let target be the target for HTML insertion given this.
+    // 3. Filter and set HTML given target, compliantString, compliantOptions, and Legacy.
+    // NB: C++ runs these steps, which other C++ code also uses, see Element::set_inner_html().
+    let mut exception = HookException::new();
+    // SAFETY: The node is a live element, the options are live, the slot holds no exception, and the bindings run on
+    //         the main thread.
+    let completed_normally = unsafe {
+        web_dom_element_set_inner_html(
+            &raw mut exception,
+            this.as_ptr(),
+            compliant_string.raw_identity(),
+            trusted_options_for_cpp(trusted_options.as_ref()),
+        )
+    };
+    if !completed_normally {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-outerhtml
+pub(crate) fn outer_html(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<TrustedHTMLOrDOMString> {
+    // 1. Let element be a fictional node whose only child is this.
+    // 2. Return the result of running fragment serializing algorithm steps with element and true.
+    let mut exception = HookException::new();
+    let mut html = 0;
+    // SAFETY: The node is a live element, the slot holds no exception, and the bindings run on the main thread.
+    if !unsafe { web_dom_element_outer_html(&raw mut exception, this.as_ptr(), &raw mut html) } {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
+    // SAFETY: C++ gives up its reference to the string.
+    Ok(TrustedHTMLOrDOMString::DOMString(unsafe {
+        Utf16String::from_raw_owned(html)
+    }))
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-outerhtml
+pub(crate) fn set_outer_html(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    value: TrustedHTMLOrDOMString,
+) -> WebIdlResult<()> {
+    // 1. Let (compliantString, compliantOptions) be the result of invoking the get trusted type compliant input
+    //    algorithm with this's relevant global object, the given value, a new SetHTMLUnsafeOptions dictionary,
+    //    "Element outerHTML", this's node document's type, and false.
+    let (compliant_string, trusted_options) =
+        get_trusted_type_compliant_input_for_legacy_sink(cx.vm(), this, value, "Element outerHTML", false)?;
+
+    // NB: C++ runs the remaining steps, which other C++ code also uses, see Element::set_outer_html().
+    let mut exception = HookException::new();
+    // SAFETY: The node is a live element, the options are live, the slot holds no exception, and the bindings run on
+    //         the main thread.
+    let completed_normally = unsafe {
+        web_dom_element_set_outer_html(
+            &raw mut exception,
+            this.as_ptr(),
+            compliant_string.raw_identity(),
+            trusted_options_for_cpp(trusted_options.as_ref()),
+        )
+    };
+    if !completed_normally {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-insertadjacenthtml
+pub(crate) fn insert_adjacent_html(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    position: Utf16String,
+    string: TrustedHTMLOrDOMString,
+) -> WebIdlResult<()> {
+    // 1. Let (compliantString, compliantOptions) be the result of invoking the get trusted type compliant input
+    //    algorithm with this's relevant global object, string, a new SetHTMLUnsafeOptions dictionary, "Element
+    //    insertAdjacentHTML", this's node document's type, and false.
+    let (compliant_string, trusted_options) =
+        get_trusted_type_compliant_input_for_legacy_sink(cx.vm(), this, string, "Element insertAdjacentHTML", false)?;
+
+    // NB: C++ runs the remaining steps, see Element::insert_adjacent_html().
+    let mut exception = HookException::new();
+    // SAFETY: The node is a live element, the options are live, the slot holds no exception, and the bindings run on
+    //         the main thread.
+    let completed_normally = unsafe {
+        web_dom_element_insert_adjacent_html(
+            &raw mut exception,
+            this.as_ptr(),
+            position.raw_identity(),
+            compliant_string.raw_identity(),
+            trusted_options_for_cpp(trusted_options.as_ref()),
+        )
+    };
+    if !completed_normally {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
     Ok(())
 }
