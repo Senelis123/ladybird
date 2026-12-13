@@ -42,33 +42,28 @@ set(SOURCES
     CSS/CountersSet.cpp
     CSS/CustomPropertyRegistration.cpp
     CSS/CSS.cpp
-    CSS/CSSDescriptors.cpp
     CSS/CSSFontFaceRule.cpp
     CSS/CSSFontFeatureValuesRule.cpp
     CSS/CSSGroupingRule.cpp
     CSS/CSSImportRule.cpp
     CSS/CSSKeyframesRule.cpp
     CSS/CSSNestedDeclarations.cpp
-    CSS/CSSPositionTryDescriptors.cpp
     CSS/CSSRule.cpp
     CSS/CSSRuleList.cpp
     CSS/CSSStyleDeclaration.cpp
     CSS/CSSStyleProperties.cpp
     CSS/CSSStyleRule.cpp
     CSS/CSSStyleSheet.cpp
-    CSS/ColorFunctionDescriptor.cpp
     CSS/CustomPropertyData.cpp
     CSS/Descriptor.cpp
     CSS/Display.cpp
     CSS/EasingFunction.cpp
     CSS/Fetch.cpp
-    CSS/Flex.cpp
     CSS/FontComputer.cpp
     CSS/FontFace.cpp
     CSS/FontLoading.cpp
     CSS/FontResolution.cpp
     CSS/FontFaceSet.cpp
-    CSS/Frequency.cpp
     CSS/HighlightRegistry.cpp
     CSS/Invalidation/AdoptedStyleSheetInvalidator.cpp
     CSS/Invalidation/AttributeInvalidator.cpp
@@ -82,7 +77,6 @@ set(SOURCES
     CSS/Invalidation/PartInvalidator.cpp
     CSS/Invalidation/PseudoClassInvalidator.cpp
     CSS/Length.cpp
-    CSS/LengthBox.cpp
     CSS/MediaList.cpp
     CSS/MediaQueryList.cpp
     CSS/NumericType.cpp
@@ -91,10 +85,8 @@ set(SOURCES
     CSS/Parser/Parser.cpp
     CSS/Parser/RustValueParsing.cpp
     CSS/Parser/RustSyntaxParsing.cpp
-    CSS/Parser/RuleContext.cpp
     CSS/Parser/SelectorParsing.cpp
     CSS/Resolution.cpp
-    CSS/ResolvedTransform.cpp
     CSS/Screen.cpp
     CSS/ScrollStateContainerQuery.cpp
     CSS/Selector.cpp
@@ -114,28 +106,14 @@ set(SOURCES
     CSS/StyleSheetImport.cpp
     CSS/StyleSheetInvalidation.cpp
     CSS/StyleSheetState.cpp
-    CSS/StyleValues/AbstractImageStyleValue.cpp
-    CSS/StyleValues/AngleStyleValue.cpp
     CSS/StyleValues/CalculatedStyleValue.cpp
-    CSS/StyleValues/ColorFunctionStyleValue.cpp
     CSS/StyleValues/ColorStyleValue.cpp
-    CSS/StyleValues/ContentStyleValue.cpp
-    CSS/StyleValues/CounterDefinitionsStyleValue.cpp
     CSS/StyleValues/CursorStyleValue.cpp
-    CSS/StyleValues/FilterStyleValue.cpp
-    CSS/StyleValues/FontSourceStyleValue.cpp
-    CSS/StyleValues/FontStyleStyleValue.cpp
-    CSS/StyleValues/ImageSetStyleValue.cpp
-    CSS/StyleValues/ImageStyleValue.cpp
-    CSS/StyleValues/KeywordStyleValue.cpp
     CSS/StyleValues/LengthStyleValue.cpp
-    CSS/StyleValues/ShadowStyleValue.cpp
-    CSS/StyleValues/ShorthandStyleValue.cpp
     CSS/StyleValues/StyleValue.cpp
     CSS/StyleValues/StyleValueList.cpp
     CSS/Supports.cpp
     CSS/SyntaxHighlighter/SyntaxHighlighter.cpp
-    CSS/Time.cpp
     CSS/URL.cpp
     CSS/UpdateStyle.cpp
     CSS/VisualViewport.cpp
@@ -150,7 +128,6 @@ set(SOURCES
     DOM/Attr.cpp
     DOM/ElementData.cpp
     DOM/CDATASection.cpp
-    DOM/CaretPosition.cpp
     DOM/CharacterData.cpp
     DOM/ClassNames.cpp
     DOM/Comment.cpp
@@ -163,7 +140,6 @@ set(SOURCES
     DOM/DocumentLoadEventDelayer.cpp
     DOM/DocumentLoading.cpp
     DOM/DocumentObserver.cpp
-    DOM/DocumentOrShadowRoot.cpp
     DOM/DocumentType.cpp
     DOM/DOMEventListener.cpp
     DOM/DOMImplementation.cpp
@@ -265,8 +241,6 @@ set(SOURCES
     HTML/CustomElements/CustomElementDefinition.cpp
     HTML/CustomElements/CustomElementAlgorithms.cpp
     HTML/CustomElements/CustomElementName.cpp
-    HTML/CustomElements/CustomElementReactionNames.cpp
-    HTML/CustomElements/CustomElementReactions.cpp
     HTML/CustomElements/CustomElementRegistry.cpp
     HTML/CustomElements/CustomStateSet.cpp
     HTML/DecodedImageData.cpp
@@ -427,12 +401,10 @@ set(SOURCES
     Internals/InternalsBase.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
-    LargestContentfulPaint/LargestContentfulPaint.cpp
     Layout/LayoutRustBridge.cpp
     Layout/Node.cpp
     Layout/NodeArena.cpp
     Layout/RenderDocument.cpp
-    Layout/TreeBuilder.cpp
     Layout/UpdateLayout.cpp
     Loader/FileRequest.cpp
     Loader/ResourceLoader.cpp
@@ -466,20 +438,14 @@ set(SOURCES
     Page/PageHoverLink.cpp
     Page/RenderingStats.cpp
     Page/ScreenWakeLockHandle.cpp
-    PaintTiming/PaintTiming.cpp
-    PaintTiming/PerformancePaintTiming.cpp
-    Painting/Blending.cpp
     Painting/BoxViews.cpp
     Painting/PaintFacts.cpp
-    Painting/ChromeWidget.cpp
     Painting/DocumentPaintState.cpp
     Painting/HitTestQuery.cpp
     Painting/HitTestResult.cpp
     Painting/PaintingRustBridge.cpp
-    Painting/ResizeHandle.cpp
     Painting/Scrolling.cpp
     Painting/ScrollSnap.cpp
-    Painting/SvgPaintResources.cpp
     PermissionsAPI/Permissions.cpp
     PermissionsAPI/PermissionStore.cpp
     PictureInPicture/PictureInPictureController.cpp
@@ -841,7 +807,6 @@ if(NOT BUILD_SHARED_LIBS)
     set_property(SOURCE CSS/Parser/RustSyntaxParsing.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE HTML/Parser/HTMLEncodingDetection.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Layout/LayoutRustBridge.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
-    set_property(SOURCE Layout/TreeBuilder.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Layout/UpdateLayout.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Painting/PaintingRustBridge.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE SVG/AttributeParsing.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})

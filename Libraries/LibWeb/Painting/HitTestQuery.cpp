@@ -11,10 +11,8 @@
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/ChromeMetrics.h>
-#include <LibWeb/Painting/ChromeWidget.h>
 #include <LibWeb/Painting/HitTestQuery.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
-#include <LibWeb/Painting/ResizeHandle.h>
 
 namespace Web::Painting {
 
@@ -33,50 +31,18 @@ Layout::RustFFI::FfiHitTestQuery HitTestQuery::ffi_query() const
 
 HitTestResult HitTestQuery::hit_test_result_for(Layout::RustFFI::FfiPointHit const& hit) const
 {
-    auto chrome_widget_kind = static_cast<ChromeWidgetKind>(hit.chrome_widget_kind);
-    RefPtr<ChromeWidget> chrome_widget;
-    if (chrome_widget_kind == ChromeWidgetKind::ResizeHandle)
-        chrome_widget = m_chrome_widget_registry->get_or_create_resize_handle(*m_arena, hit.paintable);
-
     auto const& resolved = hit.resolved;
     auto result = HitTestResult {
         .node = node_identity_of(hit.node),
         .hit_node = hit.hit_node,
         .arena = *m_arena,
-        .chrome_widget = move(chrome_widget),
-        .is_scrollbar = first_is_one_of(chrome_widget_kind, ChromeWidgetKind::HorizontalScrollbar, ChromeWidgetKind::VerticalScrollbar),
+        .resize_handle = hit.chrome_widget_kind == Layout::RustFFI::CHROME_WIDGET_RESIZE_HANDLE ? hit.paintable : Optional<Compositing::RustFFI::NodeSlotId> {},
+        .is_scrollbar = first_is_one_of(hit.chrome_widget_kind, Layout::RustFFI::CHROME_WIDGET_HORIZONTAL_SCROLLBAR, Layout::RustFFI::CHROME_WIDGET_VERTICAL_SCROLLBAR),
         .is_text_fragment = resolved.is_text_fragment,
     };
     if (resolved.has_index_in_node)
         result.index_in_node = resolved.index_in_node;
     return result;
-}
-
-Optional<CaretPosition> HitTestQuery::caret_position_from_point(Layout::BegunRead const& read, CSSPixelPoint point, GC::Ptr<DOM::Node const> constraint_scope) const
-{
-    auto const* scope_layout_node = constraint_scope ? constraint_scope->unsafe_layout_node(read) : nullptr;
-    auto scope = scope_layout_node ? Layout::Node::slot_id(scope_layout_node) : Compositing::RustFFI::NodeSlotId { Compositing::RustFFI::INVALID_NODE_SLOT_INDEX };
-    auto const* document = m_arena->document();
-    if (!document)
-        return {};
-    Layout::RustFFI::FfiHitCaretPosition caret {};
-    Layout::RustFFI::layout_hit_test_caret_position_from_point(document, document->style_computer().element_style_nodes(), m_arena->host(), &read, ffi_query(), point, scope, &caret);
-    if (!caret.has_position)
-        return {};
-    auto boundary_of = [](Layout::RustFFI::FfiBoundaryIdentity boundary) {
-        return BoundaryIdentity { node_identity_of(boundary.node), boundary.offset };
-    };
-    CaretPosition position {
-        .paintable = caret.paintable,
-        .arena = *m_arena,
-        .boundary = boundary_of(caret.boundary),
-        .affinity = caret.affinity_is_upstream ? TextAffinity::Upstream : TextAffinity::Downstream,
-    };
-    if (caret.has_secondary_boundary)
-        position.secondary_boundary = boundary_of(caret.secondary_boundary);
-    if (caret.has_debug_rect)
-        position.debug_rect = caret.debug_rect;
-    return position;
 }
 
 Optional<HitTestResult> HitTestQuery::hit_test(Layout::BegunRead const& read, CSSPixelPoint point) const

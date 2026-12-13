@@ -302,6 +302,17 @@ void Tab::initialize(Optional<u64> hub_view_id)
             m_window->activate_tab(index);
     };
 
+    view().on_activate_tab_and_window = [this] {
+        auto index = tab_index();
+        if (index < 0)
+            return;
+        m_window->activate_tab(index);
+        if (m_window->isMinimized())
+            m_window->setWindowState(m_window->windowState() & ~Qt::WindowMinimized);
+        m_window->raise();
+        m_window->activateWindow();
+    };
+
     view().on_discard = [this] {
         m_window->discard_tab(*this);
     };
@@ -407,8 +418,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
             return;
         }
 
-        auto format = bitmap->alpha_type() == Gfx::AlphaType::Premultiplied ? QImage::Format_ARGB32_Premultiplied : QImage::Format_ARGB32;
-        auto qimage = QImage(bitmap->scanline_u8(0), bitmap->width(), bitmap->height(), static_cast<qsizetype>(bitmap->pitch()), format);
+        auto qimage = image_borrowing_bitmap(*bitmap);
         if (qimage.isNull())
             return;
         auto qpixmap = QPixmap::fromImage(qimage);

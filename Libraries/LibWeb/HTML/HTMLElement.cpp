@@ -15,7 +15,6 @@
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/PseudoClass.h>
 #include <LibWeb/CSS/SelectorMatching.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/EditingHostManager.h>
@@ -779,6 +778,11 @@ bool HTMLElement::input_element_is_devolvable_widget() const
     case TypeAttributeState::LocalDateAndTime:
     case TypeAttributeState::Number:
         return true;
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-file-upload-control
+    // NB: Only the button of a file upload control uses button layout, so the control itself is not a devolvable
+    //     widget.
+    case TypeAttributeState::FileUpload:
+        return false;
     default:
         // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
         // When an element uses button layout, it is a devolvable widget [...]
@@ -932,7 +936,7 @@ WebIDL::ExceptionOr<GC::Ref<ElementInternals>> HTMLElement::attach_internals()
 
     // 2. Let definition be the result of looking up a custom element definition given this's custom element registry,
     //    this's namespace, this's local name, and null.
-    auto definition = look_up_a_custom_element_definition(custom_element_registry(), namespace_uri(), local_name(), {});
+    auto definition = look_up_a_custom_element_definition(*this, {});
 
     // 3. If definition is null, then throw an "NotSupportedError" DOMException.
     if (!definition)

@@ -393,11 +393,6 @@ void HubConnection::app_open_urls_in_new_tabs(Vector<URL::URL> urls)
     Application::the().open_urls_in_new_tabs(urls);
 }
 
-void HubConnection::app_activate_or_open_tab_with_url(URL::URL url)
-{
-    Application::the().activate_or_open_tab_with_url(url);
-}
-
 void HubConnection::app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab)
 {
     Application::the().open_view_in_new_tab(view_id, source_view_id, is_private, activate_tab);
@@ -475,9 +470,9 @@ void HubConnection::pip_close(u64 view_id)
     Application::the().close_picture_in_picture_window(view_id);
 }
 
-void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actions)
+void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
 {
-    set_extension_actions(move(actions));
+    set_extension_actions(move(actions), has_loaded_extensions);
     for (auto* widget : QApplication::topLevelWidgets()) {
         if (auto* window = as_if<BrowserWindow>(widget))
             window->toolbar().update_extensions_button();
@@ -502,7 +497,7 @@ void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String 
         if (action.extension_id == extension_id)
             extension_name = qstring_from_ak_string(action.display_name);
     }
-    window->toolbar().show_extension_popup(*owner_view, view_id, extension_name, size);
+    window->toolbar().show_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
 }
 
 void HubConnection::extension_popup_resize(u64 view_id, Gfx::IntSize size)
@@ -1040,6 +1035,12 @@ void HubConnection::view_activate_tab(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_activate_tab)
         view->on_activate_tab();
+}
+
+void HubConnection::view_activate_tab_and_window(u64 view_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_activate_tab_and_window)
+        view->on_activate_tab_and_window();
 }
 
 void HubConnection::view_discard(u64 view_id)

@@ -63,7 +63,6 @@
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
-#include <LibWeb/PaintTiming/DocumentPaintTimingState.h>
 #include <LibWeb/Painting/DisplayListRecording.h>
 #include <LibWeb/Painting/DragImageOverlay.h>
 #include <LibWeb/Painting/FlexboxInspectorOverlay.h>
@@ -348,8 +347,7 @@ using PolicyControlledFeature = PermissionsPolicy::PolicyControlledFeature;
 // NB: libweb_rust allocates, traces and destroys every document, and makes the prefix of each, over which C++
 //     constructs the rest, see Rust/src/dom/node_objects.rs.
 class WEB_API AK_COMPACT_EMPTY_BASES Document
-    : public ParentNode
-    , public HTML::GlobalEventHandlers {
+    : public ParentNode {
     WEB_WRAPPABLE(Document, ParentNode);
 
 public:
@@ -703,13 +701,9 @@ public:
     Layout::NodeWithStyle* unsafe_layout_node(Layout::BegunRead const& read);
     bool has_committed_viewport_box() const;
 
-    bool has_paint_state() const { return !!m_paint_state; }
-    Painting::DocumentPaintState& paint_state();
-    Painting::DocumentPaintState const& paint_state() const;
+    bool has_paint_state() const { return m_has_paint_state; }
     // Whether the last layout committed a box whose `content-visibility` is `auto`.
     bool has_boxes_with_auto_content_visibility() const;
-
-    PaintTiming::DocumentPaintTimingState& paint_timing_state() { return m_paint_timing_state; }
 
     GC::Ref<NodeList> get_elements_by_name(Utf16View);
 
@@ -727,18 +721,7 @@ public:
 
     HTML::EnvironmentSettingsObject& relevant_settings_object() const;
 
-    // https://dom.spec.whatwg.org/#dictdef-elementcreationoptions
-    struct ElementCreationOptions {
-        Optional<GC::Ptr<HTML::CustomElementRegistry>> custom_element_registry {};
-        Optional<Utf16FlyString> is {};
-    };
-    WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Utf16FlyString const& local_name, ElementCreationOptions const& options);
-    WebIDL::ExceptionOr<GC::Ref<Element>> create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, ElementCreationOptions const& options);
-    GC::Ref<DocumentFragment> create_document_fragment();
     GC::Ref<Text> create_text_node(Utf16String data);
-    WebIDL::ExceptionOr<GC::Ref<CDATASection>> create_cdata_section(Utf16String data);
-    GC::Ref<Comment> create_comment(Utf16String data);
-    WebIDL::ExceptionOr<GC::Ref<ProcessingInstruction>> create_processing_instruction(Utf16FlyString const& target, Utf16String data);
 
     GC::Ref<Range> create_range();
 
@@ -813,13 +796,6 @@ public:
     // https://dom.spec.whatwg.org/#xml-document
     bool is_xml_document() const { return document_type() == Type::XML; }
 
-    // https://dom.spec.whatwg.org/#dictdef-importnodeoptions
-    struct ImportNodeOptions {
-        GC::Ptr<HTML::CustomElementRegistry> custom_element_registry {};
-        bool self_only { false };
-    };
-    WebIDL::ExceptionOr<GC::Ref<Node>> import_node(GC::Ref<Node> node, ImportNodeOptions const&);
-    void adopt_node_steps(Node&);
     void adopt_node_from_other_document(Node&, Document& old_document);
 
     DocumentType const* doctype() const;
@@ -897,6 +873,7 @@ public:
 
     bool has_service_worker_jobs_waiting_for_dom_content_loaded() const { return m_has_service_worker_jobs_waiting_for_dom_content_loaded; }
     void set_has_service_worker_jobs_waiting_for_dom_content_loaded() { m_has_service_worker_jobs_waiting_for_dom_content_loaded = true; }
+    void release_service_worker_jobs_waiting_for_dom_content_loaded();
     void update_readiness(HTML::DocumentReadyState);
 
     Utf16String last_modified() const;
@@ -905,12 +882,27 @@ public:
 
     void set_window(HTML::Window&);
 
-    WebIDL::ExceptionOr<void> write(Utf16View text);
-    WebIDL::ExceptionOr<void> writeln(Utf16View text);
-
-    WebIDL::ExceptionOr<Document*> open(Optional<Utf16String> const& = {}, Optional<Utf16String> const& = {});
     WebIDL::ExceptionOr<GC::Ptr<HTML::WindowProxy>> open(Utf16View url, Utf16View name, Utf16View features);
-    WebIDL::ExceptionOr<void> close();
+    u32 throw_on_dynamic_markup_insertion_counter() const { return m_throw_on_dynamic_markup_insertion_counter; }
+    u32 ignore_destructive_writes_counter() const { return m_ignore_destructive_writes_counter; }
+    size_t document_write_depth() const { return m_document_write_depth; }
+    bool document_write_limit_reached() const { return m_document_write_limit_reached; }
+    void set_document_write_depth(size_t depth, bool limit_reached)
+    {
+        m_document_write_depth = depth;
+        m_document_write_limit_reached = limit_reached;
+    }
+
+    // NB: Steps of LibWeb that the document open steps run, see Bindings/Rust/src/dom/document.rs.
+    void erase_all_event_listeners_and_handlers_of_shadow_including_inclusive_descendants();
+    void erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated();
+    void abort_pending_navigation_parser_for_open();
+    void reset_editing_state_for_open();
+    void run_the_url_and_history_update_steps_for_open(Document const& entry_document);
+    void reset_load_completion_for_open();
+    void cancel_parser_completion_for_open();
+    void discard_pending_scripts_for_open();
+    void create_script_created_parser();
 
     GC::Ptr<HTML::WindowProxy const> default_view() const;
     GC::Ptr<HTML::WindowProxy> default_view();
@@ -931,6 +923,7 @@ public:
     Utf16String character_set() const { return encoding_or_default(); }
 
     bool ready_for_post_load_tasks() const { return m_ready_for_post_load_tasks; }
+    bool active_parser_was_aborted() const { return m_active_parser_was_aborted; }
     void set_ready_for_post_load_tasks(bool ready);
 
     // NB: Whether this document has yet to fire its load event, including for contents written after document.open().
@@ -957,6 +950,10 @@ public:
 
     // NB: Callers outside LibWeb reach the focusing steps and the unfocusing steps through the document.
     void run_focusing_steps(Node& new_focus_target, HTML::FocusTrigger = HTML::FocusTrigger::Other);
+    // Sequential focus navigation that another process carries on into this document's navigable, or from a navigable
+    // container in this document.
+    void navigate_focus_sequentially_into(bool forward);
+    void navigate_focus_sequentially_from_container(Node& container, bool forward);
     void run_unfocusing_steps(Node& old_focus_target);
     bool selection_is_eligible_for_text_fragment_generation(Range const&) const;
     Optional<URL::URL> generate_text_fragment_url(Range const&, URL::URL const& current_url);
@@ -1022,6 +1019,7 @@ public:
     HTML::Parser::EndState const* html_parser_end_state() const { return m_html_parser_end_state; }
     void set_html_parser_end_state(HTML::Parser::EndState const*);
     void schedule_html_parser_end_check();
+    void did_change_whether_it_delays_its_container();
     bool has_html_parser_end_state() const { return m_html_parser_end_state != nullptr; }
 
     void add_pending_css_import_rule(Badge<CSS::StyleSheetImport>, NonnullRefPtr<CSS::StyleSheetImport>);
@@ -1167,8 +1165,6 @@ public:
     [[nodiscard]] Layout::NodeArena& layout_node_arena();
     [[nodiscard]] Layout::NodeArena* layout_node_arena_if_created() { return m_layout_node_arena; }
     [[nodiscard]] Layout::NodeArena const* layout_node_arena_if_created() const { return m_layout_node_arena; }
-    Painting::ChromeWidgetRegistry& chrome_widget_registry() { return *m_chrome_widget_registry; }
-    Painting::ChromeWidgetRegistry const& chrome_widget_registry() const { return *m_chrome_widget_registry; }
 
     // Records that a pending update cannot be attributed to any boundary in the partial relayout
     // root set; the layout node arena keeps the escape bit next to those roots.
@@ -1487,6 +1483,8 @@ public:
     void set_ready_to_run_scripts();
     void set_deferred_parser_start(GC::Ref<GC::Function<void()>>);
     bool has_deferred_parser_start() const { return !!m_deferred_parser_start; }
+    bool navigation_parser_was_aborted() const { return m_navigation_parser_was_aborted; }
+    void set_navigation_parser_is_pending(bool pending) { m_navigation_parser_is_pending = pending; }
 
     RefPtr<HTML::SessionHistoryEntry> latest_entry() const { return m_latest_entry; }
     void set_latest_entry(RefPtr<HTML::SessionHistoryEntry>);
@@ -1507,8 +1505,6 @@ public:
     Utf16FlyString design_mode() const;
     WebIDL::ExceptionOr<void> set_design_mode(Utf16View);
 
-    Element const* element_from_point(double x, double y);
-    GC::RootVector<GC::Ref<Element>> elements_from_point(double x, double y);
     GC::Ptr<Element const> scrolling_element() const;
 
     void set_needs_animated_style_update(Animations::EffectRef const&);
@@ -1713,9 +1709,6 @@ public:
     // frame of the compositor's shows them.
     Optional<Painting::HitTestQuery> prepare_hit_test_query(Layout::BegunRead const& read, Optional<i64> visual_animation_sample_time_nanoseconds = {});
     Optional<Painting::HitTestResult> hit_test(Layout::BegunRead const& read, CSSPixelPoint, Optional<i64> visual_animation_sample_time_nanoseconds = {});
-    Optional<Painting::CaretPosition> caret_position_from_point(Layout::BegunRead const& read, CSSPixelPoint, GC::Ptr<Node const> constraint_scope = nullptr);
-    using CaretPositionFromPointOptions = Bindings::CaretPositionFromPointOptions;
-    GC::Ptr<CaretPosition> caret_position_from_point(double x, double y, CaretPositionFromPointOptions const&);
     TraversalDecision hit_test_all(Layout::BegunRead const& read, CSSPixelPoint, Function<TraversalDecision(Painting::HitTestResult)> const&);
 
     void set_caret_hit_test_debug_rect(Optional<CSSPixelRect>);
@@ -1857,8 +1850,6 @@ public:
     void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
     GC::Ptr<HTML::CustomElementRegistry> effective_global_custom_element_registry() const;
 
-    void upgrade_particular_elements(GC::Ref<HTML::CustomElementRegistry>, GC::Ref<HTML::CustomElementDefinition>, Utf16FlyString local_name, Optional<Utf16FlyString> name = {});
-
     Vector<URL::Origin> internal_ancestor_origin_objects_list_creation_steps(ReferrerPolicy::ReferrerPolicy, GC::Ptr<Element> embedder = {}) const;
     Optional<Vector<URL::Origin>>& internal_ancestor_origin_objects_list() { return m_internal_ancestor_origin_objects_list; }
     void set_internal_ancestor_origin_objects_list(Optional<Vector<URL::Origin>>&& list) { m_internal_ancestor_origin_objects_list = move(list); }
@@ -1950,7 +1941,6 @@ private:
     void process_pending_top_layer_layout_changes(Layout::BegunRead const& read);
 
     void update_active_element();
-    void collect_boxes_with_auto_content_visibility(Layout::BegunRead const& read);
     bool needs_style_update_after_layout(Layout::BegunRead const& read);
     Layout::RustFFI::FfiLayoutUpdateHostCallbacks layout_update_host_callbacks();
     Layout::RustFFI::FfiPaintPreparationHostCallbacks paint_preparation_host_callbacks();
@@ -1967,12 +1957,6 @@ private:
     bool showing_an_unload_prompt_is_unlikely_to_be_annoying_deceptive_or_pointless() const;
 
     void evaluate_media_rules();
-
-    enum class AddLineFeed {
-        Yes,
-        No,
-    };
-    WebIDL::ExceptionOr<void> run_the_document_write_steps(Utf16View text, AddLineFeed line_feed);
 
     Element* find_a_potential_indicated_element(Utf16View fragment) const;
 
@@ -1995,12 +1979,6 @@ private:
     void sync_custom_property_registrations_to_rust();
 
     void ensure_cookie_version_index(URL::URL const& new_url, URL::URL const& old_url = {});
-
-    struct RegistryAndIs {
-        GC::Ptr<HTML::CustomElementRegistry> registry;
-        Optional<Utf16FlyString> is;
-    };
-    WebIDL::ExceptionOr<RegistryAndIs> flatten_element_creation_options(ElementCreationOptions const&) const;
 
     void create_style_computer();
 
@@ -2039,9 +2017,9 @@ private:
 
     RefPtr<Layout::NodeArena> m_layout_node_arena;
     NonnullOwnPtr<CommitMessages> m_commit_messages;
-    OwnPtr<Painting::DocumentPaintState> m_paint_state;
+    // Whether the document has built a layout tree since it last tore one down.
+    bool m_has_paint_state { false };
     mutable OwnPtr<RenderingStats> m_rendering_stats;
-    NonnullRefPtr<Painting::ChromeWidgetRegistry> m_chrome_widget_registry;
 
     GC::Ptr<Node> m_hovered_node;
     GC::Ptr<Node> m_inspected_node;
@@ -2417,8 +2395,6 @@ private:
 
     GC::Ptr<CSS::VisualViewport> m_visual_viewport;
 
-    PaintTiming::DocumentPaintTimingState m_paint_timing_state;
-
     GC::Ptr<GC::ForeignCell> m_intersection_observers;
 
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
@@ -2483,6 +2459,9 @@ private:
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scripts-may-run-for-the-newly-created-document
     bool m_ready_to_run_scripts { false };
+    bool m_navigation_parser_was_aborted { false };
+    // Set while a navigation that loads this document will create its parser, but hasn't yet.
+    bool m_navigation_parser_is_pending { false };
     GC::Ptr<GC::Function<void()>> m_deferred_parser_start;
 
     Vector<GC::Ref<DOM::Element>> m_potentially_named_elements;

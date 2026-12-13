@@ -83,7 +83,6 @@ public:
     TypeAttributeState type_state() const { return static_cast<TypeAttributeState>(class_state()); }
 
     Utf16String default_value() const { return get_attribute_value(HTML::AttributeNames::value); }
-    void set_default_value(Utf16View value) { set_attribute_value(HTML::AttributeNames::value, value); }
 
     // NB: libweb_rust works out the value and sets it, see Rust/src/html/input_state.rs.
     Utf16String value() const;
@@ -104,7 +103,6 @@ public:
     bool shows_placeholder() const;
 
     bool checked() const { return has_text_control_flag(DOM::RustFFI::INPUT_CHECKED); }
-    void set_checked(bool);
 
     bool indeterminate() const;
 
@@ -201,8 +199,6 @@ public:
     static bool has_type_fact(TypeAttributeState type_state, u32 fact) { return ladybird_input_type_facts.data()[to_underlying(type_state)] & fact; }
     bool has_type_fact(u32 fact) const { return has_type_fact(type_state(), fact); }
 
-    bool has_input_activation_behavior() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR); }
-    bool change_event_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_CHANGE_EVENT_APPLIES); }
     bool selection_or_range_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SELECTION_APPLIES); }
     bool pattern_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_PATTERN_APPLIES); }
     bool multiple_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_MULTIPLE_APPLIES); }
@@ -257,7 +253,6 @@ private:
     virtual void adopted_from(DOM::Document&) override;
 
     Optional<double> convert_string_to_number(Utf16View input) const;
-    Utf16String convert_number_to_string(double input) const;
 
     Utf16String button_label() const;
 
@@ -369,8 +364,6 @@ private:
     Optional<regex::ECMAScriptRegex> compiled_pattern_regular_expression() const;
 
     Optional<GC::Ref<HTMLDataListElement const>> suggestions_source_element() const;
-
-    void set_has_uncommitted_changes(bool flag) { set_text_control_flag(DOM::RustFFI::INPUT_HAS_UNCOMMITTED_CHANGES, flag); }
 };
 
 }

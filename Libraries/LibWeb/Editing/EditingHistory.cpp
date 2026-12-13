@@ -52,17 +52,6 @@ void RustEditingHooks::editing_history_state_changed(DOM::Node* document, bool c
     document->document().page().client().page_did_update_editing_history_state(can_undo, can_redo);
 }
 
-DOM::Node* RustEditingHooks::create_element_named(DOM::Node* document, size_t local_name, DOM::RustFFI::ElementCreation creation)
-{
-    auto& owner_document = as<DOM::Document>(*document);
-    auto name = Utf16FlyString::from_raw(local_name);
-    // NB: No custom element definition has the name of an HTML element, so creating one runs no script, and throws
-    //     nothing.
-    if (creation == DOM::RustFFI::ElementCreation::CreateElementMethod)
-        return MUST(owner_document.create_element(name, DOM::Document::ElementCreationOptions {})).ptr();
-    return MUST(DOM::create_element(owner_document, name, Namespace::HTML)).ptr();
-}
-
 void RustEditingHooks::set_inline_style_property(DOM::Node* element, u16 property, size_t value)
 {
     auto& target = as<DOM::Element>(*element);
@@ -87,7 +76,8 @@ bool RustEditingHooks::parse_a_css_color(size_t value, DOM::Node* context, u32* 
         *flags |= DOM::RustFFI::CSS_COLOR_IS_CURRENT_COLOR;
     if (color->color_depends_on_context())
         *flags |= DOM::RustFFI::CSS_COLOR_DEPENDS_ON_CONTEXT;
-    if (!color->has_color())
+    // NB: A parsed color property value that is no color is a CSS-wide keyword, or holds var().
+    if (!color->is_color() && (!color->is_keyword() || color->is_css_wide_keyword()))
         return false;
     CSS::ColorResolutionStyle resolution_style;
     if (context) {
@@ -134,10 +124,7 @@ DOM::Node* RustEditingHooks::create_contextual_fragment(DOM::AbstractRange* rang
 {
     auto& live_range = static_cast<DOM::Range&>(*range);
     ProxyMutationScope mutation_scope { *live_range.start_container() };
-    auto result = live_range.create_contextual_fragment(Utf16String::from_raw(html).to_utf8_but_should_be_ported_to_utf16());
-    if (result.is_exception())
-        return nullptr;
-    return result.release_value().ptr();
+    return live_range.create_contextual_fragment(Utf16String::from_raw(html)).ptr();
 }
 
 // NB: A page may edit for the user, such as with execCommand("insertText") from a keydown handler, or from the click

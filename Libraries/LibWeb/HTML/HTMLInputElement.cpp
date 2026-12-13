@@ -34,8 +34,7 @@
 #include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/CSS/Sizing.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/ColorFunctionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
+#include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
@@ -251,12 +250,6 @@ CSS::ElementBoxKind HTMLInputElement::box_kind() const
     default:
         return CSS::ElementBoxKind::InputText;
     }
-}
-
-void HTMLInputElement::set_checked(bool checked)
-{
-    // NB: libweb_rust sets the checkedness and keeps the radio button groups, see Rust/src/html/radio_button_group.rs.
-    DOM::RustFFI::rust_html_input_set_checkedness(this, checked);
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
@@ -1660,6 +1653,8 @@ void HTMLInputElement::input_type_changed(TypeAttributeState new_state)
     }
     // NB: Which box the element gets depends on its state.
     set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLInputElementTypeAttribute);
+    // NB: Whether the element is a devolvable widget depends on its state too.
+    publish_dom_paint_facts();
     // Only the Image Button state maps align, border, width, height, hspace and vspace to hints,
     // so entering or leaving it changes the element's hints without any attribute changing.
     if ((old_state == TypeAttributeState::ImageButton) != (new_state == TypeAttributeState::ImageButton))
@@ -1977,12 +1972,7 @@ Utf16String HTMLInputElement::serialize_a_color_well_control_color(CSS::StyleVal
     if (html_compatible)
         return Utf16String::formatted("#{:02x}{:02x}{:02x}", static_cast<u8>(components[0]), static_cast<u8>(components[1]), static_cast<u8>(components[2]));
 
-    auto serialized_color = CSS::ColorFunctionStyleValue::create(
-        color_type,
-        CSS::NumberStyleValue::create(components[0]),
-        CSS::NumberStyleValue::create(components[1]),
-        CSS::NumberStyleValue::create(components[2]),
-        CSS::NumberStyleValue::create(components[3]));
+    auto serialized_color = CSS::ColorStyleValue::create_from_components(color_type, { components[0], components[1], components[2], components[3] });
     return serialized_color->to_utf16_string(CSS::SerializationMode::Normal);
 }
 
@@ -1997,12 +1987,6 @@ static Optional<double> optional_number(DOM::RustFFI::InputNumber number)
 Optional<double> HTMLInputElement::convert_string_to_number(Utf16View input) const
 {
     return optional_number(DOM::RustFFI::rust_html_input_convert_string_to_number(this, Utf16String::from_utf16(input).into_raw()));
-}
-
-// https://html.spec.whatwg.org/multipage/input.html#concept-input-value-number-string
-Utf16String HTMLInputElement::convert_number_to_string(double input) const
-{
-    return Utf16String::adopt_raw(DOM::RustFFI::rust_html_input_convert_number_to_string(this, input));
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#attr-input-min

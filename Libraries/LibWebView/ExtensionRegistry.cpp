@@ -45,6 +45,19 @@ ErrorOr<void, String> ExtensionRegistry::forget(StringView id)
     return {};
 }
 
+bool ExtensionRegistry::is_pinned_to_toolbar(StringView id) const
+{
+    return FFI::web_extensions_registry_is_pinned_to_toolbar(m_registry, bytes_of(id));
+}
+
+ErrorOr<void, String> ExtensionRegistry::set_pinned_to_toolbar(StringView id, bool pinned)
+{
+    String error;
+    if (!FFI::web_extensions_registry_set_pinned_to_toolbar(m_registry, bytes_of(id), pinned, &error, set_error))
+        return error;
+    return {};
+}
+
 ErrorOr<void, String> ExtensionRegistry::pin_uuid_for_testing(StringView id, StringView uuid)
 {
     String error;
@@ -90,10 +103,20 @@ Vector<String> ExtensionRegistry::prepare_installed_for_start(ProfileOwnership o
     return move(lists.ids);
 }
 
-ErrorOr<NonnullRefPtr<Extension>, String> ExtensionRegistry::load_installed(StringView id)
+static void set_error_message(void* context, FFI::FfiBytes message)
 {
-    String error;
-    auto* ffi_extension = FFI::web_extensions_registry_load_installed(m_registry, bytes_of(id), &error, set_error);
+    set_error(&static_cast<ExtensionError*>(context)->message, message);
+}
+
+static void set_error_detail(void* context, FFI::FfiBytes detail)
+{
+    set_error(&static_cast<ExtensionError*>(context)->detail, detail);
+}
+
+ErrorOr<NonnullRefPtr<Extension>, ExtensionError> ExtensionRegistry::load_installed(StringView id)
+{
+    ExtensionError error;
+    auto* ffi_extension = FFI::web_extensions_registry_load_installed(m_registry, bytes_of(id), &error, set_error_message, set_error_detail);
     if (!ffi_extension)
         return error;
 
@@ -114,11 +137,27 @@ static Vector<String> strings_of(JsonObject const& object, StringView key)
     return strings;
 }
 
-ErrorOr<ExtensionInstallPrompt, String> ExtensionRegistry::begin_install(StringView path)
+static Vector<ExtensionPermissionGroup> permission_groups_of(JsonObject const& object, StringView key)
+{
+    Vector<ExtensionPermissionGroup> groups;
+    if (auto array = object.get_array(key); array.has_value()) {
+        array->for_each([&](JsonValue const& value) {
+            if (!value.is_object())
+                return;
+            groups.append({
+                .heading = value.as_object().get_string("heading"sv).value_or({}),
+                .lines = strings_of(value.as_object(), "lines"sv),
+            });
+        });
+    }
+    return groups;
+}
+
+ErrorOr<ExtensionInstallPrompt, ExtensionError> ExtensionRegistry::begin_install(StringView path)
 {
     struct Answer {
+        ExtensionError error;
         Optional<String> prompt;
-        String error;
     } answer;
     FFI::web_extensions_registry_begin_install(
         m_registry, bytes_of(path), &answer,
@@ -127,7 +166,8 @@ ErrorOr<ExtensionInstallPrompt, String> ExtensionRegistry::begin_install(StringV
             set_error(&text, prompt);
             static_cast<Answer*>(context)->prompt = move(text);
         },
-        [](void* context, FFI::FfiBytes error) { set_error(&static_cast<Answer*>(context)->error, error); });
+        [](void* context, FFI::FfiBytes message) { set_error_message(&static_cast<Answer*>(context)->error, message); },
+        [](void* context, FFI::FfiBytes detail) { set_error_detail(&static_cast<Answer*>(context)->error, detail); });
     if (!answer.prompt.has_value())
         return answer.error;
 
@@ -136,15 +176,39 @@ ErrorOr<ExtensionInstallPrompt, String> ExtensionRegistry::begin_install(StringV
     auto const& object = json.as_object();
     ExtensionInstallPrompt prompt;
     prompt.request_id = object.get_u64("requestId"sv).value_or(0);
-    prompt.id = object.get_string("id"sv).value_or({});
-    prompt.name = object.get_string("name"sv).value_or({});
-    prompt.version = object.get_string("version"sv).value_or({});
-    prompt.api_permissions = strings_of(object, "apiPermissions"sv);
-    prompt.hosts = strings_of(object, "hosts"sv);
-    prompt.all_websites = object.get_bool("allWebsites"sv).value_or(false);
-    if (auto installed_version = object.get_string("installedVersion"sv); installed_version.has_value())
-        prompt.installed_version = *installed_version;
+    prompt.is_update = object.get_bool("isUpdate"sv).value_or(false);
+    prompt.title = object.get_string("title"sv).value_or({});
+    prompt.version_line = object.get_string("versionLine"sv).value_or({});
+    prompt.intro = object.get_string("intro"sv).value_or({});
+    prompt.groups = permission_groups_of(object, "groups"sv);
+    if (auto kept_intro = object.get_string("keptIntro"sv); kept_intro.has_value())
+        prompt.kept_intro = *kept_intro;
+    prompt.kept_groups = permission_groups_of(object, "keptGroups"sv);
+    prompt.notice = object.get_string("notice"sv).value_or({});
+    prompt.replaces_folder_copy = object.get_bool("replacesFolderCopy"sv).value_or(false);
     return prompt;
+}
+
+ErrorOr<Vector<ExtensionPermissionGroup>, String> ExtensionRegistry::installed_permissions(StringView id) const
+{
+    struct Answer {
+        Optional<String> groups;
+        String error;
+    } answer;
+    FFI::web_extensions_registry_installed_permissions(
+        m_registry, bytes_of(id), &answer,
+        [](void* context, FFI::FfiBytes groups) {
+            String text;
+            set_error(&text, groups);
+            static_cast<Answer*>(context)->groups = move(text);
+        },
+        [](void* context, FFI::FfiBytes error) { set_error(&static_cast<Answer*>(context)->error, error); });
+    if (!answer.groups.has_value())
+        return answer.error;
+    // NB: The crate made the JSON, so it is an array of groups.
+    JsonObject object;
+    object.set("groups"sv, MUST(JsonValue::from_string(*answer.groups)));
+    return permission_groups_of(object, "groups"sv);
 }
 
 static ErrorOr<InstalledExtensionChange, String> change_of(FFI::FfiInstalledChange change, String error)
@@ -168,18 +232,21 @@ static ErrorOr<InstalledExtensionChange, String> change_of(FFI::FfiInstalledChan
     VERIFY_NOT_REACHED();
 }
 
-ErrorOr<ExtensionRegistry::InstallAnswer, String> ExtensionRegistry::answer_install(u64 request_id, bool accepted)
+ErrorOr<ExtensionRegistry::InstallAnswer, ExtensionError> ExtensionRegistry::answer_install(u64 request_id, bool accepted)
 {
     struct Answer {
         String id;
-        String error;
+        ExtensionError error;
     } answer;
     auto now = static_cast<u64>(UnixDateTime::now().milliseconds_since_epoch());
     auto change = FFI::web_extensions_registry_answer_install(
         m_registry, request_id, accepted, now, &answer,
         [](void* context, FFI::FfiBytes id) { set_error(&static_cast<Answer*>(context)->id, id); },
-        [](void* context, FFI::FfiBytes error) { set_error(&static_cast<Answer*>(context)->error, error); });
-    return InstallAnswer { move(answer.id), TRY(change_of(change, move(answer.error))) };
+        [](void* context, FFI::FfiBytes message) { set_error_message(&static_cast<Answer*>(context)->error, message); },
+        [](void* context, FFI::FfiBytes detail) { set_error_detail(&static_cast<Answer*>(context)->error, detail); });
+    if (change == FFI::FfiInstalledChange::Failed)
+        return move(answer.error);
+    return InstallAnswer { move(answer.id), MUST(change_of(change, {})) };
 }
 
 Vector<InstalledExtension> ExtensionRegistry::installed() const
@@ -251,6 +318,12 @@ void ExtensionRegistry::unload(Extension& extension)
     NonnullRefPtr protector = m_extensions.take(*index);
     FFI::web_extensions_registry_did_unload(m_registry, bytes_of(extension.id().bytes_as_string_view()));
     extension.did_unload({});
+}
+
+void ExtensionRegistry::did_deliver_install_event(Extension const& extension)
+{
+    if (!FFI::web_extensions_registry_did_deliver_install_event(m_registry, bytes_of(extension.id().bytes_as_string_view())))
+        warnln("Could not note that the extension {} was told that it was installed", extension.id());
 }
 
 RefPtr<Extension> ExtensionRegistry::find_by_id(StringView id) const

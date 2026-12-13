@@ -697,18 +697,17 @@ impl<'a> GraphBuilder<'a, '_> {
         let rhs = self.read(rhs)?;
         // NB: Constants that are compared by identity need no check.
         let constant_compares_by_identity = [lhs, rhs].iter().any(|value| {
-            self.graph.constant_value(*value).is_some_and(|bits| {
-                matches!(
-                    value::tag(bits),
-                    value::BOOLEAN_TAG | value::UNDEFINED_TAG | value::NULL_TAG | value::OBJECT_TAG
-                )
-            })
+            self.graph
+                .constant_value(*value)
+                .is_some_and(value::is_identity_comparable)
         });
         let lhs = if constant_compares_by_identity {
             lhs
         } else {
-            let identity_kinds = arith_feedback::OTHER | arith_feedback::OBJECT_PAIR | arith_feedback::BOOLEAN;
-            if feedback == 0 || feedback & !identity_kinds != 0 || !self.may_speculate(ExitKind::BadType) {
+            if feedback == 0
+                || feedback & !arith_feedback::IDENTITY_COMPARABLE != 0
+                || !self.may_speculate(ExitKind::BadType)
+            {
                 return Ok(None);
             }
             self.emit_checked(Op::CheckIdentityComparable, &[lhs, rhs], None)
@@ -1319,7 +1318,6 @@ impl<'a> GraphBuilder<'a, '_> {
         //     equal to undefined and null, and nothing else is.
         if let Some(equal) = equality
             && comparison.is_loose()
-            && self.runtime.no_htmldda_objects
         {
             let nullish = |builder: &Self, value: NodeId| {
                 builder
@@ -1335,15 +1333,23 @@ impl<'a> GraphBuilder<'a, '_> {
                 None
             };
             if let Some(other) = other {
-                self.assume_no_htmldda_objects();
                 let other = self.tagged(other);
+                let matches_nullish = self.typed_constant(u64::from(equal), Repr::Bool);
+                let does_not_match = self.typed_constant(u64::from(!equal), Repr::Bool);
                 let mut paths = self.start_slow_paths(Some(slow_repr))?;
                 self.branch_to_next_case(&mut paths, BranchCondition::Nullish, &[other], true);
-                let truth = self.typed_constant(u64::from(equal), Repr::Bool);
-                self.end_hot_path(&mut paths, &[truth]);
+                self.end_hot_path(&mut paths, &[matches_nullish]);
                 self.start_next_case(&mut paths);
-                let truth = self.typed_constant(u64::from(!equal), Repr::Bool);
-                self.end_hot_path(&mut paths, &[truth]);
+                if self.runtime.no_htmldda_objects {
+                    self.assume_no_htmldda_objects();
+                } else {
+                    let object = self.branch_to_next_case(&mut paths, BranchCondition::Object, &[other], true);
+                    let address = self.cell_address(object);
+                    self.branch_to_next_case(&mut paths, BranchCondition::HtmlDdaObject, &[address], true);
+                    self.end_hot_path(&mut paths, &[matches_nullish]);
+                    self.start_next_case(&mut paths);
+                }
+                self.end_hot_path(&mut paths, &[does_not_match]);
                 return Ok(Some(paths));
             }
         }
@@ -1356,7 +1362,11 @@ impl<'a> GraphBuilder<'a, '_> {
         // NB: Strict equality with an int32 is false for anything but
         //     numbers.
         let strict_with_int32 = equality.is_some() && !comparison.is_loose() && with_int32;
-        if !int32s && !doubles && !strings && !strict_with_int32 {
+        let identities = equality.is_some()
+            && !comparison.is_loose()
+            && !strict_with_int32
+            && feedback & arith_feedback::IDENTITY_COMPARABLE != 0;
+        if !int32s && !doubles && !strings && !strict_with_int32 && !identities {
             return Ok(None);
         }
         let mut paths = self.start_slow_paths(Some(slow_repr))?;
@@ -1384,9 +1394,20 @@ impl<'a> GraphBuilder<'a, '_> {
             let lhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[lhs], true);
             let rhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[rhs], true);
             let result = self.emit(Op::StringsEqual, &[lhs, rhs], Some(Repr::Tagged));
-            let result = self.test_not_empty(&mut paths, result);
+            let result = self.branch_if_empty(&mut paths, result);
             let truth = self.constant(value::TRUE);
             let result = self.emit(Op::TaggedEquals { equal }, &[result, truth], Some(Repr::Bool));
+            self.end_hot_path(&mut paths, &[result]);
+            started = true;
+        }
+        // NB: Strict equality with a value of one of these kinds compares bits.
+        if let Some(equal) = equality
+            && identities
+            && (!started || self.start_next_case(&mut paths))
+        {
+            let (lhs, rhs) = (self.tagged(lhs), self.tagged(rhs));
+            self.branch_to_next_case(&mut paths, BranchCondition::IdentityComparable, &[lhs, rhs], true);
+            let result = self.emit(Op::TaggedEquals { equal }, &[lhs, rhs], Some(Repr::Bool));
             self.end_hot_path(&mut paths, &[result]);
         }
         if strict_with_int32 && self.start_next_case(&mut paths) {

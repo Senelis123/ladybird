@@ -517,8 +517,7 @@ pub(crate) fn queue(host: &DocumentHost, change: LayoutChange) {
     host.queue_change(ArenaChange::Layout(change));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_needs_layout_update(host: &DocumentHost, node: NodeSlotId) {
+pub(crate) fn render_state_set_needs_layout_update(host: &DocumentHost, node: NodeSlotId) {
     queue(host, LayoutChange::SetNeedsLayoutUpdate { node });
 }
 
@@ -570,14 +569,12 @@ pub extern "C" fn render_state_set_needs_full_layout_tree_update(host: &Document
 }
 
 /// See [`LayoutNodeArena::forces_parallel_layout`].
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_force_parallel_layout(host: &DocumentHost) {
+pub(crate) fn force_parallel_layout(host: &DocumentHost) {
     queue(host, LayoutChange::ForceParallelLayout);
 }
 
 /// See [`LayoutNodeArena::verifies_reused_layouts`].
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_verify_reused_layouts(host: &DocumentHost) {
+pub(crate) fn verify_reused_layouts(host: &DocumentHost) {
     queue(host, LayoutChange::VerifyReusedLayouts);
 }
 

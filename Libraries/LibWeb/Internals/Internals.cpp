@@ -114,7 +114,6 @@
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Painting/HitTestResult.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Painting/Scrolling.h>
@@ -339,7 +338,7 @@ void Internals::send_mismatched_visual_context_tree_update_to_compositor()
     auto navigable = document.navigable();
     if (!navigable || !navigable->has_compositor_context())
         return;
-    if (!document.has_committed_viewport_box() || !document.paint_state().has_visual_context_tree(read))
+    if (!document.has_committed_viewport_box() || !Layout::RustFFI::render_state_has_visual_context_tree(document.layout_node_arena().host(), read))
         return;
 
     // Force a fresh, incompatible rebuild — so the tree is minted with a new structural epoch that the Compositor's installed
@@ -452,11 +451,6 @@ static void collect_garbage_from_the_outermost_event_loop_turn(MoveCells move_ce
             heap.set_moves_everything_for_testing(GC::Heap::moves_everything());
         WebIDL::resolve_promise(*promise);
     });
-}
-
-WebIDL::UnsignedLongLong Internals::discard_decoded_image_frames()
-{
-    return DOM::RustFFI::rust_bitmap_images_discard_all_discardable_frames();
 }
 
 void Internals::set_delay_before_decoding_images_smaller(WebIDL::UnsignedLong milliseconds)
@@ -710,13 +704,14 @@ void Internals::send_text_through_ui_process(Utf16String const& text)
     }
 }
 
-void Internals::send_key_through_ui_process(Utf16String const& key_name)
+void Internals::send_key_through_ui_process(Utf16String const& key_name, WebIDL::UnsignedShort modifiers)
 {
     let_compositor_take_in_every_rendered_frame(window());
     for (auto type : { Web::KeyEvent::Type::KeyDown, Web::KeyEvent::Type::KeyUp }) {
         Web::KeyEvent event;
         event.type = type;
         event.key = UIEvents::key_code_from_string(key_name.utf16_view());
+        event.modifiers = static_cast<UIEvents::KeyModifier>(modifiers);
         page().client().page_did_request_key_event_for_testing(move(event));
     }
 }
@@ -1664,40 +1659,6 @@ void Internals::begin_layout_trace(Bindings::LayoutTraceOptions const& options)
 void Internals::update_layout_for_testing()
 {
     window().associated_document().update_layout(DOM::UpdateLayoutReason::InternalsLayoutTest);
-}
-
-Utf16String Internals::take_layout_trace()
-{
-    // A script reads the render state, which waits for a frame in flight.
-    Layout::ForcedReadScope read { window().associated_document() };
-    StringBuilder builder;
-    Layout::RustFFI::render_state_take_layout_trace(window().associated_document().layout_node_arena().host(), read, &builder,
-        [](void* context, u8 const* bytes, size_t length) {
-            static_cast<StringBuilder*>(context)->append(StringView { bytes, length });
-        });
-    return Utf16String::from_utf8_without_validation(builder.string_view());
-}
-
-void Internals::begin_display_list_trace()
-{
-    auto& document = window().associated_document();
-    (void)document.paint_state().take_recording_traces();
-    Layout::RustFFI::render_state_set_recording_trace_enabled(document.layout_node_arena().host(), true);
-}
-
-Utf16String Internals::take_display_list_trace()
-{
-    auto& document = window().associated_document();
-    Layout::RustFFI::render_state_set_recording_trace_enabled(document.layout_node_arena().host(), false);
-    StringBuilder builder;
-    for (auto const& trace : document.paint_state().take_recording_traces())
-        builder.append(trace);
-    return Utf16String::from_utf8_without_validation(builder.string_view());
-}
-
-void Internals::begin_visual_context_trace()
-{
-    Layout::RustFFI::render_state_begin_visual_context_trace(window().associated_document().layout_node_arena().host());
 }
 
 Utf16String Internals::take_visual_context_trace()
@@ -2922,6 +2883,20 @@ GC::Ref<WebIDL::Promise> Internals::unload_extension(Utf16String const& id)
     });
 }
 
+GC::Ref<WebIDL::Promise> Internals::click_extension_action(Utf16String const& id)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("click-action"_string, id.to_utf8(), on_answer);
+    });
+}
+
+GC::Ref<WebIDL::Promise> Internals::extension_action_state(Utf16String const& id)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("action-state"_string, id.to_utf8(), on_answer);
+    });
+}
+
 GC::Ref<WebIDL::Promise> Internals::extension_background_page_loaded(Utf16String const& id)
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
@@ -3542,16 +3517,6 @@ void Internals::request_full_layout_tree_update()
     window().associated_document().set_needs_full_layout_tree_update();
 }
 
-void Internals::force_parallel_layout()
-{
-    Layout::RustFFI::render_state_force_parallel_layout(window().associated_document().layout_node_arena().host());
-}
-
-void Internals::verify_reused_layouts()
-{
-    Layout::RustFFI::render_state_verify_reused_layouts(window().associated_document().layout_node_arena().host());
-}
-
 // The bytes of the objects script sees of an animation and of its associated effect, beside their records. Defined in
 // Bindings/Rust/src/animations/animation.rs.
 extern "C" size_t web_animation_object_memory_size(Animations::RustFFI::AnimationCell const*);
@@ -3711,11 +3676,6 @@ JsonObject Internals::style_engine_counters()
          })
         object.set(key, value);
     return object;
-}
-
-void Internals::panic_render_state_for_testing()
-{
-    Layout::RustFFI::render_state_panic_for_testing(window().associated_document().layout_node_arena().host());
 }
 
 Vector<String> Internals::style_self_check()

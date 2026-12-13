@@ -35,12 +35,14 @@ set(SOURCES
     DownloadSegmentation.cpp
     DownloadStore.cpp
     Extension.cpp
+    ExtensionActions.cpp
     ExtensionBackgroundPage.cpp
     ExtensionContentScripts.cpp
     ExtensionPopup.cpp
     ExtensionPorts.cpp
     ExtensionRegistry.cpp
     ExtensionTabs.cpp
+    ExtensionToolbarIcons.cpp
     ExtensionWebNavigation.cpp
     ExtensionWebRequests.cpp
     ExternalURLHandler.cpp

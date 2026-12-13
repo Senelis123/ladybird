@@ -12,6 +12,7 @@
 #include <AK/Math.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
+#include <AK/TemporaryChange.h>
 #include <AK/Time.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/ArgsParser.h>
@@ -788,12 +789,9 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     m_content_blocker_lists_directory = LexicalPath::join(profile().paths().data, "ContentBlocking/Lists"sv).string();
     rebuild_content_blocker_list_paths();
 
-    if (!m_settings->first_run_complete() && !m_browser_options.headless_mode.has_value()
+    if (m_browser_options.raw_urls.is_empty() && !m_settings->first_run_complete() && !m_browser_options.headless_mode.has_value()
         && !m_browser_options.webdriver_browser_endpoint.has_value() && m_browser_options.new_window != NewWindow::Private) {
-        if (m_browser_options.raw_urls.is_empty())
-            m_browser_options.urls = { URL::about_welcome() };
-        else if (!m_browser_options.urls.contains_slow(URL::about_welcome()))
-            m_browser_options.urls.prepend(URL::about_welcome());
+        m_browser_options.urls = { URL::about_welcome() };
     }
 
     m_font_service = FontService::create(m_browser_options.additional_font_directories);
@@ -886,6 +884,8 @@ void Application::initialize_extensions(ProfileOwnership ownership)
         outln("Forgot the extension with the ID {}", id);
     }
 
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onStartup
+    TemporaryChange loads_at_start { m_loads_extensions_at_start, true };
     for (auto const& directory : m_extension_directories) {
         auto absolute_directory = FileSystem::absolute_path(directory);
         if (absolute_directory.is_error()) {
@@ -899,7 +899,7 @@ void Application::initialize_extensions(ProfileOwnership ownership)
     for (auto const& id : installed_ids) {
         auto extension = m_extension_registry->load_installed(id);
         if (extension.is_error()) {
-            warnln("\033[31;1mUnable to load the installed extension {}:\033[0m {}", id, extension.error());
+            warnln("\033[31;1mUnable to load the installed extension {}:\033[0m {}", id, extension.error().detail);
             continue;
         }
         did_load_extension(extension.value());
@@ -946,6 +946,13 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
     //     if it had been answered.
     ExtensionPorts::extension_did_unload(uuid);
     WebContentPage::extension_did_unload(uuid);
+    // NB: A frame of the extension in a page of another origin stays, and the process that hosts it no longer acts with
+    //     the permissions of the extension.
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (client.hosted_extension_uuid() == uuid)
+            client.async_hosted_extension_did_unload();
+        return IterationDecision::Continue;
+    });
     ExtensionWebRequests::extension_did_unload(*extension);
     ExtensionContentScripts::extension_did_unload(*extension);
     for (auto owner_view_id : popups_to_close)
@@ -984,21 +991,33 @@ void Application::did_load_extension(NonnullRefPtr<Extension> const& extension)
     ExtensionTabs::extension_did_load();
     ExtensionWebNavigation::extension_did_load(*extension);
     if (extension->background_page_url().has_value()) {
-        extension->set_background_page(ExtensionBackgroundPage::create(extension));
+        // NB: An extension that is installed as the browser starts is told of its install, not of the start.
+        extension->set_background_page(ExtensionBackgroundPage::create(extension, m_loads_extensions_at_start && !extension->is_new_to_profile()));
         // NB: The browser may still be starting, so the page opens once the event loop runs.
         Core::deferred_invoke([extension] {
             if (auto* background_page = extension->background_page())
                 background_page->start();
         });
+    } else if (extension->is_new_to_profile() || extension->previous_version().has_value()) {
+        // NB: An extension without a background page has nothing to tell of its install or update.
+        m_extension_registry->did_deliver_install_event(*extension);
     }
     extensions_did_change();
+}
+
+// NB: The user is told what went wrong in one short sentence. The details, which may name paths and IDs, go to the
+//     terminal.
+static void show_extension_error(Application& application, String const& title, ExtensionError const& error)
+{
+    warnln("{}: {}", title, error.detail);
+    application.show_extension_notice(title, error.message);
 }
 
 void Application::begin_extension_install(StringView path)
 {
     auto prompt = m_extension_registry->begin_install(path);
     if (prompt.is_error()) {
-        show_extension_notice("The extension could not be installed"_string, prompt.release_error());
+        show_extension_error(*this, "Couldn’t install extension"_string, prompt.error());
         return;
     }
     show_extension_install_prompt(prompt.value());
@@ -1019,22 +1038,29 @@ void Application::answer_extension_install(u64 request_id, bool accepted)
     auto answer = m_extension_registry->answer_install(request_id, accepted);
     ScopeGuard update_pages = [] { ExtensionsUI::installed_extensions_changed(); };
     if (answer.is_error()) {
-        show_extension_notice("The extension could not be installed"_string, answer.release_error());
+        show_extension_error(*this, "Couldn’t install extension"_string, answer.error());
         return;
     }
     switch (answer.value().change) {
     case InstalledExtensionChange::Nothing:
     case InstalledExtensionChange::Done:
+        return;
     case InstalledExtensionChange::UnloadNow:
+        // NB: The extension that the install replaces stops first, and then the install goes on.
+        if (auto result = unload_extension(answer.value().id); result.is_error()) {
+            show_extension_error(*this, "Couldn’t install extension"_string, { "The existing copy couldn’t be replaced."_string, result.release_error() });
+            return;
+        }
+        answer_extension_install(request_id, accepted);
         return;
     case InstalledExtensionChange::AtNextStart:
-        show_extension_notice("The extension was updated"_string, "The new version runs once Ladybird starts again."_string);
+        show_extension_notice("Extension updated"_string, "The new version starts when Ladybird restarts."_string);
         return;
     case InstalledExtensionChange::ReloadNow:
         (void)unload_extension(answer.value().id);
         [[fallthrough]];
     case InstalledExtensionChange::LoadNow:
-        load_installed_extension(answer.value().id, "The extension was installed, but could not load"_string);
+        load_installed_extension(answer.value().id, "Extension installed, but it couldn’t start"_string);
         return;
     }
 }
@@ -1042,7 +1068,7 @@ void Application::answer_extension_install(u64 request_id, bool accepted)
 void Application::load_installed_extension(StringView id, String const& error_title)
 {
     if (auto extension = m_extension_registry->load_installed(id); extension.is_error())
-        show_extension_notice(error_title, extension.release_error());
+        show_extension_error(*this, error_title, extension.error());
     else
         did_load_extension(extension.value());
 }
@@ -1052,11 +1078,11 @@ void Application::set_installed_extension_enabled(StringView id, bool enabled)
     auto change = m_extension_registry->set_installed_enabled(id, enabled);
     ScopeGuard update_pages = [] { ExtensionsUI::installed_extensions_changed(); };
     if (change.is_error()) {
-        show_extension_notice("The extension could not be changed"_string, change.release_error());
+        show_extension_error(*this, "Couldn’t save changes"_string, { "Try again."_string, change.release_error() });
         return;
     }
     if (change.value() == InstalledExtensionChange::LoadNow)
-        load_installed_extension(id, "The extension could not load"_string);
+        load_installed_extension(id, "Couldn’t start extension"_string);
     else if (change.value() == InstalledExtensionChange::UnloadNow)
         (void)unload_extension(id);
 }
@@ -1071,7 +1097,7 @@ void Application::remove_installed_extension(StringView id)
         change = m_extension_registry->remove_installed(id);
     }
     if (change.is_error())
-        show_extension_notice("The extension could not be removed"_string, change.release_error());
+        show_extension_error(*this, "Couldn’t remove extension"_string, { "Some files couldn’t be deleted."_string, change.release_error() });
 }
 
 ErrorOr<void> Application::create_profile([[maybe_unused]] Optional<StringView> profile_name, [[maybe_unused]] Optional<StringView> profile_path, [[maybe_unused]] bool temporary_profile)
@@ -1454,14 +1480,6 @@ void Application::read_clipboard_item(Function<void(Web::Clipboard::SystemClipbo
     on_read(clipboard_item());
 }
 
-void Application::activate_or_open_tab_with_url(URL::URL const& url) const
-{
-    if (auto view = activate_tab_with_url(url, URL::ExcludeFragment::Yes); view.has_value())
-        view->load_from_browser_ui(url);
-    else
-        open_url_in_new_tab(url, Web::HTML::ActivateTab::Yes);
-}
-
 void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, ViewImplementation const* source_view) const
 {
     if (auto view = open_blank_new_tab(activate_tab, source_view); view.has_value())
@@ -1518,6 +1536,8 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
 
     if (m_content_blocker_list_buffer.has_value())
         client->async_set_content_blockers(*m_content_blocker_list_buffer);
+    if (auto observed_urls = ExtensionWebRequests::urls_that_extensions_observe(client->is_private()); !observed_urls.is_empty())
+        client->async_set_urls_that_extensions_observe(Vector<String> { observed_urls });
 
     m_web_content_clients.set(client);
     return client;
@@ -2993,20 +3013,28 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         return cookie;
     };
 
-    control_client.on_web_request_will_start = [](int client_id, Optional<u64> page_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Requests::RequestControlClient::DecideWebRequest decide) {
+    control_client.on_web_request_will_start = [](int client_id, Optional<u64> page_id, u64 web_request_id, u64 web_request_chain_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Requests::RequestControlClient::DecideWebRequest decide) {
         auto session = the().session_for_request_server_client(client_id);
         auto tab_id = ExtensionTabs::tab_of_request(client_id, page_id);
-        ExtensionWebRequests::will_start_request(session, { .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, document_url), .request_headers = {}, .status_code = {}, .response_headers = {}, .tab_id = tab_id }, move(decide));
+        ExtensionWebRequests::will_start_request(session, client_id, web_request_id, web_request_chain_id, { .id = 0, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .request_headers = {}, .status_code = {}, .response_headers = {}, .tab_id = tab_id, .redirect_url = {}, .error = {} }, move(decide));
     };
-    control_client.on_web_request_will_send_headers = [](int client_id, Optional<u64> page_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Vector<HTTP::Header> const& request_headers, Requests::RequestControlClient::DecideWebRequest decide) {
+    control_client.on_web_request_will_send_headers = [](int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Vector<HTTP::Header> const& request_headers, Requests::RequestControlClient::DecideWebRequest decide) {
         auto session = the().session_for_request_server_client(client_id);
         auto tab_id = ExtensionTabs::tab_of_request(client_id, page_id);
-        ExtensionWebRequests::will_send_headers(session, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, document_url), .request_headers = request_headers, .status_code = {}, .response_headers = {}, .tab_id = tab_id }, move(decide));
+        ExtensionWebRequests::will_send_headers(session, web_request_id, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .request_headers = request_headers, .status_code = {}, .response_headers = {}, .tab_id = tab_id, .redirect_url = {}, .error = {} }, move(decide));
     };
-    control_client.on_web_request_headers_received = [](int client_id, Optional<u64> page_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, u32 status_code, Vector<HTTP::Header> const& response_headers, Requests::RequestControlClient::DecideWebRequest decide) {
+    control_client.on_web_request_headers_received = [](int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, Vector<HTTP::Header> const& response_headers, Requests::RequestControlClient::DecideWebRequest decide) {
         auto session = the().session_for_request_server_client(client_id);
         auto tab_id = ExtensionTabs::tab_of_request(client_id, page_id);
-        ExtensionWebRequests::headers_received(session, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, document_url), .request_headers = {}, .status_code = status_code, .response_headers = response_headers, .tab_id = tab_id }, move(decide));
+        ExtensionWebRequests::headers_received(session, web_request_id, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .request_headers = {}, .status_code = status_code, .response_headers = response_headers, .tab_id = tab_id, .redirect_url = {}, .error = {} }, move(decide));
+    };
+    control_client.on_web_request_finished = [](int client_id, Optional<u64> page_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, Vector<HTTP::Header> const& response_headers, Optional<Requests::NetworkError> network_error, bool was_stopped, u64 awaited_web_request_id) {
+        auto session = the().session_for_request_server_client(client_id);
+        auto tab_id = ExtensionTabs::tab_of_request(client_id, page_id);
+        Optional<u32> response_status_code;
+        if (status_code != 0)
+            response_status_code = status_code;
+        ExtensionWebRequests::request_did_finish(session, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .request_headers = {}, .status_code = response_status_code, .response_headers = response_headers, .tab_id = tab_id, .redirect_url = {}, .error = {} }, network_error, was_stopped ? ExtensionWebRequests::WasStopped::Yes : ExtensionWebRequests::WasStopped::No, awaited_web_request_id);
     };
 
     TabPerformanceMonitor::configure(control_client);
@@ -3802,6 +3830,17 @@ static Web::CSS::PreferredColorScheme preferred_color_scheme_for(ThemePreference
 Web::CSS::PreferredColorScheme Application::interface_color_scheme() const
 {
     return preferred_color_scheme_for(m_settings->appearance().interface_theme);
+}
+
+void Application::set_browser_system_theme(Core::AnonymousBuffer const& theme)
+{
+    if (!theme.is_valid() || (m_browser_system_theme.is_valid() && m_browser_system_theme.bytes() == theme.bytes()))
+        return;
+    m_browser_system_theme = theme;
+    for (auto const& extension : extension_registry().extensions()) {
+        if (auto* background_page = extension->background_page())
+            background_page->browser_system_theme_did_change();
+    }
 }
 
 void Application::update_website_color_scheme()

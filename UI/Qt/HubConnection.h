@@ -92,7 +92,7 @@ private:
     virtual void pip_hide(u64 view_id) override;
     virtual void pip_set_video_size(u64 view_id, Gfx::IntSize video_size) override;
     virtual void pip_close(u64 view_id) override;
-    virtual void extension_actions_changed(Vector<Hub::ExtensionAction> actions) override;
+    virtual void extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) override;
     virtual void extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size) override;
     virtual void extension_popup_resize(u64 view_id, Gfx::IntSize size) override;
     virtual void extension_popup_close(u64 view_id) override;
@@ -148,7 +148,6 @@ private:
     virtual void app_did_disable_devtools() override;
     virtual void app_gpu_painting_changed(bool gpu_painting_enabled) override;
     virtual void app_open_urls_in_new_tabs(Vector<URL::URL> urls) override;
-    virtual void app_activate_or_open_tab_with_url(URL::URL url) override;
     virtual void app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab) override;
     virtual void app_display_error_dialog(String message) override;
     virtual void app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) override;
@@ -205,6 +204,7 @@ private:
     virtual void view_load_start(u64 view_id) override;
     virtual void view_load_finish(u64 view_id, URL::URL url) override;
     virtual void view_activate_tab(u64 view_id) override;
+    virtual void view_activate_tab_and_window(u64 view_id) override;
     virtual void view_close(u64 view_id) override;
     virtual void view_discard(u64 view_id) override;
     virtual void view_link_hover(u64 view_id, URL::URL url) override;

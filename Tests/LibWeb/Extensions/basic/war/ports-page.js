@@ -45,7 +45,7 @@
     };
 
     report(
-        `API: connect ${typeof browser.runtime.connect}, onConnect ${typeof browser.runtime.onConnect}, connectNative ${typeof browser.runtime.connectNative}`
+        `API: connect ${typeof browser.runtime.connect}, onConnect ${typeof browser.runtime.onConnect}, connectNative ${typeof browser.runtime.connectNative}, sendNativeMessage ${typeof chrome.runtime.sendNativeMessage}`
     );
 
     const disconnects = new Map();
@@ -130,6 +130,7 @@
     );
     report(`ports to this page: ${portsToThisPage.length}`);
     report(`onInstalled: ${JSON.stringify(await browser.runtime.sendMessage({ kind: "installed" }))}`);
+    report(`onStartup fired: ${await browser.runtime.sendMessage({ kind: "started" })}`);
     report(
         `onUpdateAvailable: ${typeof browser.runtime.onUpdateAvailable.addListener}, reload: ${typeof browser.runtime.reload}`
     );

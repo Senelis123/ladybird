@@ -6,19 +6,27 @@
 
 #include <AK/HashMap.h>
 #include <AK/TemporaryChange.h>
+#include <LibGfx/Bitmap.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ExtensionPopover.h>
+#include <UI/Qt/Icon.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WindowScreenObserver.h>
 
+#include <QApplication>
+#include <QFontMetrics>
 #include <QFrame>
+#include <QIcon>
+#include <QImage>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
+#include <QPainter>
+#include <QPixmap>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -43,9 +51,73 @@ Vector<Hub::ExtensionAction> const& extension_actions()
     return actions();
 }
 
-void set_extension_actions(Vector<Hub::ExtensionAction> new_actions)
+static bool s_has_loaded_extensions = false;
+
+void set_extension_actions(Vector<Hub::ExtensionAction> new_actions, bool has_loaded_extensions)
 {
     actions() = move(new_actions);
+    s_has_loaded_extensions = has_loaded_extensions;
+}
+
+bool has_loaded_extensions()
+{
+    return s_has_loaded_extensions;
+}
+
+Hub::ExtensionActionState const& extension_action_state(Hub::ExtensionAction const& action, Optional<u64> tab_id)
+{
+    if (tab_id.has_value()) {
+        for (auto const& tab : action.tabs) {
+            if (tab.tab_id == *tab_id)
+                return tab.state;
+        }
+    }
+    return action.state;
+}
+
+QIcon icon_with_extension_badge(QIcon const& icon, Hub::ExtensionActionState const& state, int size, QPalette const& palette)
+{
+    if (state.badge_text.is_empty())
+        return icon;
+    auto ratio = qApp->devicePixelRatio();
+    QPixmap pixmap(QSize(size, size) * ratio);
+    pixmap.setDevicePixelRatio(ratio);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    icon.paint(&painter, QRect(0, 0, size, size));
+
+    // NB: The badge sits at the bottom right of the icon, as wide as its text, and at least as wide as it is high.
+    auto to_qcolor = [](Optional<Gfx::Color> color, QColor fallback) {
+        return color.has_value() ? QColor(color->red(), color->green(), color->blue(), color->alpha()) : fallback;
+    };
+    QFont font = painter.font();
+    font.setPixelSize(max(size * 9 / 20, 7));
+    font.setBold(true);
+    painter.setFont(font);
+    auto text = qstring_from_ak_string(state.badge_text);
+    auto height = QFontMetrics(font).height();
+    auto width = min(size, max(height, QFontMetrics(font).horizontalAdvance(text) + 4));
+    QRectF badge(size - width, size - height, width, height);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(to_qcolor(state.badge_background_color, palette.color(QPalette::Highlight)));
+    painter.drawRoundedRect(badge, height / 2.0, height / 2.0);
+    painter.setPen(to_qcolor(state.badge_text_color, palette.color(QPalette::HighlightedText)));
+    painter.drawText(badge, Qt::AlignCenter, text);
+    painter.end();
+    return QIcon(pixmap);
+}
+
+QIcon icon_of_extension_action(Hub::ExtensionActionState const& state)
+{
+    if (!state.icon.has_value() || !state.icon->is_valid())
+        return {};
+    auto const& bitmap = *state.icon->bitmap();
+    // NB: The image only borrows the pixels of the bitmap, so the pixmap copies them.
+    auto image = image_borrowing_bitmap(bitmap);
+    if (image.isNull())
+        return {};
+    return QIcon(QPixmap::fromImage(image));
 }
 
 static HashMap<u64, ExtensionPopover*>& popovers()

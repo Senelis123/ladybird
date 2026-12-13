@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
 use ak::Utf16String;
@@ -16,7 +15,7 @@ use super::sanitizer::{
     SanitizerElementNamespace, SanitizerElementNamespaceWithAttributes, SanitizerPI, SanitizerPresets,
     SanitizerProcessingInstruction,
 };
-use crate::bindings::interface::{Ref, cell_from_abi};
+use crate::bindings::interface::Ref;
 use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::trusted_types::trusted_html_parser_options::TrustedHTMLParserOptions;
@@ -959,37 +958,6 @@ pub(crate) fn sanitizer_config_allows_comments(configuration: &SanitizerConfigur
     configuration.comments == Some(true)
 }
 
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#sanitizer-config-allows-processing-instruction-target
-pub(crate) fn sanitizer_config_allows_processing_instruction_target(
-    pi_target: Utf16View<'_>,
-    configuration: &SanitizerConfiguration,
-) -> bool {
-    // 1. Let pi be «[ "target" → piTarget ]».
-    let contains = |list: &[Utf16String]| {
-        list.iter()
-            .any(|target| Utf16View::of_string(target).code_units().eq(pi_target.code_units()))
-    };
-
-    // 2. If configuration["processingInstructions"] exists, then return whether
-    //    configuration["processingInstructions"] contains pi.
-    if let Some(list) = &configuration.processing_instructions {
-        return contains(list);
-    }
-
-    // 3. If configuration["removeProcessingInstructions"] exists and configuration["removeProcessingInstructions"]
-    //    contains pi, then return false.
-    if configuration
-        .remove_processing_instructions
-        .as_ref()
-        .is_some_and(|list| contains(list))
-    {
-        return false;
-    }
-
-    // 4. Return true.
-    true
-}
-
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#get-the-sanitizer-action-for-an-element-name
 pub(crate) fn sanitizer_action_for_element_name(
     local_name: &Utf16String,
@@ -1556,14 +1524,6 @@ pub(crate) fn get_a_sanitizer_from_sanitizer_input(
     Ok(Sanitizer::create_with_configuration(vm, canonical_configuration))
 }
 
-// NB: SanitizerConfigurationStatus in SanitizerConfiguration.cpp matches this.
-#[repr(u8)]
-pub(crate) enum SanitizerConfigurationStatus {
-    Null,
-    Configuration,
-    Invalid,
-}
-
 /// Retains an immutable configuration snapshot.
 ///
 /// # Safety
@@ -1585,29 +1545,6 @@ pub unsafe extern "C" fn web_rust_sanitizer_configuration_release(configuration:
     if !configuration.is_null() {
         // SAFETY: C++ hands back its owned Arc reference.
         drop(unsafe { Arc::from_raw(configuration) });
-    }
-}
-
-/// Gets a sanitizer config from the TrustedHTMLParserOptions that a legacy HTML sink in C++ has.
-///
-/// # Safety
-///
-/// `trusted_options` must be a live TrustedHTMLParserOptions cell.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_get_a_sanitizer_config_from_options(
-    trusted_options: *mut c_void,
-    safe: bool,
-    out_configuration: &mut *const SanitizerConfiguration,
-) -> SanitizerConfigurationStatus {
-    // SAFETY: C++ passes a live TrustedHTMLParserOptions cell.
-    let options = SanitizerOptions::Trusted(unsafe { cell_from_abi(trusted_options) });
-    match get_a_sanitizer_config_from_options(&options, safe) {
-        Ok(Some(configuration)) => {
-            *out_configuration = Arc::into_raw(Arc::new(configuration));
-            SanitizerConfigurationStatus::Configuration
-        }
-        Ok(None) => SanitizerConfigurationStatus::Null,
-        Err(_) => SanitizerConfigurationStatus::Invalid,
     }
 }
 
@@ -1642,15 +1579,6 @@ fn event_handler_content_attributes() -> &'static [usize] {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_sanitizer_config_allows_comments(configuration: &SanitizerConfiguration) -> bool {
     sanitizer_config_allows_comments(configuration)
-}
-
-/// Checks whether the configuration allows a processing-instruction target.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_sanitizer_config_allows_processing_instruction_target(
-    configuration: &SanitizerConfiguration,
-    target: StringViewAbi<'_>,
-) -> bool {
-    sanitizer_config_allows_processing_instruction_target(target.view(), configuration)
 }
 
 /// Returns the sanitizer action for the element name.

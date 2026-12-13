@@ -76,7 +76,6 @@ public:
     u32 worker_agent_count() const;
     u32 network_body_pump_count() const;
     void gc_async(bool move_cells, GC::Ref<WebIDL::Promise>);
-    WebIDL::UnsignedLongLong discard_decoded_image_frames();
     String decoded_image_frame_size(DOM::Element&);
     void set_delay_before_decoding_images_smaller(WebIDL::UnsignedLong milliseconds);
     WebIDL::UnsignedLongLong message_port_pending_outgoing_message_count(HTML::MessagePort&);
@@ -111,7 +110,7 @@ public:
 
     void send_text(HTML::HTMLElement&, Utf16String const&, WebIDL::UnsignedShort modifiers);
     void send_text_through_ui_process(Utf16String const&);
-    void send_key_through_ui_process(Utf16String const& key_name);
+    void send_key_through_ui_process(Utf16String const& key_name, WebIDL::UnsignedShort modifiers);
     void grant_transient_activation();
     void click_through_ui_process(double x, double y, GC::Ref<WebIDL::Promise>);
     void perform_actions(Utf16String const&, GC::Ref<WebIDL::Promise>);
@@ -211,13 +210,9 @@ public:
     void set_content_blocking_enabled(bool enabled);
     void begin_layout_trace(Bindings::LayoutTraceOptions const&);
     void update_layout_for_testing();
-    Utf16String take_layout_trace();
-    void begin_display_list_trace();
-    void begin_visual_context_trace();
     Utf16String take_visual_context_trace();
     void update_visual_contexts_for_testing();
     u64 describe_owners_of_visual_context_nodes();
-    Utf16String take_display_list_trace();
     void begin_input_trace();
     JsonArray take_input_trace();
     JsonObject compositor_wheel_target_at(double x, double y, double delta_x, double delta_y);
@@ -334,6 +329,8 @@ public:
     GC::Ref<WebIDL::Promise> extension_popup_state_change(Utf16String const& state);
     GC::Ref<WebIDL::Promise> load_test_extension(Utf16String const& name);
     GC::Ref<WebIDL::Promise> unload_extension(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> click_extension_action(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> extension_action_state(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_background_page_loaded(Utf16String const& id);
     GC::Ref<WebIDL::Promise> before_unload_prompt_requested(Utf16String const& origin);
     String virtual_authenticator_command_for_testing(Utf16String const& command, Utf16String const& parameters);
@@ -379,13 +376,10 @@ public:
     void request_reentrant_animation_style_flush_for_testing(GC::Ref<DOM::Node>);
     JsonObject compare_layout_tree_with_full_rebuild();
     void request_full_layout_tree_update();
-    void force_parallel_layout();
-    void verify_reused_layouts();
     JsonObject style_engine_counters();
     JsonObject style_memory_report();
     JsonObject layout_memory_report();
     u64 style_memory_of_frames();
-    void panic_render_state_for_testing();
     Vector<String> style_self_check();
     void begin_style_trace();
     void begin_rendering_trace();

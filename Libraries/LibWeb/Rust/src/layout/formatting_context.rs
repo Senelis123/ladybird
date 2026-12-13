@@ -507,10 +507,9 @@ pub(crate) fn place_child(
     fragment_arrival: Option<fragment_tree::RunRootFragment>,
 ) -> Option<fragment_tree::PlacedFragment> {
     let abspos_layout_inputs = placed_child.abspos_layout_inputs;
-    let containing_block = abspos_layout_inputs.as_ref().map_or_else(
-        || run.pass.in_flow_containing_block(node),
-        |inputs| inputs.containing_block,
-    );
+    let containing_block = abspos_layout_inputs
+        .as_ref()
+        .map_or_else(|| run.in_flow_containing_block(node), |inputs| inputs.containing_block);
     let pass = &run.pass;
     let placement = run_state::BoxPlacement {
         content_offset_in_containing_block: offset,
@@ -1494,6 +1493,7 @@ pub unsafe extern "C" fn document_host_set_layout_host_callbacks(
 
 #[derive(Clone)]
 pub(crate) struct FormattingContextRun<'pass> {
+    pub(super) last_in_flow_containing_block: std::cell::Cell<Option<(Node, Node)>>,
     pub(crate) state: &'pass RunState,
     pub(crate) box_: Node,
     pub(crate) pass: LayoutPass<'pass>,
@@ -1520,6 +1520,7 @@ impl<'pass> FormattingContextRun<'pass> {
             "the run of {box_:?} builds fragments where its mode does not, or the other way around"
         );
         Self {
+            last_in_flow_containing_block: Default::default(),
             state,
             box_,
             pass,
@@ -1529,6 +1530,23 @@ impl<'pass> FormattingContextRun<'pass> {
             fragmentainer: fragmentainer
                 .map(|space| fragmentation::Fragmentainer::new(space, state.fragmentainer_outcome())),
         }
+    }
+
+    /// Siblings share the ancestor walk. The tree and the styles that establish containing
+    /// blocks stay fixed during a run. Its root alone gets its containing block from the caller.
+    pub(crate) fn in_flow_containing_block(&self, node: Node) -> Node {
+        if node == self.state.root() {
+            return self.pass.in_flow_containing_block(node);
+        }
+        let parent = self.pass.parent(node);
+        if let Some((previous_parent, containing_block)) = self.last_in_flow_containing_block.get()
+            && previous_parent == parent
+        {
+            return containing_block;
+        }
+        let containing_block = self.pass.in_flow_containing_block(node);
+        self.last_in_flow_containing_block.set(Some((parent, containing_block)));
+        containing_block
     }
 
     pub(crate) fn collects_devtools_layout_data(&self) -> bool {
@@ -1546,6 +1564,7 @@ impl<'pass> FormattingContextRun<'pass> {
         'pass: 'view,
     {
         FormattingContextRun {
+            last_in_flow_containing_block: Default::default(),
             state: self.state,
             box_: self.box_,
             pass,
@@ -4213,6 +4232,17 @@ fn compute_root_layout(
                     &mut root_cells,
                 );
             }
+            // NB: The svg element of an SVG document is as wide as its width, or as the viewport if that is not a
+            //     length, which is the width that its content asks for.
+            let svg_root_inline_size = (root_for_layout != root).then(|| {
+                root_cells.content_inline_size
+                    + root_cells.padding_left
+                    + root_cells.padding_right
+                    + root_cells.border_left
+                    + root_cells.border_right
+                    + root_cells.margin_left
+                    + root_cells.margin_right
+            });
             let input = LayoutInput::new(
                 AvailableSpace {
                     inline_size: AvailableSize::definite(viewport_inline_size),
@@ -4243,10 +4273,13 @@ fn compute_root_layout(
                 root_layout.into_fragment_arrival(&entry_run),
             );
             // NB: The content's max-content inline size does not depend on the viewport's, so a page that is as big as
-            //     its content is measured in whatever viewport it has now.
-            let max_content_inline_size = (measures_max_content_inline_size && root_for_layout == root).then(|| {
-                sizing_context::SizingContext::new(entry_run_state, pass)
-                    .calculate_max_content_inline_size(sizing_context::SizedBox::unheld(root), root_constraints)
+            //     its content is measured in whatever viewport it has now. An SVG document is as wide as its svg
+            //     element.
+            let max_content_inline_size = measures_max_content_inline_size.then(|| {
+                svg_root_inline_size.unwrap_or_else(|| {
+                    sizing_context::SizingContext::new(entry_run_state, pass)
+                        .calculate_max_content_inline_size(sizing_context::SizedBox::unheld(root), root_constraints)
+                })
             });
             let mut output = finish_entry_pass(
                 entry_run_state,

@@ -41,6 +41,7 @@ pub mod editing;
 pub mod html;
 pub(crate) mod layout;
 pub(crate) mod mathml;
+pub(crate) mod namespace;
 pub(crate) mod paint_stage;
 pub(crate) mod painting;
 pub(crate) mod render_state;
@@ -54,11 +55,17 @@ pub mod web_audio;
 // What libweb_bindings_rust, whose interfaces are implemented in Rust, uses of this crate.
 pub use animations::animation::AnimationRecordRef;
 pub use animations::bindings_api as web_animations;
+pub use css::declaration_block::DeclarationBlock as NativeDeclarationBlock;
 pub use css::font_feature_values::FontFeatureValuesRuleKind;
 pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult};
+pub use css::parser::syntax_parser::is_accepted_position_try_property;
+pub use css::parser::value_parser::{
+    IntersectionObserverMargin, parse_an_intersection_observer_margin, serialize_intersection_observer_margins,
+};
 pub use css::rule::cssom;
 pub use css::rule::{NativeRule, NativeRuleList, NativeRuleType, RuleInsertionResult, RuleRemovalResult};
 pub use css::style_sheet::NativeStyleSheetFlag;
+pub use layout::paint_timing;
 
 /// The names of the CSS properties and of their legacy aliases, which have an accessor on CSSStyleProperties, each with
 /// the ID of its property, as a Web::CSS::PropertyID.
@@ -66,6 +73,7 @@ pub fn css_property_names() -> impl Iterator<Item = (&'static str, u16)> {
     css::property_metadata::PROPERTY_NAME_LOOKUP.iter().copied()
 }
 pub use css::canvas_values;
+pub use css::image_resource_key;
 pub use css::serialize::TextSink;
 pub use css::typed_om;
 pub use painting::svg_filter::build_canvas_filter;

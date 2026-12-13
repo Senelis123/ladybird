@@ -24,6 +24,7 @@ use std::collections::VecDeque;
 use ak::{Utf16String, Utf16StringUnits};
 use libgc_api::{Trace, Visitor};
 
+use crate::dom::cssom_view::{next_after_subtree, next_in_pre_order};
 use crate::dom::editability;
 use crate::dom::element_core::{
     INPUT_TYPE_STATE_EMAIL, INPUT_TYPE_STATE_SEARCH, INPUT_TYPE_STATE_TEXT, INPUT_TYPE_STATE_URL,
@@ -31,12 +32,12 @@ use crate::dom::element_core::{
 use crate::dom::hooks::{self, TextSegmenterGranularity};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
-use crate::dom::node_core::{DOCUMENT_STYLE_HAS_SPELLING_MARKERS, NodeType};
+use crate::dom::node_core::DOCUMENT_STYLE_HAS_SPELLING_MARKERS;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::strings::{units_equal, units_slice};
-use crate::editing::algorithms::paragraph_bounds_containing;
+use crate::editing::algorithms::{is_character_data, is_html_element, is_text, paragraph_bounds_containing};
 use crate::editing::document_editing::{
     CaretTextPosition, EDITING_SERVICE_INPUT_METHOD_COMPOSING, EDITING_SERVICE_SPELL_CHECKING,
     EDITING_SERVICE_TRANSIENT_ACTIVATION, EDITING_TASK_SPELL_EXEMPT_WORD_CHECK, EDITING_TASK_SPELL_TYPING_CHECK,
@@ -309,24 +310,6 @@ impl Spelling {
     }
 }
 
-pub(crate) fn is_text(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::Text)
-}
-
-fn is_character_data(node: NodeRef) -> bool {
-    matches!(
-        node.node_type(),
-        NodeType::TEXT_NODE
-            | NodeType::CDATA_SECTION_NODE
-            | NodeType::PROCESSING_INSTRUCTION_NODE
-            | NodeType::COMMENT_NODE
-    )
-}
-
-fn is_html_element(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::HTMLElement)
-}
-
 fn is_input(node: NodeRef) -> bool {
     node.class_id() == NodeClassId::HTMLInputElement
 }
@@ -445,18 +428,6 @@ fn word_touching(main_thread: &mut MainThread<'_>, text: NodeRef, offset: usize)
     None
 }
 
-/// The first node in tree order that comes after node and all of its descendants.
-fn next_after_subtree(node: NodeRef) -> Option<NodeRef> {
-    let mut current = Some(node);
-    while let Some(node) = current {
-        if let Some(sibling) = node.next_sibling() {
-            return Some(sibling);
-        }
-        current = node.parent();
-    }
-    None
-}
-
 /// The first node in tree order at or after a boundary point.
 fn node_at_boundary(container: NodeRef, offset: usize) -> Option<NodeRef> {
     if is_character_data(container) {
@@ -466,10 +437,6 @@ fn node_at_boundary(container: NodeRef, offset: usize) -> Option<NodeRef> {
         return Some(child);
     }
     next_after_subtree(container)
-}
-
-fn next_in_pre_order(node: NodeRef) -> Option<NodeRef> {
-    node.first_child().or_else(|| next_after_subtree(node))
 }
 
 /// Text the document still holds. A node that left it, for another document or for none, gets no checks or answers here.
@@ -508,11 +475,7 @@ fn paragraph_containing(main_thread: &mut MainThread<'_>, text: NodeRef, offset:
         && Some(current) != stop
     {
         node = next_in_pre_order(current);
-        if !is_text(current)
-            || !editable
-                .read(main_thread)
-                .is_inclusive_ancestor_of(current.read(main_thread))
-        {
+        if !is_text(current) || !editable.is_inclusive_ancestor_of(current) {
             continue;
         }
         let node_start = if current == start_node { start_offset } else { 0 };
@@ -1234,9 +1197,7 @@ pub unsafe extern "C" fn rust_editing_did_check_spelling(
     errors: ak::Span<'_, SpellingError>,
 ) -> u8 {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let tasks = did_check_spelling(&mut main_thread, document, request_id, errors.as_slice());
     crate::editing::document_editing::update_follows_caret(document);
     tasks
@@ -1250,9 +1211,7 @@ pub unsafe extern "C" fn rust_editing_did_check_spelling(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_did_change_checking_state(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     did_change_checking_state(&mut main_thread, element);
 }
 
@@ -1264,9 +1223,8 @@ pub unsafe extern "C" fn rust_editing_did_change_checking_state(element: &NodeCe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_spell_checking_is_settled(document: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    is_settled(unsafe { NodeRef::from_cell(document, &main_thread) })
+    let (_, document) = unsafe { main_thread_and_node(document) };
+    is_settled(document)
 }
 
 /// Calls `callback` with `context`, each live text node of `document` that holds spelling markers and its markers.
@@ -1286,9 +1244,7 @@ pub unsafe extern "C" fn rust_editing_for_each_spelling_marked_text(
     ),
 ) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (main_thread, document) = unsafe { main_thread_and_node(document) };
     for_each_spelling_marked_text(&main_thread, document, |text, markers| {
         // SAFETY: The callback reads the markers during the call, and calls nothing that changes them.
         unsafe { callback(context, text, ak::Span::new(markers)) };
@@ -1327,42 +1283,21 @@ pub(crate) fn for_each_spelling_marked_text(
     }
 }
 
-/// The spelling marker of `text` that contains `offset`, or ends or starts at it, into `marker`. Answers whether it has
-/// one.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_spelling_marker_containing(
-    text: &NodeCell,
-    offset: usize,
-    marker: &mut SpellingMarker,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let text = unsafe { NodeRef::from_cell(text, &main_thread) };
+/// The spelling marker of `text` that contains `offset`, or ends or starts at it, if it has one.
+pub(crate) fn spelling_marker_containing(text: NodeRef, offset: usize) -> Option<SpellingMarker> {
     if !text.has_spelling_markers() {
-        return false;
+        return None;
     }
     let document = text.document();
-    let Some(spelling) = spelling_of(&document) else {
-        return false;
-    };
+    let spelling = spelling_of(&document)?;
     let markers = spelling.markers.borrow();
-    let found = markers.entry(text).and_then(|entry| {
+    markers.entry(text).and_then(|entry| {
         entry
             .markers
             .iter()
             .find(|marker| marker.start <= offset && offset <= marker.end)
             .copied()
-    });
-    let Some(found) = found else {
-        return false;
-    };
-    *marker = found;
-    true
+    })
 }
 
 /// Removes the spelling markers of the text of `document` that flag the word whose raw word is `word`, which the user
@@ -1374,9 +1309,7 @@ pub unsafe extern "C" fn rust_editing_spelling_marker_containing(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_remove_spelling_markers_for_word(document: &NodeCell, word: usize) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     // SAFETY: Guaranteed by the caller.
     let word = unsafe { Utf16String::from_raw_borrowed(word) };
     let Some(spelling) = spelling_of(&document) else {
@@ -1420,9 +1353,7 @@ pub unsafe extern "C" fn rust_editing_remove_spelling_markers_for_word(document:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_add_spelling_marker_for_testing(text: &NodeCell, start: usize, end: usize) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let text = unsafe { NodeRef::from_cell(text, &main_thread) };
+    let (mut main_thread, text) = unsafe { main_thread_and_node(text) };
     assert!(start < end && end <= text.read(&main_thread).length());
     let document = text.document();
     ensure_spelling(&document)
@@ -1440,9 +1371,7 @@ pub unsafe extern "C" fn rust_editing_add_spelling_marker_for_testing(text: &Nod
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_spelling_marker_ranges_for_testing(text: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let text = unsafe { NodeRef::from_cell(text, &main_thread) };
+    let (_, text) = unsafe { main_thread_and_node(text) };
     let mut ranges = String::new();
     let document = text.document();
     if text.has_spelling_markers()

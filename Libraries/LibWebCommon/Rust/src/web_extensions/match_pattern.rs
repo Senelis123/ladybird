@@ -79,6 +79,16 @@ const PERMITTED_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "ftp", "file"
 //     "https".
 const WILDCARD_SCHEMES: &[&str] = &["http", "https", "ws", "wss"];
 
+// INTEROP: The schemes that a URL pattern of a webRequest filter may name besides those of a match pattern: those of
+//          extension pages and of data URLs. The browser tells no extension of a request for such a URL, so a pattern
+//          with one of these schemes is valid and matches nothing.
+const REQUEST_FILTER_SCHEMES_WITHOUT_REQUESTS: &[&str] =
+    &["data", "moz-extension", "chrome-extension", "uuid-in-package"];
+
+// INTEROP: The schemes of the URLs of extension pages, which a URL pattern of tabs.query() may name, as other browsers let
+//          it name any scheme.
+const EXTENSION_PAGE_SCHEMES: &[&str] = &["moz-extension", "chrome-extension"];
+
 pub(crate) fn default_port(scheme: &str) -> Option<u16> {
     match scheme {
         "http" | "ws" => Some(80),
@@ -276,6 +286,11 @@ impl MatchPattern {
     /// Parses a match pattern. A string that is not a valid match pattern gives an error, so it can never match
     /// anything by accident.
     pub fn parse(pattern: &str) -> Result<Self, MatchPatternError> {
+        Self::parse_with_schemes(pattern, &[])
+    }
+
+    // Parses a match pattern that may also name the other schemes.
+    fn parse_with_schemes(pattern: &str, other_schemes: &[&'static str]) -> Result<Self, MatchPatternError> {
         if pattern.len() > MAX_MATCH_PATTERN_LENGTH {
             return Err(MatchPatternError::TooLong);
         }
@@ -300,7 +315,11 @@ impl MatchPattern {
         let scheme = &pattern[..scheme_end];
         let schemes = if scheme == "*" {
             Schemes::Wildcard
-        } else if let Some(permitted) = PERMITTED_SCHEMES.iter().find(|permitted| **permitted == scheme) {
+        } else if let Some(permitted) = PERMITTED_SCHEMES
+            .iter()
+            .chain(other_schemes)
+            .find(|permitted| **permitted == scheme)
+        {
             Schemes::One(permitted)
         } else {
             return Err(MatchPatternError::UnsupportedScheme);
@@ -357,6 +376,21 @@ impl MatchPattern {
     }
 
     pub(crate) fn matches_url(&self, url: &MatchingUrl<'_>) -> bool {
+        self.matches_host_of_url(url)
+            && match &self.path {
+                Some(path) => path.matches(&url.path_and_query),
+                None => true,
+            }
+    }
+
+    /// Whether the pattern, as a host permission, grants the URL: whether it matches the scheme, host and port of the
+    /// URL, as a host permission does not look at the path.
+    // https://developer.chrome.com/docs/extensions/develop/concepts/declare-permissions
+    pub fn grants_host_of<'a>(&self, url: impl Into<UrlRef<'a>>) -> bool {
+        self.matches_host_of_url(&MatchingUrl::new(&url.into()))
+    }
+
+    fn matches_host_of_url(&self, url: &MatchingUrl<'_>) -> bool {
         let scheme = url.scheme;
         if !self.schemes.contains(scheme) {
             return false;
@@ -367,15 +401,8 @@ impl MatchPattern {
         if !self.host.matches(url) {
             return false;
         }
-        if let Some(port) = self.port
-            && url.port.or_else(|| default_port(scheme)) != Some(port)
-        {
-            return false;
-        }
-        match &self.path {
-            Some(path) => path.matches(&url.path_and_query),
-            None => true,
-        }
+        self.port
+            .is_none_or(|port| url.port.or_else(|| default_port(scheme)) == Some(port))
     }
 
     /// Whether the pattern matches every URL of the scheme.
@@ -383,10 +410,120 @@ impl MatchPattern {
         self.matches_every_host_with_scheme(scheme) && self.path.is_none()
     }
 
+    /// Whether the pattern grants the hosts of the other one as a host permission: whether it matches URLs of every
+    /// scheme, host and port that the other one matches URLs of, as a host permission does not look at the path.
+    // https://developer.chrome.com/docs/extensions/reference/api/permissions#method-contains
+    pub fn grants_hosts_of(&self, other: &MatchPattern) -> bool {
+        if self.schemes == Schemes::AllUrls {
+            return true;
+        }
+        let schemes = match other.schemes {
+            Schemes::AllUrls => return false,
+            Schemes::Wildcard => self.schemes == Schemes::Wildcard,
+            Schemes::One(scheme) => self.schemes.contains(scheme),
+        };
+        let hosts = match (&self.host, &other.host) {
+            (HostPattern::Any, _) => true,
+            (_, HostPattern::Any) => false,
+            (HostPattern::Exact(host), HostPattern::Exact(other_host)) => host == other_host,
+            (HostPattern::Exact(_), HostPattern::DomainAndSubdomains { .. }) => false,
+            (
+                HostPattern::DomainAndSubdomains {
+                    domain,
+                    includes_empty_file_host,
+                },
+                HostPattern::Exact(other_host) | HostPattern::DomainAndSubdomains { domain: other_host, .. },
+            ) => {
+                let other_includes_empty_file_host = matches!(
+                    other.host,
+                    HostPattern::DomainAndSubdomains {
+                        includes_empty_file_host: true,
+                        ..
+                    }
+                );
+                // NB: The empty host of a file URL is one that the pattern matches.
+                if *includes_empty_file_host
+                    && matches!(&other.host, HostPattern::Exact(other_host) if other_host.is_empty())
+                {
+                    return schemes && (self.port.is_none() || self.port == other.port);
+                }
+                (*includes_empty_file_host || !other_includes_empty_file_host)
+                    && (other_host == domain
+                        || (other_host.len() > domain.len()
+                            && other_host.ends_with(domain.as_str())
+                            && other_host.as_bytes()[other_host.len() - domain.len() - 1] == b'.'))
+            }
+        };
+        schemes && hosts && (self.port.is_none() || self.port == other.port)
+    }
+
     /// Whether the pattern matches URLs of every host with the scheme, on any port, if only with some paths. A host
     /// permission grants that, as it does not look at the path.
     pub fn matches_every_host_with_scheme(&self, scheme: &str) -> bool {
         self.schemes.contains(scheme) && self.host == HostPattern::Any && self.port.is_none()
+    }
+}
+
+/// The schemes that a match pattern names, as the browser tells the user.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PatternSchemes {
+    /// "<all_urls>": every URL of a scheme that a pattern may name.
+    AllUrls,
+    /// "*": the schemes of websites.
+    Websites,
+    One(&'static str),
+}
+
+/// The hosts that a match pattern names, as the browser tells the user.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PatternHosts<'a> {
+    Any,
+    DomainAndSubdomains(&'a str),
+    Exact(&'a str),
+}
+
+impl MatchPattern {
+    pub fn schemes(&self) -> PatternSchemes {
+        match self.schemes {
+            Schemes::AllUrls => PatternSchemes::AllUrls,
+            Schemes::Wildcard => PatternSchemes::Websites,
+            Schemes::One(scheme) => PatternSchemes::One(scheme),
+        }
+    }
+
+    pub fn hosts(&self) -> PatternHosts<'_> {
+        match &self.host {
+            HostPattern::Any => PatternHosts::Any,
+            HostPattern::DomainAndSubdomains { domain, .. } => PatternHosts::DomainAndSubdomains(domain),
+            HostPattern::Exact(host) => PatternHosts::Exact(host),
+        }
+    }
+
+    /// Whether the pattern matches URLs of one port only.
+    pub fn has_port(&self) -> bool {
+        self.port.is_some()
+    }
+
+    /// Whether the pattern matches every path of the hosts that it matches.
+    pub fn matches_every_path(&self) -> bool {
+        self.path.is_none()
+    }
+
+    /// The text of the pattern with the path "/*": the pattern of the URLs that it grants as a host permission, which
+    /// does not look at the path. The text of a pattern that is not valid stays as it is. A port is written without
+    /// leading zeros, so that a pattern of the longest length with those still parses with the path.
+    pub fn with_every_path(pattern: &str) -> String {
+        let Some((scheme, rest)) = pattern.split_once("://") else {
+            return pattern.to_owned();
+        };
+        let authority = rest.split_once('/').map_or(rest, |(authority, _)| authority);
+        match split_port(authority) {
+            Ok((host, Some(port))) if port != "*" => match parse_port(port) {
+                Ok(Some(port)) => format!("{scheme}://{host}:{port}/*"),
+                _ => format!("{scheme}://{authority}/*"),
+            },
+            _ => format!("{scheme}://{authority}/*"),
+        }
     }
 }
 
@@ -406,6 +543,74 @@ impl MatchPatternSet {
         Ok(Self { patterns })
     }
 
+    /// Parses each pattern, and fails on the first that is not valid with a message that names it, for an extension to
+    /// read.
+    pub fn parse_naming_invalid<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+        Self::parse_each(patterns, |_| true, &[])
+    }
+
+    /// Parses the URL patterns of tabs.query(), which may also name the URLs of the pages of the extension whose URLs
+    /// have the host, and fails on the first that is not valid with a message that names it. A pattern of the URLs of
+    /// extension pages matches only those of the extension: one that names another extension matches nothing, so that
+    /// no extension learns of the pages of another.
+    pub fn parse_tab_query<'a>(
+        patterns: impl IntoIterator<Item = &'a str>,
+        extension_host: &str,
+    ) -> Result<Self, String> {
+        let mut set = Self::parse_each(patterns, |_| true, EXTENSION_PAGE_SCHEMES)?;
+        set.patterns.retain_mut(|pattern| {
+            let Schemes::One(scheme) = pattern.schemes else {
+                return true;
+            };
+            if !EXTENSION_PAGE_SCHEMES.contains(&scheme) {
+                return true;
+            }
+            let names_extension = match &pattern.host {
+                HostPattern::Any => true,
+                HostPattern::Exact(host) => host == extension_host,
+                HostPattern::DomainAndSubdomains { .. } => false,
+            };
+            pattern.host = HostPattern::Exact(extension_host.to_owned());
+            names_extension && pattern.port.is_none()
+        });
+        Ok(set)
+    }
+
+    /// Parses the URL patterns of a webRequest filter, which may also name schemes of URLs whose requests no extension
+    /// is told of, and fails on the first that is not valid with a message that names it.
+    pub fn parse_request_filter<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+        Self::parse_each(patterns, Self::may_match_requests, &[])
+    }
+
+    /// Whether a URL pattern of a webRequest filter may match requests, which those of the schemes of URLs whose
+    /// requests no extension is told of never do.
+    pub fn may_match_requests(pattern: &str) -> bool {
+        pattern
+            .split_once(':')
+            .is_none_or(|(scheme, _)| !REQUEST_FILTER_SCHEMES_WITHOUT_REQUESTS.contains(&scheme))
+    }
+
+    fn parse_each<'a>(
+        patterns: impl IntoIterator<Item = &'a str>,
+        may_match: impl Fn(&str) -> bool,
+        other_schemes: &[&'static str],
+    ) -> Result<Self, String> {
+        // NB: The message names at most this many characters of the pattern.
+        const MAX_NAMED_LENGTH: usize = 200;
+        let patterns = patterns
+            .into_iter()
+            .filter(|pattern| may_match(pattern))
+            .map(|pattern| {
+                MatchPattern::parse_with_schemes(pattern, other_schemes).map_err(|error| {
+                    let named: String = pattern.chars().take(MAX_NAMED_LENGTH).collect();
+                    let ellipsis = if named.len() < pattern.len() { "..." } else { "" };
+                    format!("The URL pattern {named:?}{ellipsis} is not valid: {error}")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { patterns })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.patterns.is_empty()
     }
@@ -417,6 +622,13 @@ impl MatchPatternSet {
 
     pub(crate) fn matches_url(&self, url: &MatchingUrl<'_>) -> bool {
         self.patterns.iter().any(|pattern| pattern.matches_url(url))
+    }
+
+    /// Whether any of the patterns, as a host permission, grants the URL, see `MatchPattern::grants_host_of()`.
+    pub fn grants_host_of<'a>(&self, url: impl Into<UrlRef<'a>>) -> bool {
+        let url = url.into();
+        let url = MatchingUrl::new(&url);
+        self.patterns.iter().any(|pattern| pattern.matches_host_of_url(&url))
     }
 
     /// Whether the patterns together match every http and https URL.
@@ -432,6 +644,64 @@ impl MatchPatternSet {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_host_permission_grants_every_path_of_its_hosts() {
+        let set = MatchPatternSet::parse(["https://a.example/only/*", "*://*.b.example:8080/x"]).unwrap();
+        assert!(!set.matches(&url("https://a.example/other")));
+        assert!(set.grants_host_of(&url("https://a.example/other")));
+        assert!(set.grants_host_of(&url("http://c.b.example:8080/")));
+        assert!(!set.grants_host_of(&url("http://c.b.example/")));
+        assert!(!set.grants_host_of(&url("http://a.example/only/")));
+        assert_eq!(
+            MatchPattern::with_every_path("https://a.example/only/*"),
+            "https://a.example/*"
+        );
+        assert_eq!(
+            MatchPattern::with_every_path("*://*.b.example:8080/x"),
+            "*://*.b.example:8080/*"
+        );
+        assert_eq!(MatchPattern::with_every_path("file:///home/*"), "file:///*");
+        assert_eq!(MatchPattern::with_every_path("<all_urls>"), "<all_urls>");
+    }
+
+    #[test]
+    fn a_port_with_leading_zeros_is_written_without_them() {
+        let prefix = "https://a.example:";
+        let zeros = "0".repeat(MAX_MATCH_PATTERN_LENGTH - prefix.len() - "443/".len());
+        let pattern = format!("{prefix}{zeros}443/");
+        assert_eq!(pattern.len(), MAX_MATCH_PATTERN_LENGTH);
+        assert!(MatchPattern::parse(&pattern).is_ok());
+        let expanded = MatchPattern::with_every_path(&pattern);
+        assert_eq!(expanded, "https://a.example:443/*");
+        assert!(MatchPattern::parse(&expanded).is_ok());
+    }
+
+    #[test]
+    fn a_pattern_grants_the_hosts_of_the_patterns_that_it_covers() {
+        let grants = |pattern: &str, other: &str| {
+            MatchPattern::parse(pattern)
+                .unwrap()
+                .grants_hosts_of(&MatchPattern::parse(other).unwrap())
+        };
+        assert!(grants("<all_urls>", "file:///*"));
+        assert!(grants("*://*/*", "https://a.example/b"));
+        assert!(!grants("*://*/*", "<all_urls>"));
+        assert!(!grants("*://*/*", "file:///*"));
+        assert!(grants("https://*.example.com/*", "https://a.b.example.com/*"));
+        assert!(grants("https://*.example.com/*", "https://*.a.example.com/*"));
+        assert!(grants("https://*.example.com/*", "https://example.com/*"));
+        assert!(!grants("https://*.example.com/*", "https://badexample.com/*"));
+        assert!(!grants("https://*.example.com/*", "http://example.com/*"));
+        assert!(!grants("https://example.com/*", "https://*.example.com/*"));
+        assert!(!grants("https://example.com/*", "https://*/*"));
+        assert!(grants("https://example.com/a/*", "https://example.com/b"));
+        assert!(grants("https://example.com/*", "https://example.com:8080/*"));
+        assert!(!grants("https://example.com:8080/*", "https://example.com/*"));
+        assert!(grants("file://*.localhost/*", "file:///*"));
+        assert!(grants("file://*.localhost/*", "file://localhost/*"));
+        assert!(!grants("file://*.localhost./*", "file:///*"));
+    }
+
     use super::*;
     use liburl_rust::{BasicParseOptions, Url, basic_parse};
 
@@ -804,6 +1074,34 @@ mod tests {
         let pattern = format!("https://a.org/{}", "*a".repeat(1000)) + "*b";
         let spec = format!("https://a.org/{}", "a".repeat(100_000));
         assert!(!matches(&pattern, &spec));
+    }
+
+    #[test]
+    fn a_request_filter_may_name_schemes_of_urls_whose_requests_it_never_sees() {
+        let set = MatchPatternSet::parse_request_filter([
+            "ws://*/*",
+            "wss://*/*",
+            "data:*",
+            "moz-extension://*/*",
+            "chrome-extension://*/*",
+            "https://a.org/*",
+        ])
+        .unwrap();
+        assert!(set.matches(&url("wss://a.org/")));
+        assert!(set.matches(&url("https://a.org/")));
+        assert!(!set.matches(&url("data:text/plain,a")));
+        assert!(!set.matches(&url("moz-extension://c0ffee00-0000-4000-8000-000000000001/a.html")));
+        assert_eq!(
+            MatchPatternSet::parse_request_filter(["about:*"]).err(),
+            Some(r#"The URL pattern "about:*" is not valid: Match pattern has an unsupported scheme"#.to_owned())
+        );
+        let long = format!("nope{}", "a".repeat(300));
+        assert!(
+            MatchPatternSet::parse_naming_invalid([long.as_str()])
+                .unwrap_err()
+                .starts_with(&format!("The URL pattern {:?}... is not valid", &long[..200]))
+        );
+        assert!(MatchPatternSet::parse(["data:*"]).is_err());
     }
 
     #[test]

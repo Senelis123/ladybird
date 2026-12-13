@@ -84,8 +84,6 @@ class NavigablePresenter;
 namespace Web::Painting {
 
 class BackingStore;
-class ChromeWidget;
-class ChromeWidgetRegistry;
 enum class PaintCommandCacheMode : u8;
 struct GradientPaintStyle;
 struct PatternPaintStyle;
@@ -233,26 +231,15 @@ namespace Web::CSS {
 
 enum class ElementBoxKind : u8;
 
-class AbstractImageStyleValue;
 class Angle;
 class AnglePercentage;
-class AngleStyleValue;
-class BackgroundSizeStyleValue;
-class BlurFilterStyleValue;
 class CalculatedStyleValue;
 class CustomPropertyData;
 enum class IsAnimationOverlay : bool;
-class ColorFilterStyleValue;
-class ColorFunctionStyleValue;
-class ColorSchemeStyleValue;
 class ColorStyleValue;
 class ComputedStyleWorkingSet;
 class ComputedValues;
 class ComputedStyleRecordView;
-class ContentStyleValue;
-class CounterDefinitionsStyleValue;
-class CounterStyleStyleValue;
-class CSSDescriptors;
 class CSSFontFaceRule;
 class CSSFontFeatureValuesRule;
 class CSSFunctionRule;
@@ -260,7 +247,6 @@ class CSSGroupingRule;
 class CSSImportRule;
 class CSSKeyframesRule;
 class CSSNestedDeclarations;
-class CSSPositionTryDescriptors;
 class CSSRule;
 class CSSRuleList;
 class CSSStyleDeclaration;
@@ -269,32 +255,15 @@ class CSSStyleRule;
 class CSSStyleSheet;
 class StyleSheetState;
 class CursorStyleValue;
-class CustomIdentStyleValue;
-class DimensionStyleValue;
 class Display;
-class DisplayStyleValue;
-class DropShadowFilterStyleValue;
-class FilterStyleValue;
-class Flex;
-class FlexStyleValue;
 class FontComputer;
 class FontFace;
 class FontFaceState;
 class FontFaceSet;
-class FontSourceStyleValue;
-class FontStyleStyleValue;
-class Frequency;
 class FrequencyPercentage;
-class FrequencyStyleValue;
-class FunctionStyleValue;
 class HighlightRegistry;
-class HueRotateFilterStyleValue;
-class ImageSetStyleValue;
-class ImageStyleValue;
-class IntegerStyleValue;
 class KeywordStyleValue;
 class Length;
-class LengthBox;
 class LengthPercentage;
 class LengthPercentageOrAuto;
 class LengthStyleValue;
@@ -302,19 +271,12 @@ class MediaList;
 class MediaQueryList;
 class NumberStyleValue;
 class NumericType;
-class OpacityValueStyleValue;
-class PendingSubstitutionStyleValue;
 class Percentage;
 class PercentageStyleValue;
 class PropertyNameAndID;
-class RatioStyleValue;
 class Resolution;
-class ResolutionStyleValue;
 class Screen;
 class Selector;
-class ShadowStyleValue;
-class ShorthandStyleValue;
-class StringStyleValue;
 class StyleComputer;
 class StylePropertyMap;
 class StylePropertyMapReadOnly;
@@ -323,14 +285,8 @@ class StyleSheetImport;
 class StyleSheetList;
 class StyleValue;
 class StyleValueList;
-class Time;
 class TimePercentage;
-class TimeStyleValue;
-class TransformationStyleValue;
-class UnicodeRangeStyleValue;
-class UnresolvedStyleValue;
 class URL;
-class URLStyleValue;
 class VisualViewport;
 
 enum class FontFeatureValueType : u8;
@@ -442,7 +398,6 @@ class AccessibilityTreeNode;
 class AnchorNameMap;
 class Attr;
 class CDATASection;
-class CaretPosition;
 class CharacterData;
 class Comment;
 class CommitMessages;
@@ -488,7 +443,6 @@ enum class QuirksMode;
 enum class SetNeedsLayoutReason;
 enum class UpdateLayoutReason;
 
-using HTMLSerializationOptions = Bindings::GetHTMLOptions;
 using ShadowRootMode = Bindings::ShadowRootMode;
 using SlotAssignmentMode = Bindings::SlotAssignmentMode;
 
@@ -885,22 +839,9 @@ struct NotificationData;
 
 }
 
-namespace Web::LargestContentfulPaint {
-
-class LargestContentfulPaint;
-
-}
-
-namespace Web::PaintTiming {
-
-class PerformancePaintTiming;
-
-}
-
 namespace Web::Painting {
 
 class BoxViewRepaintAccess;
-class DocumentPaintState;
 
 }
 

@@ -212,6 +212,10 @@ public:
     virtual bool platform_prefers_more_contrast() const { return false; }
     // Tells every page of a change to what platform_prefers_more_contrast() returns.
     void platform_contrast_preference_changed();
+    // The system theme of the browser's windows, as the UI gave it last, which the pages that no window shows have too,
+    // so that they see the colors and the color scheme that the user sees.
+    Core::AnonymousBuffer const& browser_system_theme() const { return m_browser_system_theme; }
+    void set_browser_system_theme(Core::AnonymousBuffer const&);
     // The languages the user prefers, as the platform lists them (BCP 47 tags, most preferred first).
     virtual Vector<String> platform_preferred_languages() const { return {}; }
     // The GPU the platform presents on, which the compositor paints on too, so that it can share its frames without a copy.
@@ -386,11 +390,15 @@ public:
     Function<void()> on_compositor_process_death;
 
     virtual Optional<ViewImplementation&> active_web_view() const { return {}; }
-    virtual Optional<ViewImplementation&> activate_tab_with_url(URL::URL const&, URL::ExcludeFragment) const { return {}; }
 
-    virtual Optional<ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, ViewImplementation const* = nullptr) const { return {}; }
+    // Opens a tab like the related view, or like the active one if there is none. The tab is private only if that view
+    // is and `may_be_private` lets it be.
+    enum class MayBePrivate : u8 {
+        No,
+        Yes,
+    };
+    virtual Optional<ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, ViewImplementation const* = nullptr, MayBePrivate = MayBePrivate::Yes) const { return {}; }
     virtual void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, ViewImplementation const* source_view = nullptr) const;
-    virtual void activate_or_open_tab_with_url(URL::URL const&) const;
     virtual void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const;
     virtual void open_url_in_new_window(URL::URL const&, IsPrivate) { }
     virtual void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab, ViewImplementation const* source_view = nullptr) const;
@@ -755,6 +763,8 @@ private:
     bool m_content_blocker_list_update_had_success { false };
 
     OwnPtr<ExtensionRegistry> m_extension_registry;
+    // Whether the extensions that load now do so as the browser starts.
+    bool m_loads_extensions_at_start { false };
     // The popup that each tab has open, by the ID of the tab's view.
     HashMap<u64, NonnullOwnPtr<ExtensionPopup>> m_extension_popups;
     struct ExtensionPopupStateWaiter {
@@ -859,6 +869,7 @@ private:
     OwnPtr<TabDiscarder> m_tab_discarder;
 
     Web::CSS::PreferredColorScheme m_color_scheme { Web::CSS::PreferredColorScheme::Auto };
+    Core::AnonymousBuffer m_browser_system_theme;
     Web::CSS::PreferredContrast m_contrast { Web::CSS::PreferredContrast::Auto };
     Web::CSS::PreferredMotion m_motion { Web::CSS::PreferredMotion::Auto };
     String m_user_agent_string;

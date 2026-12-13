@@ -26,6 +26,7 @@
 #include <AK/Utf8View.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Font/FontDatabase.h>
+#include <LibGfx/Font/FontStyleMapping.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/NamedTimelines.h>
 #include <LibWeb/Animations/RecordHandles.h>
@@ -51,26 +52,12 @@
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
 #include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/CSS/StyleValues/AngleStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CustomIdentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontStyleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FrequencyStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FunctionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/IntegerStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PendingSubstitutionStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/RatioStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ShorthandStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StringStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/TimeStyleValue.h>
-#include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
-#include <LibWeb/CSS/StyleValues/UnresolvedStyleValue.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/Document.h>
@@ -918,9 +905,9 @@ static void collect_aspect_ratio_from_dimension_values(Vector<PresentationalHint
     auto aspect_ratio = CSS::StyleValueList::create(
         CSS::StyleValueVector {
             CSS::KeywordStyleValue::create(CSS::Keyword::Auto),
-            CSS::RatioStyleValue::create(
-                CSS::NumberStyleValue::create(*width),
-                CSS::NumberStyleValue::create(*height)),
+            StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_create_ratio(
+                StyleValueFFI::rust_style_value_retain(CSS::NumberStyleValue::create(*width)->rust_style_value_data()),
+                StyleValueFFI::rust_style_value_retain(CSS::NumberStyleValue::create(*height)->rust_style_value_data()))),
         },
         CSS::StyleValueList::Separator::Space);
     properties.append({ CSS::PropertyID::AspectRatio, RustStyleValueHandle::retained(aspect_ratio->rust_style_value_data()) });
@@ -1662,12 +1649,29 @@ NonnullRefPtr<StyleValue const> StyleComputer::compute_font_style(NonnullRefPtr<
     // the keyword specified, plus angle in degrees if specified
 
     // The keyword-to-font-style-keyword mapping lives in the Rust style computation core.
-    // NB: We always parse as a FontStyleStyleValue, but StylePropertyMap is able to set a KeywordStyleValue directly.
+    // NB: We always parse as a font-style value, but StylePropertyMap is able to set a keyword value directly.
     auto computation = ComputedValuesFFI::rust_compute_font_style(absolutized_value->rust_style_value_data());
     if (computation.is_keyword)
-        return FontStyleStyleValue::create(static_cast<FontStyleKeyword>(computation.font_style_keyword));
+        return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_create_font_style(computation.font_style_keyword, nullptr));
 
     return absolutized_value;
+}
+
+int StyleComputer::font_slope(StyleValue const& computed_font_style)
+{
+    // FIXME: Implement `left`, `right`, and `oblique <angle>`
+    switch (static_cast<FontStyleKeyword>(computed_font_style.rust_style_value_data()->font_style.font_style)) {
+    case FontStyleKeyword::Italic:
+        static int italic_slope = Gfx::name_to_slope("Italic"sv);
+        return italic_slope;
+    case FontStyleKeyword::Oblique:
+        static int oblique_slope = Gfx::name_to_slope("Oblique"sv);
+        return oblique_slope;
+    case FontStyleKeyword::Normal:
+    default:
+        static int normal_slope = Gfx::name_to_slope("Normal"sv);
+        return normal_slope;
+    }
 }
 
 NonnullRefPtr<StyleValue const> StyleComputer::compute_font_weight(NonnullRefPtr<StyleValue const> const& absolutized_value, Optional<DOM::AbstractElement> const& inheritance_parent)

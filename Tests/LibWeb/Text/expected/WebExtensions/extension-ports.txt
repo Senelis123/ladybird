@@ -1,7 +1,7 @@
-API: connect function, onConnect object, connectNative undefined
+API: connect function, onConnect object, connectNative undefined, sendNativeMessage undefined
 name: true, sender: undefined, error: null
-echo: {"echo":{"a":[1]},"sameObject":true,"senderId":true,"senderUrl":true,"senderTab":"undefined"}
-echo again: {"echo":"again","sameObject":true,"senderId":true,"senderUrl":true,"senderTab":"undefined"}
+echo: {"echo":{"a":[1]},"sameObject":true,"senderId":true,"senderUrl":true,"senderTab":"object"}
+echo again: {"echo":"again","sameObject":true,"senderId":true,"senderUrl":true,"senderTab":"object"}
 closed by the other end: error null
 postMessage after close: Attempt to postMessage on disconnected port
 from the receiver: hello from the receiver
@@ -12,4 +12,5 @@ posted before an early close: ["posted before the close"]
 onDisconnect fired: 1, 0, 1, 1
 ports to this page: 1
 onInstalled: {"reason":"install","temporary":false}
+onStartup fired: false
 onUpdateAvailable: function, reload: function

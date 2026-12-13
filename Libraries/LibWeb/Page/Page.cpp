@@ -2299,9 +2299,14 @@ void Page::prepare_canvas_contexts_for_compositing()
         offscreen_canvas->commit_to_placeholder();
 }
 
-void Page::notify_all_canvas_elements_of_lost_backing_storage()
+void Page::restore_lost_webgl_contexts()
 {
     web_webgl_restore_contexts_of_this_thread();
+}
+
+void Page::notify_all_canvas_elements_of_lost_backing_storage()
+{
+    restore_lost_webgl_contexts();
     for_each_canvas_element([](auto& canvas_element) {
         canvas_element.notify_compositor_backing_storage_lost();
     });
@@ -2532,8 +2537,17 @@ void Page::invalidate_style_for_preference_change()
 
     // Each page invalidates the documents it hosts.
     for (auto const& navigable : hosted_navigables()) {
-        if (auto document = navigable->active_document())
-            invalidate_document(*document);
+        auto document = navigable->active_document();
+        if (!document)
+            continue;
+        invalidate_document(*document);
+        // AD-HOC: A document of a page that is never rendered evaluates its media queries and reports their changes
+        //         without a rendering opportunity, as it would get none.
+        if (m_is_never_rendered) {
+            HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(*document), GC::create_function(heap(), GC::captures(*document), [](auto& document) {
+                document.evaluate_media_queries_and_report_changes();
+            }));
+        }
     }
     m_client->request_frame();
 }

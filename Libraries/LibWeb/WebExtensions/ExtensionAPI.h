@@ -31,11 +31,22 @@ namespace Web::WebExtensions {
 // The process hosts the pages of the extension with the UUID. Documents of its origin get its API, built from the
 // bootstrap data: the JSON of what the API needs from its start.
 WEB_API void set_hosted_extension(String uuid, String bootstrap_json);
+// The extension that the process hosts the pages of was unloaded, and its documents that remain, such as its frames in
+// pages of other origins, get nothing more of its permissions.
+WEB_API void hosted_extension_did_unload();
 
 // The document has its Window and its ID, and no script of it ran yet.
 WEB_API void document_was_created(DOM::Document&);
 // The document is being destroyed, and its API stops working.
 WEB_API void document_is_going_away(DOM::Document&);
+
+// Scripts or injections of the load of the extension with the UUID reached the document. The API of the content scripts
+// of an earlier load of the extension in the document stops working, and the requests that they wait for fail.
+void load_reached_document(DOM::Document&, String const& extension_uuid, u64 extension_load_serial);
+
+// The load of the extension with the UUID reached the document, as load_reached_document() says. Returns whether it is
+// the latest load of the extension that did, so that its content scripts run there.
+bool content_script_load_is_current(DOM::Document&, String const& extension_uuid, u64 extension_load_serial);
 
 // Gives the content scripts of the load of the extension with the UUID in the document the API of content scripts, in
 // the realm that the document's Window has in the wrapper world of that load, built from the extension's bootstrap

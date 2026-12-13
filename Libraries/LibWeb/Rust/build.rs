@@ -272,7 +272,7 @@ fn generate_descriptor_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(
          pub(crate) enum DescriptorSyntax { Keyword(&'static str), Property(u16), ValueType(DescriptorValueType) }\n\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub(crate) enum DescriptorValueType { CounterStyleSystem, CounterStyleAdditiveSymbols, CounterStyleName, CounterStyleNegative, CounterStylePad, CounterStyleRange, CropOrCross, FamilyName, FamilyNames, FontSrcList, FontWeightAbsolutePair, FontWidthPair, Length, NonNegativeInteger, OptionalDeclarationValue, OverrideColors, PageSize, PositivePercentage, String, Symbol, Symbols, UnicodeRangeTokens }\n\n\
-         pub(crate) struct DescriptorMetadata { pub id: u8, pub syntax: &'static [DescriptorSyntax], pub allow_arbitrary_substitution_functions: bool, pub allow_css_wide_keywords: bool }\n\n\
+         pub(crate) struct DescriptorMetadata { pub id: u8, pub name: &'static str, pub syntax: &'static [DescriptorSyntax], pub allow_arbitrary_substitution_functions: bool, pub allow_css_wide_keywords: bool }\n\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub(crate) struct DescriptorLonghand { pub descriptor_id: u8, pub property_id: u16, pub name: &'static str }\n\n\
          fn equals(value: &[u16], expected: &[u8]) -> bool { value.len() == expected.len() && value.iter().zip(expected).all(|(&left, &right)| u8::try_from(left).is_ok_and(|left| left.eq_ignore_ascii_case(&right))) }\n\n\
@@ -291,7 +291,7 @@ fn generate_descriptor_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(
             }
             write!(
                 output,
-                "            if equals(name, b\"{name}\") {{ return Some(DescriptorMetadata {{ id: {}, syntax: &[",
+                "            if equals(name, b\"{name}\") {{ return Some(DescriptorMetadata {{ id: {}, name: \"{name}\", syntax: &[",
                 descriptor_id(name)?
             )?;
             for syntax in descriptor["syntax"]
@@ -357,7 +357,7 @@ fn generate_descriptor_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(
         if let Some(custom) = at_rule.get("custom-descriptors") {
             write!(
                 output,
-                "            if name.starts_with(&[u16::from(b'-'), u16::from(b'-')]) && name.len() > 2 {{ return Some(DescriptorMetadata {{ id: {}, syntax: &[",
+                "            if name.starts_with(&[u16::from(b'-'), u16::from(b'-')]) && name.len() > 2 {{ return Some(DescriptorMetadata {{ id: {}, name: \"\", syntax: &[",
                 descriptor_names.len()
             )?;
             for syntax in custom["syntax"].as_array().unwrap() {
@@ -3181,11 +3181,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("FlyStringField", "AK::Utf16FlyString"),
         ("MoveScope", "Web::DOM::MoveScope"),
         // NB: Rust hands the registry back to C++, which alone names it.
-        ("FallbackRegistry", "Web::HTML::CustomElementRegistry*"),
+        ("RawCustomElementDefinition", "Web::HTML::CustomElementDefinition*"),
+        ("RawCustomElementRegistry", "Web::HTML::CustomElementRegistry*"),
         // NB: Rust hands the event handler of a navigable back to C++, which alone names it.
         ("EventHandlerRef", "Web::EventHandler*"),
         ("RangeCell", "Web::DOM::AbstractRange"),
         ("RangeRef", "GC::Ref<Web::DOM::Range>"),
+        ("RangeMember", "GC::Member<Web::DOM::Range>"),
         ("AbstractRangeRef", "GC::Ref<Web::DOM::AbstractRange>"),
         // NB: HTMLCollection and LiveNodeList share this base, whose start is theirs.
         ("CollectionCell", "Web::Bindings::GCAllocatedWrappable"),
@@ -3212,12 +3214,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     dom_config.export.exclude.push("ladybird_input_type_facts".to_string());
     expose_css_pixel_types_as_web_types(&mut dom_config);
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }",
+        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementDefinition; class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }",
     );
     generate_ffi_header_strict(
         dom_config,
         &[
+            manifest_dir.join("src/dom/document.rs"),
+            manifest_dir.join("src/dom/element.rs"),
             manifest_dir.join("src/dom/element_core.rs"),
+            manifest_dir.join("src/dom/element_factory.rs"),
             manifest_dir.join("src/dom/element_objects.rs"),
             manifest_dir.join("src/dom/element_interface.rs"),
             manifest_dir.join("src/dom/html_serialization.rs"),
@@ -3252,6 +3257,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/prefix.rs"),
             manifest_dir.join("src/dom/range.rs"),
             manifest_dir.join("src/dom/range_contents.rs"),
+            manifest_dir.join("src/dom/raw_buffer.rs"),
             manifest_dir.join("src/dom/xml_serialization.rs"),
             manifest_dir.join("src/dom/rare_extras.rs"),
             manifest_dir.join("src/dom/remove.rs"),
@@ -3284,6 +3290,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/html_element.rs"),
             manifest_dir.join("src/html/drag_and_drop.rs"),
             manifest_dir.join("src/html/press_targets.rs"),
+            manifest_dir.join("src/html/mouse_selection.rs"),
             manifest_dir.join("src/html/key_input.rs"),
             manifest_dir.join("src/html/autocomplete.rs"),
             manifest_dir.join("src/html/available_images.rs"),
@@ -3292,6 +3299,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/inner_text.rs"),
             manifest_dir.join("src/html/microsyntaxes.rs"),
             manifest_dir.join("src/html/text_directive.rs"),
+            manifest_dir.join("src/html/custom_element_reactions.rs"),
+            manifest_dir.join("src/html/custom_element_registry.rs"),
             manifest_dir.join("src/html/data_list.rs"),
             manifest_dir.join("src/html/details.rs"),
             manifest_dir.join("src/html/dialog.rs"),
@@ -3955,6 +3964,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     // A keyframe set notes the attributes its values read through the document's host, and a scroll timeline measures
     // the boxes it follows there.
     declare_document_host_of_layout_header(&mut animations_config);
+    // A compositor animation update maps paint through the viewport the layout header describes.
+    expose_css_pixel_types_as_web_types(&mut animations_config);
+    animations_config.export.exclude.push("FfiViewportMapping".to_string());
+    animations_config.export.rename.insert(
+        "FfiViewportMapping".to_string(),
+        "Web::Layout::RustFFI::FfiViewportMapping".to_string(),
+    );
+    animations_config
+        .after_includes
+        .get_or_insert_with(String::new)
+        .push_str("\nnamespace Web::Layout::RustFFI { struct FfiViewportMapping; }");
     animations_config.export.exclude.push("NodeSlotId".to_string());
     animations_config
         .export
@@ -4246,6 +4266,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/layout/formatting_context.rs"),
             manifest_dir.join("src/layout/layout_changes.rs"),
             manifest_dir.join("src/layout/generated_image.rs"),
+            manifest_dir.join("src/layout/style_images.rs"),
+            manifest_dir.join("src/layout/paint_timing.rs"),
             manifest_dir.join("src/layout/viewport_propagation.rs"),
             manifest_dir.join("src/layout/update_layout.rs"),
             manifest_dir.join("src/layout/update_layout/main_thread_entries.rs"),

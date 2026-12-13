@@ -771,8 +771,7 @@ pub(crate) fn text(main_thread: &MainThread<'_>, anchor: NodeRef) -> ak::Utf16St
 /// https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-text
 pub(crate) fn set_text(main_thread: &mut MainThread<'_>, anchor: NodeRef, value: &ak::Utf16String) {
     // The text attribute's setter must string replace all with the given value within this element.
-    // SAFETY: The string lives for the call.
-    let value = unsafe { BorrowedString::from_raw(value.raw_identity()) };
+    let value = BorrowedString::of(value);
     // SAFETY: The list lives for the call.
     unsafe { with_rooted_node_list(|list| string_replace_all(main_thread, anchor, value, list)) };
 }
@@ -1037,8 +1036,18 @@ pub unsafe extern "C" fn rust_html_publish_image_map_areas_if_needed(
     let main_thread = unsafe { main_thread() };
     // SAFETY: Guaranteed by the caller.
     let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    publish_image_map_areas_if_needed(&main_thread, document, host, read);
+}
+
+/// See [`rust_html_publish_image_map_areas_if_needed`].
+pub(crate) fn publish_image_map_areas_if_needed(
+    main_thread: &MainThread<'_>,
+    document: NodeRef,
+    host: &DocumentHost,
+    read: &BegunRead,
+) {
     if !document
-        .read(&main_thread)
+        .read(main_thread)
         .document_core()
         .take_image_map_areas_need_publication()
     {
@@ -1050,9 +1059,9 @@ pub unsafe extern "C" fn rust_html_publish_image_map_areas_if_needed(
             return;
         }
         // NB: Any box an image has answers for its map, including the one it takes when it renders as its alt text.
-        if let Some(row) = row_of_box(&main_thread, &identities, node) {
-            let map = crate::html::image::associated_map_element(&main_thread, node);
-            publish_image_map_areas_of_map(&main_thread, host, row, map);
+        if let Some(row) = row_of_box(main_thread, &identities, node) {
+            let map = crate::html::image::associated_map_element(main_thread, node);
+            publish_image_map_areas_of_map(main_thread, host, row, map);
         }
     });
 }

@@ -19,35 +19,11 @@
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
-#include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 
 namespace Web::DOM {
-
-extern "C" {
-
-// Called by Bindings/Rust/src/dom/shadow_root.rs.
-bool web_dom_shadow_root_inner_html(RustFFI::HookException*, ShadowRoot*, FlatPtr* result);
-bool web_dom_shadow_root_set_inner_html(RustFFI::HookException*, ShadowRoot*, FlatPtr html, TrustedTypes::TrustedHTMLParserOptions*);
-}
-
-bool web_dom_shadow_root_inner_html(RustFFI::HookException* exception, ShadowRoot* shadow_root, FlatPtr* result)
-{
-    *result = 0;
-    auto html = shadow_root->inner_html();
-    if (!completed_normally(*exception, html))
-        return false;
-    *result = html.release_value().into_raw();
-    return true;
-}
-
-bool web_dom_shadow_root_set_inner_html(RustFFI::HookException* exception, ShadowRoot* shadow_root, FlatPtr html, TrustedTypes::TrustedHTMLParserOptions* trusted_options)
-{
-    return completed_normally(*exception, shadow_root->set_inner_html(Utf16String::from_raw(html), trusted_options));
-}
 
 GC::Ref<ShadowRoot> ShadowRoot::create(Document& document, Element& host, ShadowRootMode mode)
 {
@@ -156,56 +132,9 @@ GC::Ptr<Element> ShadowRoot::retargeted_picture_in_picture_element() const
     return nullptr;
 }
 
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-innerhtml
-WebIDL::ExceptionOr<Utf16String> ShadowRoot::inner_html() const
-{
-    return TRY(serialize_fragment(HTML::RequireWellFormed::Yes));
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-innerhtml
-WebIDL::ExceptionOr<void> ShadowRoot::set_inner_html(Utf16View html, GC::Ptr<TrustedTypes::TrustedHTMLParserOptions> trusted_options)
-{
-    // 2. Let context be this's host.
-    auto context = this->host();
-    VERIFY(context);
-
-    // 3. Let fragment be the result of invoking the fragment parsing algorithm steps with context and compliantString.
-    // Keep the shadow root as the fragment parsing target so custom element
-    // creation uses this shadow tree's registry. The host is still used as
-    // the parser context by the fragment parsing algorithm.
-    auto fragment = TRY(Element::parse_fragment(Variant<GC::Ref<Element>, GC::Ref<DocumentFragment>> { *this }, html, HTML::ParserScriptingMode::Inert, HTML::FragmentFastPath::Allow, trusted_options));
-
-    // 4. Replace all with fragment within this.
-    this->replace_all(fragment);
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-gethtml
-WebIDL::ExceptionOr<Utf16String> ShadowRoot::get_html(HTMLSerializationOptions const& options) const
-{
-    // ShadowRoot's getHTML(options) method steps are to return the result
-    // of HTML fragment serialization algorithm with this,
-    // options["serializableShadowRoots"], and options["shadowRoots"].
-    return HTML::HTMLParser::serialize_html_fragment(
-        *this,
-        options.serializable_shadow_roots ? HTML::HTMLParser::SerializableShadowRoots::Yes : HTML::HTMLParser::SerializableShadowRoots::No,
-        options.shadow_roots);
-}
-
 GC::Ptr<Element> ShadowRoot::active_element()
 {
     return calculate_active_element(*this);
-}
-
-Element const* ShadowRoot::element_from_point(double x, double y)
-{
-    return calculate_element_from_point(*this, x, y);
-}
-
-GC::RootVector<GC::Ref<Element>> ShadowRoot::elements_from_point(double x, double y)
-{
-    return calculate_elements_from_point(*this, x, y);
 }
 
 CSS::StyleSheetList& ShadowRoot::style_sheets()
@@ -345,6 +274,16 @@ GC::Ptr<HTML::CustomElementRegistry> ShadowRoot::custom_element_registry() const
     // 2. Assert: this is a ShadowRoot node.
     // 3. Return this’s custom element registry.
     return m_custom_element_registry;
+}
+
+HTML::CustomElementRegistry* RustFFI::web_dom_shadow_root_custom_element_registry(Node* shadow_root)
+{
+    return as<ShadowRoot>(*shadow_root).custom_element_registry().ptr();
+}
+
+void RustFFI::web_dom_shadow_root_set_custom_element_registry(Node* shadow_root, HTML::CustomElementRegistry* registry)
+{
+    as<ShadowRoot>(*shadow_root).set_custom_element_registry(registry);
 }
 
 }

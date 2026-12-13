@@ -50,7 +50,7 @@ use crate::html::focus::{
 use crate::html::input_interaction::{step_for_range_key, step_for_user_interaction};
 use crate::html::input_state::{self, INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR, INPUT_FACT_HAS_DATE_PICKER};
 use crate::html::select_rendering::{self, DropDownKey, ListBoxKey};
-use crate::html::text_control::text_control_core;
+use crate::html::text_control::{is_text_control, text_control_core};
 use crate::html::text_control_editing;
 use crate::html::title::body_element;
 use crate::selection::caret_navigation::{
@@ -183,9 +183,17 @@ pub struct KeyInputState {
 /// The InputEventsTarget of a document, which the steps hold across events and compare to the one the document has
 /// after them.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct InputEventsTarget {
-    kind: InputEventsTargetKind,
-    node: NodeRef,
+pub(crate) struct InputEventsTarget {
+    pub(crate) kind: InputEventsTargetKind,
+    pub(crate) node: NodeRef,
+}
+
+/// Whether `focused_area`, a text control, edits its own value: whether it is no input element, or one with a text
+/// editing cursor.
+pub(crate) fn is_text_entry_control(focused_area: NodeRef) -> bool {
+    is_text_control(&focused_area)
+        && (!focused_area.class_id().is_a(NodeClassId::HTMLInputElement)
+            || input_state::facts(input_state::type_state(focused_area)) & INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR != 0)
 }
 
 impl KeyInputState {
@@ -201,20 +209,16 @@ impl KeyInputState {
     fn input_events_target(&self, main_thread: &MainThread<'_>) -> Option<InputEventsTarget> {
         let document = self.active_document()?;
         let focused_area = self.focused_area()?;
-        let is_form_text_element = is_text_control(focused_area);
+        let is_form_text_element = is_text_control(&focused_area);
 
         // NB: A focused text control edits its own value, even when it is also editable or an editing host (for example
         //     <input contenteditable> or an <input> inside a contenteditable element). So we check for it first. Inputs
         //     without a text editing cursor (such as checkboxes) leave editing to the editing host.
-        let is_text_entry_control = is_form_text_element
-            && (!focused_area.class_id().is_a(NodeClassId::HTMLInputElement)
-                || input_state::facts(input_state::type_state(focused_area)) & INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR
-                    != 0);
         let text_control = InputEventsTarget {
             kind: InputEventsTargetKind::TextControl,
             node: focused_area,
         };
-        if is_text_entry_control {
+        if is_text_entry_control(focused_area) {
             return Some(text_control);
         }
 
@@ -391,6 +395,12 @@ pub enum InputEventsTargetEdit {
     DeletionTargetRange,
     /// Gives the target's mouse selection scope as the start of the range, if it has one.
     MouseSelectionScope,
+    /// Collapses the target's selection to the start of the range, with the upstream affinity where the typed code
+    /// point is 1.
+    SetSelectionAnchor,
+    /// Extends the target's selection to the start of the range, with the upstream affinity where the typed code point
+    /// is 1.
+    SetSelectionFocus,
 }
 
 /// A movement of the selection of the InputEventsTarget of a document, as one of its move_cursor_* methods makes it.
@@ -511,10 +521,6 @@ fn editing_follows_caret(document: NodeRef) -> bool {
 
 fn is_input(node: Option<NodeRef>) -> Option<NodeRef> {
     node.filter(|node| node.class_id().is_a(NodeClassId::HTMLInputElement))
-}
-
-fn is_text_control(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::HTMLInputElement) || node.class_id().is_a(NodeClassId::HTMLTextAreaElement)
 }
 
 fn has_date_picker(input: NodeRef) -> bool {
@@ -713,7 +719,66 @@ impl InputEventsTarget {
         .then_some(range)
     }
 
-    fn mouse_selection_scope(self, main_thread: &mut MainThread<'_>) -> Option<NodeRef> {
+    /// Collapses the target's selection to (`node`, `offset`), as InputEventsTarget::set_selection_anchor() does.
+    pub(crate) fn set_selection_anchor(
+        self,
+        main_thread: &mut MainThread<'_>,
+        node: NodeRef,
+        offset: u32,
+        affinity_is_upstream: bool,
+    ) {
+        self.set_selection_boundary(
+            main_thread,
+            InputEventsTargetEdit::SetSelectionAnchor,
+            node,
+            offset,
+            affinity_is_upstream,
+        );
+    }
+
+    /// Extends the target's selection to (`node`, `offset`), as InputEventsTarget::set_selection_focus() does.
+    pub(crate) fn set_selection_focus(
+        self,
+        main_thread: &mut MainThread<'_>,
+        node: NodeRef,
+        offset: u32,
+        affinity_is_upstream: bool,
+    ) {
+        self.set_selection_boundary(
+            main_thread,
+            InputEventsTargetEdit::SetSelectionFocus,
+            node,
+            offset,
+            affinity_is_upstream,
+        );
+    }
+
+    fn set_selection_boundary(
+        self,
+        main_thread: &mut MainThread<'_>,
+        edit: InputEventsTargetEdit,
+        node: NodeRef,
+        offset: u32,
+        affinity_is_upstream: bool,
+    ) {
+        let mut range = TargetRange {
+            start_container: Some(node).into(),
+            start_offset: offset,
+            ..TargetRange::none()
+        };
+        hooks::input_events_target_edit(
+            main_thread,
+            self.node,
+            self.kind,
+            edit,
+            InputType::InsertText,
+            InputData::none(),
+            u32::from(affinity_is_upstream),
+            &mut range,
+        );
+    }
+
+    pub(crate) fn mouse_selection_scope(self, main_thread: &mut MainThread<'_>) -> Option<NodeRef> {
         let mut range = TargetRange::none();
         hooks::input_events_target_edit(
             main_thread,
@@ -732,7 +797,7 @@ impl InputEventsTarget {
         hooks::input_events_target_move(main_thread, self.node, self.kind, movement, collapse);
     }
 
-    fn is_text_control(self) -> bool {
+    fn is_text_control(&self) -> bool {
         self.kind == InputEventsTargetKind::TextControl
     }
 }
@@ -1177,7 +1242,10 @@ impl KeyInput<'_, '_> {
         let mut target_range = self.target_range_for_input_event(document, input_type);
         if let Some(deletion_range) = deletion_range {
             target_range = TargetRange::none();
-            if !state.focused_area().is_some_and(is_text_control) {
+            if !state
+                .focused_area()
+                .is_some_and(|focused_area| is_text_control(&focused_area))
+            {
                 target_range = deletion_range;
             }
         }
@@ -1428,11 +1496,7 @@ impl KeyInput<'_, '_> {
         let Some(range) = target.deletion_target_range(self.main_thread, input_type) else {
             return EventResult::Handled;
         };
-        let selected = match self
-            .state
-            .focused_area()
-            .filter(|focused_area| is_text_control(*focused_area))
-        {
+        let selected = match self.state.focused_area().filter(is_text_control) {
             Some(control) => {
                 let core = text_control_core(&control);
                 core.selection_start() != core.selection_end()
@@ -1641,7 +1705,7 @@ impl KeyInput<'_, '_> {
             // NB: A read-only text control and a target without a connected scope keep what is selected in them, which
             //     the hook only finds out about.
             let read_only = self.state.focused_area().is_some_and(|focused_area| {
-                is_text_control(focused_area) && !is_mutable(self.main_thread, focused_area)
+                is_text_control(&focused_area) && !is_mutable(self.main_thread, focused_area)
             });
             let scope = target.mouse_selection_scope(self.main_thread);
             let scope_is_gone = trigger == ClipboardActionTrigger::User && !scope.is_some_and(NodeRef::is_connected);
@@ -1752,7 +1816,7 @@ impl KeyInput<'_, '_> {
         if is_key(key, KeyCode::Key_Tab)
             && modifiers & (MOD_ALT | MOD_CTRL | MOD_SHIFT | MOD_SUPER) == 0
             && editing_follows_caret(document)
-            && writing_suggestions::can_accept(self.main_thread, document)
+            && writing_suggestions::caret_is_at_showing_suggestion(self.main_thread, document)
         {
             let Some(target) = self.state.input_events_target(self.main_thread) else {
                 return EventResult::Handled;
