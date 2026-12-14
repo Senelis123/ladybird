@@ -654,13 +654,13 @@ void ConnectionFromClient::connect_to_request_server(IPC::TransportHandle handle
         on_request_server_connection(handle, client_id, top_level_site);
 }
 
-ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_media_server_transport()
+ErrorOr<IPC::TransportHandle> ConnectionFromClient::request_media_server_transport_handle()
 {
     async_request_media_server_connection();
     auto answer = wait_for_specific_endpoint_message<Messages::WebContentServer::MediaServerConnectionReady>(MayCancel::Yes);
     if (!answer || !answer->handle().has_value())
         return Error::from_string_literal("The Browser did not connect a media server");
-    return answer->take_handle()->create_transport();
+    return answer->take_handle().release_value();
 }
 
 void ConnectionFromClient::media_server_connection_ready(Optional<IPC::TransportHandle>)
@@ -670,10 +670,15 @@ void ConnectionFromClient::media_server_connection_ready(Optional<IPC::Transport
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_audio_server_transport()
 {
+    return TRY(request_audio_server_transport_handle()).create_transport();
+}
+
+ErrorOr<IPC::TransportHandle> ConnectionFromClient::request_audio_server_transport_handle()
+{
     auto response = send_sync_but_allow_failure<Messages::WebContentClient::RequestAudioServerConnection>();
     if (!response || !response->handle().has_value())
         return Error::from_string_literal("The Browser did not connect an audio server");
-    return response->take_handle()->create_transport();
+    return response->take_handle().release_value();
 }
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_camera_server_transport()
@@ -3272,14 +3277,22 @@ void ConnectionFromClient::select_word_for_dictionary_lookup(Web::PageId page_id
     async_did_select_word_for_dictionary_lookup(page_id, request_id, selected);
 }
 
-void ConnectionFromClient::cut_selected_text(Web::PageId page_id, u64 request_id)
+void ConnectionFromClient::copy_selection(Web::PageId page_id)
 {
-    ByteString selection;
     if (auto page = this->page(page_id); page.has_value()) {
         if (auto navigable = page->page().hosted_focused_navigable())
-            selection = navigable->cut_selected_text().to_utf8().to_byte_string();
+            navigable->copy_selection();
     }
-    async_did_cut_selected_text(page_id, request_id, selection);
+    async_did_run_clipboard_command(page_id);
+}
+
+void ConnectionFromClient::cut_selection(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value()) {
+        if (auto navigable = page->page().hosted_focused_navigable())
+            navigable->cut_selection();
+    }
+    async_did_run_clipboard_command(page_id);
 }
 
 void ConnectionFromClient::select_all(Web::PageId page_id)
@@ -3587,6 +3600,11 @@ void ConnectionFromClient::set_enable_global_privacy_control(Web::PageId, bool e
     Web::update_loader_config([&](auto& config) { config.enable_global_privacy_control = enable; });
 }
 
+void ConnectionFromClient::set_network_prediction_enabled(Web::PageId, bool enabled)
+{
+    Web::update_loader_config([&](auto& config) { config.network_prediction_enabled = enabled; });
+}
+
 void ConnectionFromClient::set_geolocation_emulated_position(Web::PageId page_id, WebView::GeolocationPositionData position, Optional<u16> error_code)
 {
     if (auto page = this->page(page_id); page.has_value())
@@ -3677,10 +3695,10 @@ void ConnectionFromClient::set_page_is_never_rendered(Web::PageId page_id, bool 
         page->page().set_is_never_rendered(is_never_rendered);
 }
 
-void ConnectionFromClient::set_extension_view(Web::PageId page_id, Web::WebExtensions::ExtensionViewType type, Optional<u64> tab_id)
+void ConnectionFromClient::set_extension_view(Web::PageId page_id, Web::WebExtensions::ExtensionViewType type, Optional<u64> tab_id, Optional<u64> window_id)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().set_extension_view(type, tab_id);
+        page->page().set_extension_view(type, tab_id, window_id);
 }
 
 void ConnectionFromClient::set_zoom_level(Web::PageId page_id, double zoom_level)
@@ -3735,11 +3753,11 @@ void ConnectionFromClient::handle_file_return(Web::PageId, i32 error, Optional<I
     file_request.value().on_file_request_finish(error != 0 ? Error::from_errno(error) : ErrorOr<Core::Handle> { file->take_handle() });
 }
 
-void ConnectionFromClient::request_extension_resource(Web::PageId page_id, URL::URL const& url, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> const& url_that_redirected, Web::PageClient::ExtensionResourceCallback on_complete)
+void ConnectionFromClient::request_extension_resource(Web::PageId page_id, URL::URL const& url, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, Web::PageClient::ExtensionResourceCallback on_complete)
 {
     i32 const id = last_id++;
     m_requested_extension_resources.set(id, { page_id, move(on_complete) });
-    async_did_request_extension_resource(page_id, url, client_document_id, url_that_redirected, id);
+    async_did_request_extension_resource(page_id, url, client_document_id, url_that_redirected, web_request_type, id);
 }
 
 // The reads that a page started end with it, so that what their callbacks hold does not outlive the page.
@@ -3778,6 +3796,12 @@ void ConnectionFromClient::deliver_extension_event(Web::PageId page_id, Web::HTM
 {
     if (!Web::WebExtensions::deliver_event(document_id, content_script_extension_uuid, token, move(event_name), move(arguments_json)) && token != 0)
         async_did_reply_to_extension_event(page_id, document_id, move(content_script_extension_uuid), token, false, false, {}, {});
+}
+
+// NB: The answer goes out once the process handles the message, which it cannot while a script runs for ever.
+void ConnectionFromClient::check_responsiveness(Web::PageId page_id, u64 token)
+{
+    async_did_check_responsiveness(page_id, token);
 }
 
 void ConnectionFromClient::retire_extension_event(Web::PageId, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token)

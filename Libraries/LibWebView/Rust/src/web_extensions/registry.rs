@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use liburl_rust::url::{ExtensionFlavor, is_double_dot_path_segment, is_single_dot_path_segment};
 use serde_json::{Map, Value};
 
+use super::browser_settings;
 use super::extension_files::{ExtensionFiles, FileReader, OpenError, ResolvedFile};
 use super::extension_uuids::{ExtensionUuids, UuidError, generate_uuid};
 use super::installed::{self, InstallPrompt, InstalledExtension, InstalledExtensions};
@@ -33,50 +34,37 @@ pub const GENERATED_BACKGROUND_PAGE_PATH: &str = "/_generated_background_page.ht
 /// Why an extension could not be loaded.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LoadError {
-    /// There is neither a directory nor a regular file at the path.
     NotFound(String),
-    /// The file is not a packed extension that the browser reads.
     InvalidArchive(ArchiveError),
-    /// The extension has no manifest.json that can be read.
     NoManifest,
-    /// A file of a packed extension has corrupt data.
     CorruptFile(String),
     InvalidManifest(ManifestError),
-    /// A file of _locales is missing or not valid.
     InvalidLocale {
         path: String,
         message: String,
     },
-    /// A file that the manifest names is missing, or outside of the extension's directory.
     MissingFile {
         key: String,
         path: String,
     },
-    /// A file that the manifest names is larger than the browser reads.
     FileTooLarge {
         key: String,
         path: String,
     },
-    /// The files of the content scripts are larger together than the browser keeps for an extension.
     ContentScriptsTooLarge {
         key: String,
         path: String,
     },
-    /// An extension with the same ID is loaded.
     AlreadyLoaded(String),
-    /// The UUID of the extension could not be kept.
     Uuid(String),
-    /// The package of an installed extension declares another ID than the one it was installed with.
     IdNotInstalled {
         installed_id: String,
         id: String,
     },
-    /// The extension that loads again declares another ID than the one it was loaded with.
     IdChanged {
         previous_id: String,
         id: String,
     },
-    /// The ID belongs to the extension that was first loaded from another directory.
     IdOfAnotherDirectory {
         id: String,
         bound_directory: String,
@@ -151,23 +139,14 @@ impl LoadError {
 /// Why an extension could not be installed, or an installed one could not load.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InstallError {
-    /// Another browser owns the profile, which only that one installs to.
     NotOwner,
-    /// The user picked a directory, not a packed extension.
     NotAFile,
-    /// The file could not be read.
     Unreadable(String),
-    /// The file is larger than the browser reads.
     TooLarge,
-    /// The package or the installed extension does not load.
     Load(LoadError),
-    /// The extension asks for more than the prompt can show.
     TooMuchToShow(String),
-    /// No enabled extension with the ID is installed.
     NotInstalled(String),
-    /// The profile could not be read or written.
     Profile(String),
-    /// What the prompt was made for changed before the user answered it, as by another prompt.
     Changed(String),
 }
 
@@ -459,31 +438,22 @@ enum LoadAttempt {
 }
 
 impl Extension {
-    /// Loads the extension in the directory or in the packed file, which gets its UUID from the UUIDs given. The messages of the extension
-    /// are those of the user's locale, such as "en-US", as far as the extension has them.
+    /// Loads the extension in the directory or in the packed file, which gets its UUID from the UUIDs given. The
+    /// messages of the extension are those of the user's locale, such as "en-US", as far as the extension has them. With
+    /// an expected ID, as for an extension that loads again, an extension with another ID is refused.
     pub fn load(
         directory: &Path,
         uuids: &mut ExtensionUuids,
         ui_locale: &str,
         undeclared_id: UndeclaredId,
-    ) -> Result<Self, LoadError> {
-        Self::load_attempt(directory, uuids, ui_locale, undeclared_id, None, LoadAttempt::First)
-    }
-
-    /// Loads the extension as load() does, but only if it has the ID given, as for an extension that loads again.
-    pub fn load_expecting_id(
-        directory: &Path,
-        uuids: &mut ExtensionUuids,
-        ui_locale: &str,
-        undeclared_id: UndeclaredId,
-        expected_id: &str,
+        expected_id: Option<&str>,
     ) -> Result<Self, LoadError> {
         Self::load_attempt(
             directory,
             uuids,
             ui_locale,
             undeclared_id,
-            Some(expected_id),
+            expected_id,
             LoadAttempt::First,
         )
     }
@@ -674,7 +644,6 @@ impl Extension {
         })
     }
 
-    /// The name of the extension, in the user's locale.
     pub fn name(&self) -> &str {
         &self.manifest.name
     }
@@ -753,12 +722,15 @@ impl Extension {
         access: ResourceAccess,
         requester: &Requester,
     ) -> Result<LocatedResource, ResourcePathError> {
-        if url_path == GENERATED_BACKGROUND_PAGE_PATH
-            && let Some(page) = self.generated_background_page()
-        {
-            if access != ResourceAccess::All {
+        // NB: The path is reserved for the generated page, which renderers treat in a way of its own, so a file of the
+        //     package never takes its place.
+        if url_path == GENERATED_BACKGROUND_PAGE_PATH {
+            let Some(page) = self
+                .generated_background_page()
+                .filter(|_| access == ResourceAccess::All)
+            else {
                 return Err(ResourcePathError::NotFound);
-            }
+            };
             return Ok(LocatedResource {
                 source: ResourceSource::Contents(page.into_bytes()),
                 relative_path: GENERATED_BACKGROUND_PAGE_PATH[1..].to_owned(),
@@ -793,7 +765,6 @@ fn html_escape_attribute(text: &str) -> String {
 pub struct ExtensionRegistry {
     // NB: If the file of UUIDs cannot be read, no extension loads, so that nothing is written over what it holds.
     uuids: Result<ExtensionUuids, String>,
-    /// The versions of the loaded extensions, by ID.
     loaded_versions: HashMap<String, String>,
     /// The installed extensions that are loaded from their package in the profile, as opposed to an extension that is
     /// developed with the same ID, by ID, with the update time of the package that runs.
@@ -1006,12 +977,7 @@ impl ExtensionRegistry {
         expected_id: Option<&str>,
     ) -> Result<Extension, LoadError> {
         let uuids = self.uuids.as_mut().map_err(|error| LoadError::Uuid(error.clone()))?;
-        let extension = match expected_id {
-            Some(expected_id) => {
-                Extension::load_expecting_id(directory, uuids, &self.ui_locale, undeclared_id, expected_id)?
-            }
-            None => Extension::load(directory, uuids, &self.ui_locale, undeclared_id)?,
-        };
+        let extension = Extension::load(directory, uuids, &self.ui_locale, undeclared_id, expected_id)?;
         if self.loaded_versions.contains_key(&extension.id) {
             return Err(LoadError::AlreadyLoaded(extension.id));
         }
@@ -1034,6 +1000,7 @@ impl ExtensionRegistry {
             },
         };
         self.load_sources.insert(extension.id.clone(), source);
+        browser_settings::did_load(&extension.id);
         Ok(extension)
     }
 
@@ -1065,6 +1032,7 @@ impl ExtensionRegistry {
     }
 
     pub fn did_unload(&mut self, id: &str) {
+        browser_settings::did_unload(id);
         self.loaded_versions.remove(id);
         self.loaded_installed.remove(id);
     }
@@ -1163,8 +1131,10 @@ impl ExtensionRegistry {
         let update_time = extension.update_time;
         let first_load_pending = extension.first_load_pending;
         let previous_version = extension.previous_version.clone();
+        let approved_hosts = extension.approved_hosts.clone();
         // NB: The package in the profile was installed with this ID, so another one means it was changed since.
         let mut loaded = self.load_with(&path, UndeclaredId::Installed(id))?;
+        loaded.manifest.keep_approved_hosts(approved_hosts.as_deref());
         self.loaded_installed.insert(id.to_owned(), update_time);
         // NB: The UUID of an installed extension is bound as the user accepts the install, before it first loads, so the
         //     list tells whether it is new to the profile, or updated. Only the browser that owns the profile installs,
@@ -1189,6 +1159,20 @@ impl ExtensionRegistry {
             .as_mut()
             .map_err(|error| error.clone())?
             .did_deliver_install_event(id, version)
+    }
+
+    /// The blocking webRequest listeners that the background page of the extension with the ID had in its last
+    /// session, as JSON, which hold requests as it starts until that page added them again.
+    pub fn blocking_listeners(&self, id: &str) -> Option<String> {
+        self.uuids.as_ref().ok()?.blocking_listeners(id).map(str::to_owned)
+    }
+
+    /// Keeps the JSON of the blocking webRequest listeners of the background page of the extension with the ID.
+    pub fn set_blocking_listeners(&mut self, id: &str, uuid: &str, listeners: &str) -> Result<(), String> {
+        self.uuids
+            .as_mut()
+            .map_err(|error| error.clone())?
+            .set_blocking_listeners(id, uuid, listeners)
     }
 
     /// Copies the package at the path, which the user picked, into the profile, and checks it as it would load. Returns
@@ -1254,6 +1238,7 @@ impl ExtensionRegistry {
                 &mut uuids_in_memory,
                 &self.ui_locale,
                 UndeclaredId::Given(&given_id),
+                None,
             )?)
         };
         let id = load_staged(None)?.id;
@@ -1338,9 +1323,12 @@ impl ExtensionRegistry {
             &mut uuids_in_memory,
             &self.ui_locale,
             UndeclaredId::Installed(&installed.id),
+            None,
         )
         .map_err(|error| error.to_string())?;
-        let grants = Grants::of_manifest(&extension.manifest);
+        let mut manifest = extension.manifest;
+        manifest.keep_approved_hosts(installed.approved_hosts.as_deref());
+        let grants = Grants::of_manifest(&manifest);
         self.installed_grants.borrow_mut().insert(
             installed.id.clone(),
             InstalledGrants {
@@ -1803,6 +1791,22 @@ mod tests {
         assert_eq!(
             extension
                 .read_resource(GENERATED_BACKGROUND_PAGE_PATH, web)
+                .unwrap_err(),
+            ResourcePathError::NotFound
+        );
+    }
+
+    #[test]
+    fn no_file_of_the_package_takes_the_path_of_the_generated_background_page() {
+        let directory = extension_directory(
+            r#"{ "manifest_version": 2, "name": "T", "version": "1",
+                 "background": { "page": "_generated_background_page.html" } }"#,
+        );
+        directory.write("_generated_background_page.html", "authored");
+        let extension = registry().load(&directory.path).unwrap();
+        assert_eq!(
+            extension
+                .read_resource(GENERATED_BACKGROUND_PAGE_PATH, ResourceAccess::All)
                 .unwrap_err(),
             ResourcePathError::NotFound
         );

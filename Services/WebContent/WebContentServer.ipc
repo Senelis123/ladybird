@@ -266,7 +266,8 @@ endpoint WebContentServer routed by Web::PageId page_id
     generate_text_fragment_url(Web::PageId page_id, u64 request_id, u64 generation_id) =|
     get_selected_text_for_lookup(Web::PageId page_id, u64 request_id) =|
     select_word_for_dictionary_lookup(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position) =|
-    cut_selected_text(Web::PageId page_id, u64 request_id) =|
+    copy_selection(Web::PageId page_id) =|
+    cut_selection(Web::PageId page_id) =|
     select_all(Web::PageId page_id) =|
     undo(Web::PageId page_id) =|
     redo(Web::PageId page_id) =|
@@ -294,6 +295,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_preferred_languages(Web::PageId page_id, Vector<String> preferred_languages) =|
     set_browsing_behavior(Web::PageId page_id, WebView::BrowsingBehavior browsing_behavior) =|
     set_enable_global_privacy_control(Web::PageId page_id, bool enable) =|
+    set_network_prediction_enabled(Web::PageId page_id, bool enabled) =|
     set_spell_checking_available(Web::PageId page_id, bool available) =|
     set_writing_suggestions_available(Web::PageId page_id, bool available) =|
     set_geolocation_emulated_position(Web::PageId page_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
@@ -313,7 +315,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_is_scripting_enabled(Web::PageId page_id, bool is_scripting_enabled) =|
     set_top_level_traversable_is_closable_by_script(Web::PageId page_id, bool closable) =|
     set_page_is_never_rendered(Web::PageId page_id, bool is_never_rendered) =|
-    set_extension_view(Web::PageId page_id, Web::WebExtensions::ExtensionViewType type, Optional<u64> tab_id) =|
+    set_extension_view(Web::PageId page_id, Web::WebExtensions::ExtensionViewType type, Optional<u64> tab_id, Optional<u64> window_id) =|
     set_zoom_level(Web::PageId page_id, double zoom_level) =|
     set_maximum_frames_per_second(Web::PageId page_id, double maximum_frames_per_second) =|
     set_screen_shows_high_dynamic_range(Web::PageId page_id, bool screen_shows_high_dynamic_range) =|
@@ -330,6 +332,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     hosted_extension_did_unload() =|
     deliver_extension_api_response(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 request_id, Optional<String> error, Optional<String> result_json) =|
     deliver_extension_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, String event_name, String arguments_json) =|
+    check_responsiveness(Web::PageId page_id, u64 token) =|
     retire_extension_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token) =|
     inject_extension_content(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id, u64 token, Web::WebExtensions::ContentInjection injection) =|
     cancel_extension_content_injections(Web::PageId page_id, String extension_uuid, u64 extension_load_serial) =|

@@ -77,7 +77,6 @@ class WrapperWorld;
 enum class ScrollBehavior : u8;
 enum class ScrollIntoViewContainer : u8;
 enum class ScrollLogicalPosition : u8;
-WEB_API GC::Ptr<HTML::CustomElementDefinition> custom_element_definition_of_custom_element(DOM::Element const&);
 // NB: The frozen arrays of the reflected FrozenArray<Element>? attributes are created by the Rust bindings, see
 //     Bindings/Rust/src/bindings/reflection.rs. C++ keeps them as the foreign cells they are.
 WEB_API GC::Ptr<GC::ForeignCell> cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&);
@@ -88,7 +87,7 @@ WEB_API bool cached_reflected_element_array_contains_same_elements(GC::Ptr<GC::F
 
 namespace Web::DOM {
 
-using ScrollIntoViewTarget = Variant<Element*, Range*>;
+using ScrollIntoViewTarget = Variant<Element*, AbstractRange*>;
 
 enum class ScrollIntoViewMode {
     Always,
@@ -178,9 +177,6 @@ public:
     Utf16String advisory_information() const;
 
     Optional<Utf16String> lang() const;
-    Optional<Utf16View> lang_view() const;
-    void invalidate_lang_value();
-    void invalidate_lang_value_of_inclusive_ancestors();
 
     void set_attribute_value(Utf16FlyString const& local_name, Utf16View value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
     void set_attribute_value(Utf16FlyString const& local_name, Utf16String value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
@@ -214,7 +210,6 @@ public:
 
     GC::Ref<DOMTokenList> class_list();
     GC::Ref<DOMTokenList> part_list();
-    ReadonlySpan<Utf16FlyString> part_names() const;
 
     // https://dom.spec.whatwg.org/#dictdef-shadowrootinit
     struct ShadowRootOptions {
@@ -266,7 +261,6 @@ public:
     [[nodiscard]] double current_css_zoom() const;
 
     void for_each_attribute(Function<void(Attr const&)>) const;
-    void move_attribute_nodes_to_document(Badge<Document>, Document&);
 
     void for_each_attribute(Function<void(QualifiedName, Utf16String)>) const;
     void for_each_attribute(Function<void(Utf16FlyString, Utf16String)>) const;
@@ -519,7 +513,7 @@ public:
     bool is_focused() const;
     bool is_the_active_element() const;
 
-    bool is_being_activated() const;
+    bool is_being_activated() const { return has_element_state_flag(RustFFI::ELEMENT_STATE_BEING_ACTIVATED); }
     virtual void set_being_activated(bool);
 
     bool is_target() const;
@@ -569,6 +563,7 @@ public:
     void set_style_uses_if_css_function();
     bool style_depends_on_viewport_metrics() const { return m_style_depends_on_viewport_metrics; }
     void set_style_depends_on_viewport_metrics();
+    void record_engine_container_query_effects(Layout::BegunRead const&);
     bool style_depends_on_size_container_query() const { return m_style_depends_on_size_container_query; }
     void set_style_depends_on_size_container_query()
     {
@@ -684,7 +679,6 @@ public:
     bool is_referenced() const;
     bool has_referenced_and_hidden_ancestor(Layout::BegunRead const& read) const;
 
-    GC::Ptr<HTML::CustomStateSet const> custom_state_set() const;
     HTML::CustomStateSet& ensure_custom_state_set();
 
     GC::Ptr<HTML::CustomElementDefinition> custom_element_definition() const;
@@ -693,10 +687,8 @@ public:
     bool is_defined() const;
     bool is_custom() const;
 
-    Optional<Utf16FlyString> const& is_value() const;
-    void set_is_value(Optional<Utf16FlyString> const& is);
-
-    void set_custom_element_definition(GC::Ptr<HTML::CustomElementDefinition>);
+    // https://dom.spec.whatwg.org/#concept-element-is-value
+    Optional<Utf16FlyString> is_value() const;
 
     // https://drafts.csswg.org/cssom-view/#dictdef-checkvisibilityoptions
     struct CheckVisibilityOptions {
@@ -730,14 +722,6 @@ public:
     // NB: libweb_rust works out the translation mode, see Rust/src/html/html_element.rs.
     using TranslationMode = RustFFI::TranslationMode;
     TranslationMode translation_mode() const;
-
-    enum class Dir {
-        Ltr,
-        Rtl,
-        Auto,
-    };
-    Optional<Dir> dir() const;
-    bool has_auto_directionality() const;
 
     enum class Directionality {
         Ltr,
@@ -775,17 +759,9 @@ public:
     // https://drafts.csswg.org/css-contain-2/#skips-its-contents
     bool skips_its_contents();
 
-    bool matches_enabled_pseudo_class() const;
-    bool matches_disabled_pseudo_class() const;
-    bool matches_checked_pseudo_class() const;
-    bool matches_unchecked_pseudo_class() const;
-    bool matches_placeholder_shown_pseudo_class() const;
     bool matches_link_pseudo_class() const;
     bool matches_visited_pseudo_class() const;
     bool matches_local_link_pseudo_class() const;
-    bool matches_focus_within_pseudo_class() const;
-    static void set_marks_on_focus_within_chain(Document const&, bool);
-    bool is_marked_on_focus_within_chain() const { return m_is_marked_on_focus_within_chain; }
 
     void schedule_list_item_renumber_for_list_owner();
     bool list_item_renumber_affects_rendered_content() const;
@@ -825,13 +801,6 @@ public:
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#implicitly-potentially-render-blocking
     virtual bool is_implicitly_potentially_render_blocking() const { return false; }
 
-    GC::Ptr<HTML::CustomElementRegistry> custom_element_registry() const;
-    void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
-
-    // https://dom.spec.whatwg.org/#element-keep-custom-element-registry-null
-    bool keep_custom_element_registry_null() const;
-    void set_keep_custom_element_registry_null(bool);
-
     virtual void initialize_element() { }
 
     void prepare_for_style_computation(Badge<CSS::StyleComputer>) { prepare_for_style_computation(); }
@@ -854,7 +823,7 @@ protected:
     virtual bool is_presentational_hint(Utf16FlyString const&) const { return false; }
     virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const { }
     // Which principal box an element of a class whose box kind is in C++ asks for, before its computed style has a
-    // say, see Rust/src/dom/element_steps.rs, which CSS::box_kind_for_layout() asks.
+    // say, see Rust/src/dom/element_steps.rs, which Rust/src/css/style/element_facts.rs asks.
     virtual CSS::ElementBoxKind box_kind() const;
 
     explicit Element(VtableProbe);
@@ -865,6 +834,8 @@ protected:
 
     bool has_element_core_flag(u8 flag) const { return m_element_core.flags & flag; }
     void set_element_core_flag(u8 flag, bool value) { m_element_core.flags = static_cast<u8>(value ? (m_element_core.flags | flag) : (m_element_core.flags & ~flag)); }
+    bool has_element_state_flag(u8 flag) const { return m_element_core.state_flags & flag; }
+    void set_element_state_flag(u8 flag, bool value) { m_element_core.state_flags = static_cast<u8>(value ? (m_element_core.state_flags | flag) : (m_element_core.state_flags & ~flag)); }
 
     virtual void inserted() override;
     virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
@@ -955,8 +926,6 @@ private:
     friend struct RustElementObjectHooks;
     friend class RustDOMHooks;
 
-    bool m_is_being_activated : 1 { false };
-    bool m_is_marked_on_focus_within_chain : 1 { false };
     // Authoritative dependency marks left by this element's latest style computation.
     bool m_style_uses_attr_css_function : 1 { false };
     bool m_style_uses_if_css_function : 1 { false };
@@ -985,7 +954,8 @@ private:
     // NB: This is declared next to the flags above, so that they pack without padding.
     GC::Member<CSS::CSSStyleProperties> m_inline_style;
 
-    mutable Optional<Utf16String> m_lang_value;
+    // NB: libweb_rust caches the element's language here, see Rust/src/dom/language.rs.
+    Optional<Utf16String> m_lang_value;
 };
 
 inline GC::Ptr<Element> Node::parent_element()
@@ -1043,17 +1013,5 @@ bool call_with_code_units(Utf16View const& string)
 // https://dom.spec.whatwg.org/#valid-element-local-name
 // NB: libweb_rust runs the algorithm, see Rust/src/dom/qualified_name.rs.
 inline bool is_valid_element_local_name(Utf16View const& name) { return call_with_code_units<RustFFI::rust_dom_is_valid_element_local_name>(name); }
-
-enum class ValidateAndExtractError : u8 {
-    InvalidNamespacePrefix = RustFFI::VALIDATE_AND_EXTRACT_INVALID_NAMESPACE_PREFIX,
-    InvalidAttributeLocalName = RustFFI::VALIDATE_AND_EXTRACT_INVALID_ATTRIBUTE_LOCAL_NAME,
-    InvalidElementLocalName = RustFFI::VALIDATE_AND_EXTRACT_INVALID_ELEMENT_LOCAL_NAME,
-    PrefixWithNullNamespace = RustFFI::VALIDATE_AND_EXTRACT_PREFIX_WITH_NULL_NAMESPACE,
-    XMLPrefixWithNonXMLNamespace = RustFFI::VALIDATE_AND_EXTRACT_XML_PREFIX_WITH_NON_XML_NAMESPACE,
-    XMLNSPrefixWithNonXMLNSNamespace = RustFFI::VALIDATE_AND_EXTRACT_XMLNS_PREFIX_WITH_NON_XMLNS_NAMESPACE,
-    XMLNSNamespaceWithoutXMLNSPrefix = RustFFI::VALIDATE_AND_EXTRACT_XMLNS_NAMESPACE_WITHOUT_XMLNS_PREFIX,
-};
-
-GC::Ref<WebIDL::DOMException> validate_and_extract_error_to_dom_exception(ValidateAndExtractError);
 
 }

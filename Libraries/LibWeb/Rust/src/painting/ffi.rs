@@ -164,12 +164,6 @@ pub unsafe extern "C" fn document_host_set_paint_preparation_host(
     host.host_tables().paint_preparation_host.set(Some(callbacks));
 }
 
-/// Has the next preparation of the paint and hit testing properties of `host`'s document update its visual contexts.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_note_visual_contexts_need_update(host: &DocumentHost) {
-    host.paint_preparation().visual_contexts_need_update.set(true);
-}
-
 /// Whether the next preparation of the paint and hit testing properties of `host`'s document updates its visual
 /// contexts.
 #[unsafe(no_mangle)]
@@ -435,40 +429,6 @@ pub extern "C" fn render_state_visible_rect_in_containing_blocks(
             viewport_mapping.visible_rect_in_ancestor(rows, slot, rect.into(), NodeSlotId::INVALID, space, |clip| clip);
         visible.into()
     });
-}
-
-/// Whether a row has ever been given a style with `content-visibility: auto`, which is when a
-/// layout commit collects the boxes with it. The host knows without asking right after the round that committed it.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_may_have_auto_content_visibility(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-) -> bool {
-    if let Some(facts) = host.known_arena_facts() {
-        return facts.may_have_auto_content_visibility;
-    }
-    read_arena(host, read, (), |arena, ()| arena.may_have_auto_content_visibility())
-}
-
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_collect_boxes_with_auto_content_visibility(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    root: NodeSlotId,
-) {
-    let boxes = read_arena(host, read, root, |arena, root| {
-        let mut boxes = Vec::new();
-        crate::painting::content_visibility::for_each_box_with_auto_content_visibility(
-            &arena.paintable_rows(),
-            root,
-            |slot| boxes.push(slot),
-        );
-        boxes
-    });
-    *host.host_tables().boxes_with_auto_content_visibility.borrow_mut() = boxes;
 }
 
 /// Hands `push_box` the boxes with 'content-visibility: auto' that the last layout tree change collected.
@@ -1272,6 +1232,7 @@ pub extern "C" fn render_state_note_svg_paint_resources_changed(host: &DocumentH
     let enrolled = host.svg_paint_resources_may_be_enrolled();
     if enrolled {
         queue(host, PaintChange::SvgPaintResourcesChanged);
+        host.paint_preparation().visual_contexts_need_update.set(true);
     }
     enrolled
 }

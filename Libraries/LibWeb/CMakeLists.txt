@@ -3,7 +3,6 @@ include(libweb_generators)
 set(SOURCES
     Animations/Animatable.cpp
     Animations/AnimationEffect.cpp
-    Animations/NamedTimelines.cpp
     Animations/RecordHandles.cpp
     ARIA/ARIAMixin.cpp
     ARIA/AttributeNames.cpp
@@ -67,14 +66,11 @@ set(SOURCES
     CSS/HighlightRegistry.cpp
     CSS/Invalidation/AdoptedStyleSheetInvalidator.cpp
     CSS/Invalidation/AttributeInvalidator.cpp
-    CSS/Invalidation/CustomElementInvalidator.cpp
     CSS/Invalidation/EmbeddedContentInvalidator.cpp
     CSS/Invalidation/ElementStateInvalidator.cpp
     CSS/Invalidation/FormControlInvalidator.cpp
-    CSS/Invalidation/LanguageInvalidator.cpp
     CSS/Invalidation/LinkInvalidator.cpp
     CSS/Invalidation/MediaQueryInvalidator.cpp
-    CSS/Invalidation/PartInvalidator.cpp
     CSS/Invalidation/PseudoClassInvalidator.cpp
     CSS/Length.cpp
     CSS/MediaList.cpp
@@ -90,7 +86,6 @@ set(SOURCES
     CSS/Screen.cpp
     CSS/ScrollStateContainerQuery.cpp
     CSS/Selector.cpp
-    CSS/SelectorMatching.cpp
     CSS/Serialize.cpp
     CSS/Sizing.cpp
     CSS/DevToolsAppliedStyleRules.cpp
@@ -287,7 +282,6 @@ set(SOURCES
     HTML/HTMLObjectElement.cpp
     HTML/HTMLOptionsCollection.cpp
     HTML/HTMLOrSVGOrMathMLElement.cpp
-    HTML/HTMLOrSVGScriptElement.cpp
     HTML/HTMLScriptElement.cpp
     HTML/HTMLStyleElement.cpp
     HTML/HTMLTextAreaElement.cpp
@@ -340,9 +334,6 @@ set(SOURCES
     HTML/Scripting/Environments.cpp
     HTML/Scripting/FetchClient.cpp
     HTML/Scripting/Fetching.cpp
-    HTML/Scripting/ImportMap.cpp
-    HTML/Scripting/ImportMapParseResult.cpp
-    HTML/Scripting/ModuleMap.cpp
     HTML/Scripting/ModuleScript.cpp
     HTML/Scripting/Script.cpp
     HTML/Scripting/ScriptAbortHandle.cpp
@@ -413,6 +404,12 @@ set(SOURCES
     MathML/MathMLElement.cpp
     MathML/TagNames.cpp
     MediaCapabilitiesAPI/MediaCapabilities.cpp
+    MediaClient/AudioDecoder.cpp
+    MediaClient/Client.cpp
+    MediaClient/RemoteLiveSource.cpp
+    MediaClient/RemoteMediaStream.cpp
+    MediaClient/RemotePlaybackManager.cpp
+    MediaClient/StreamFormatTracker.cpp
     MediaCapture/CameraVideoSource.cpp
     MediaCapture/CanvasCaptureMediaStreamTrack.cpp
     MediaCapture/EncodedVideoSource.cpp
@@ -425,7 +422,6 @@ set(SOURCES
     MediaSession/ActiveMediaSessionTracker.cpp
     MediaSession/MediaSession.cpp
     MediaSourceExtensions/MediaSource.cpp
-    MediaSourceExtensions/SourceBuffer.cpp
     MixedContent/SettingsObject.cpp
     Namespace.cpp
     NavigationTiming/PerformanceNavigationTiming.cpp
@@ -473,40 +469,23 @@ set(SOURCES
     StorageAPI/StorageManager.cpp
     Streams/ReadableStream.cpp
     SVG/AttributeNames.cpp
-    SVG/AttributeParsing.cpp
-    SVG/Path.cpp
-    SVG/SMILTimeContainer.cpp
-    SVG/SVGAElement.cpp
-    SVG/SVGAngle.cpp
-    SVG/SVGAnimateElement.cpp
-    SVG/SVGAnimateMotionElement.cpp
-    SVG/SVGAnimationElement.cpp
     SVG/SVGDecodedImageData.cpp
     SVG/SVGElement.cpp
     SVG/SVGFEImageElement.cpp
-    SVG/SVGForeignObjectElement.cpp
     SVG/SVGGeometryElement.cpp
     SVG/SVGGraphicsElement.cpp
     SVG/SVGImageElement.cpp
     SVG/SVGLength.cpp
     SVG/SVGLengthValue.cpp
-    SVG/SVGMPathElement.cpp
     SVG/SVGPatternElement.cpp
     SVG/SVGResourceDocument.cpp
-    SVG/SVGScriptElement.cpp
-    SVG/SVGSetElement.cpp
     SVG/SVGStyleElement.cpp
     SVG/SVGSVGElement.cpp
-    SVG/SVGSymbolElement.cpp
     SVG/SVGTextContentElement.cpp
-    SVG/SVGTextElement.cpp
     SVG/SVGTextPositioningElement.cpp
-    SVG/SVGTitleElement.cpp
-    SVG/SVGTSpanElement.cpp
     SVG/SVGUseElement.cpp
     SVG/SVGViewElement.cpp
     SVG/TagNames.cpp
-    SVG/TimeEvent.cpp
     Translation/DocumentTranslator.cpp
     TrustedTypes/InjectionSink.cpp
     TrustedTypes/RequireTrustedTypesForDirective.cpp
@@ -536,6 +515,7 @@ set(SOURCES
     WebAudio/AudioWorkletNode.cpp
     WebAudio/AudioWorkletProcessor.cpp
     WebAudio/AudioContext.cpp
+    WebAudio/AudioServerConnection.cpp
     WebAudio/BaseAudioContext.cpp
     WebAudio/MediaStreamAudioDestinationNode.cpp
     WebAudio/MediaStreamAudioSourceNode.cpp
@@ -622,7 +602,7 @@ target_sources(LibWeb PRIVATE $<TARGET_OBJECTS:LibJSObjects>)
 target_compile_definitions(LibWeb PRIVATE LibJS_EXPORTS)
 target_link_libraries(LibWeb PUBLIC LibCompositing LibFetch LibWebCommon LibJSHeaders)
 
-target_link_libraries(LibWeb PRIVATE LibCore LibCrypto LibHTTP LibGfx LibIPC LibRegex LibSyntax LibTextCodec LibUnicode LibAudio LibCamera LibMedia LibMediaClient LibXML LibURL LibRequests LibGC LibImageDecoderClient LibThreading LibWebRTCClient)
+target_link_libraries(LibWeb PRIVATE LibCore LibCrypto LibHTTP LibGfx LibIPC LibRegex LibSyntax LibTextCodec LibUnicode LibAudio LibCamera LibMedia LibMediaCodecs LibXML LibURL LibRequests LibGC LibImageDecoderClient LibThreading LibWebRTCClient)
 
 # libweb_rust writes the prefix of a node, and the id of its class in the cell header, before C++ constructs the node
 # over them with a constructor that leaves them as they are (see DOM::RustMadePrefix and GC::Cell's
@@ -660,8 +640,6 @@ sync_rust_crate_ffi_headers(
         ValueParserRustFFI.h
         ComputedValuesRustFFI.h
         StyleEngineRustFFI.h
-        StyleEngineStateFactsGenerated.inc
-        SelectorStateFactsGenerated.inc
         Layout/TreeBuilderRustFFI.h
         Layout/LayoutRustFFI.h
         Compositor/RenderClockRustFFI.h
@@ -709,6 +687,7 @@ sync_rust_crate_ffi_headers(
         HTML/HTMLPreElement.h
         HTML/HTMLProgressElement.h
         HTML/HTMLQuoteElement.h
+        HTML/HTMLScriptElement.h
         HTML/HTMLSelectElement.h
         HTML/HTMLSelectedContentElement.h
         HTML/HTMLSlotElement.h
@@ -729,6 +708,9 @@ sync_rust_crate_ffi_headers(
         MathML/MathMLAnchorElement.h
         MathML/MathMLMiElement.h
         MathML/MathMLMspaceElement.h
+        SVG/SVGAElement.h
+        SVG/SVGAnimateElement.h
+        SVG/SVGAnimateMotionElement.h
         SVG/SVGDefsElement.h
         SVG/SVGCircleElement.h
         SVG/SVGClipPathElement.h
@@ -758,22 +740,38 @@ sync_rust_crate_ffi_headers(
         SVG/SVGFESpotLightElement.h
         SVG/SVGFETurbulenceElement.h
         SVG/SVGFilterElement.h
+        SVG/SVGForeignObjectElement.h
         SVG/SVGGElement.h
         SVG/SVGLinearGradientElement.h
         SVG/SVGLineElement.h
         SVG/SVGMarkerElement.h
         SVG/SVGMaskElement.h
         SVG/SVGMetadataElement.h
+        SVG/SVGMPathElement.h
         SVG/SVGPathElement.h
         SVG/SVGPolygonElement.h
         SVG/SVGPolylineElement.h
         SVG/SVGRadialGradientElement.h
         SVG/SVGRectElement.h
+        SVG/SVGScriptElement.h
+        SVG/SVGSetElement.h
         SVG/SVGStopElement.h
         SVG/SVGSwitchElement.h
+        SVG/SVGSymbolElement.h
+        SVG/SVGTSpanElement.h
+        SVG/SVGTextElement.h
         SVG/SVGTextPathElement.h
+        SVG/SVGTitleElement.h
 )
 add_dependencies(LibWeb libweb_rust-ffi-headers)
+# The header of the media client's C ABI, which the build script of libmediaclient_rust, in the archive, writes.
+sync_rust_crate_ffi_headers(
+    CRATE_NAME libmediaclient_rust
+    PRODUCED_BY libweb_bindings_rust
+    FFI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
+    FFI_HEADERS MediaClient/RustFFI.h
+)
+add_dependencies(LibWeb libmediaclient_rust-ffi-headers)
 target_link_libraries(libweb_bindings_rust INTERFACE LibGfx LibGC LibUnicode)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(libweb_bindings_rust INTERFACE $<LINK_ONLY:harfbuzz>)
@@ -809,8 +807,6 @@ if(NOT BUILD_SHARED_LIBS)
     set_property(SOURCE Layout/LayoutRustBridge.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Layout/UpdateLayout.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Painting/PaintingRustBridge.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
-    set_property(SOURCE SVG/AttributeParsing.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
-    set_property(SOURCE SVG/Path.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
 endif()
 
 if (HAS_FONTCONFIG)

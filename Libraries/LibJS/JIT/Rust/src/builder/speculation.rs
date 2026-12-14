@@ -237,6 +237,16 @@ impl Operation {
 }
 
 impl<'a> GraphBuilder<'a, '_> {
+    /// A short-circuiting builtin like Array.prototype.every may have returned from the first
+    /// iteration on every call so far. Still build the loop counter update with int32 checks.
+    pub(super) fn is_builtin_counter_update(&self, instruction: &Instruction) -> bool {
+        self.function.executable.builtin
+            && matches!(
+                instruction,
+                Instruction::Increment { .. } | Instruction::Decrement { .. }
+            )
+    }
+
     /// The arithmetic feedback of the instruction being built.
     fn arith_feedback(&self, instruction: &Instruction) -> Option<u8> {
         let slot = instruction.feedback_slots().arith?;
@@ -268,7 +278,7 @@ impl<'a> GraphBuilder<'a, '_> {
             if let Some(flow) = self.try_build_typeof_comparison(comparison, lhs, rhs, outcome)? {
                 return Ok(flow);
             }
-            if let Some(flow) = self.try_build_identity_equality(instruction, comparison, lhs, rhs, outcome)? {
+            if let Some(flow) = self.try_build_equality_without_slow_path(instruction, comparison, lhs, rhs, outcome)? {
                 return Ok(flow);
             }
         }
@@ -524,7 +534,9 @@ impl<'a> GraphBuilder<'a, '_> {
     /// Whether the instruction being built may speculate that its operands
     /// are int32 values, and its result too if `can_overflow`.
     fn may_speculate_int32(&self, instruction: &Instruction, can_overflow: bool) -> bool {
-        self.arith_feedback(instruction) == Some(arith_feedback::INT32)
+        let feedback = self.arith_feedback(instruction);
+        (feedback == Some(arith_feedback::INT32)
+            || (feedback == Some(0) && self.is_builtin_counter_update(instruction)))
             && self.may_speculate(ExitKind::NotInt32)
             && (!can_overflow || self.may_speculate(ExitKind::Overflow))
     }
@@ -658,15 +670,11 @@ impl<'a> GraphBuilder<'a, '_> {
         self.int32_binary(op.binary_op(), value, one)
     }
 
-    // Comparisons that need no paths.
+    // Comparisons that need no bytecode slow path.
 
-    /// Builds loose equality whose feedback only saw pairs of objects, or
-    /// strict equality where one operand is a constant compared by identity,
-    /// or whose feedback only ever saw operands that are no
-    /// numbers, strings or bigints (on at least one side) as a check of
-    /// that, as a comparison of the operands' bits. Returns `None`, having
-    /// built nothing, otherwise.
-    fn try_build_identity_equality(
+    /// Builds comparisons by identity, or strict equality with a constant string.
+    /// Returns `None` if the comparison needs the general paths.
+    fn try_build_equality_without_slow_path(
         &mut self,
         instruction: &Instruction,
         comparison: Comparison,
@@ -701,6 +709,22 @@ impl<'a> GraphBuilder<'a, '_> {
                 .constant_value(*value)
                 .is_some_and(value::is_identity_comparable)
         });
+        // A non-string is never strictly equal to a string. In particular, a switch on string
+        // literals needs no generic comparison path for every case.
+        if !constant_compares_by_identity
+            && (self.is_constant_string(lhs) || self.is_constant_string(rhs))
+            && (self.runtime.helper_calls.0)(crate::snapshot::Intrinsic::ObjectIs) != 0
+        {
+            let (string, other) = if self.is_constant_string(lhs) {
+                (lhs, rhs)
+            } else {
+                (rhs, lhs)
+            };
+            let result = self.emit(Op::StringEqualsValue, &[string, other], Some(Repr::Tagged));
+            let truth = self.constant(value::TRUE);
+            let result = self.emit(Op::TaggedEquals { equal }, &[result, truth], Some(Repr::Bool));
+            return self.finish_comparison(result, outcome).map(Some);
+        }
         let lhs = if constant_compares_by_identity {
             lhs
         } else {
@@ -714,6 +738,27 @@ impl<'a> GraphBuilder<'a, '_> {
         };
         let result = self.emit(Op::TaggedEquals { equal }, &[lhs, rhs], Some(Repr::Bool));
         self.finish_comparison(result, outcome).map(Some)
+    }
+
+    /// The tagged result of comparing two strings. Comparing their contents cannot run JavaScript.
+    /// SameValue agrees with both loose and strict equality here and needs no interpreter frame.
+    fn finish_string_comparison(&mut self, result: NodeId, lhs: NodeId, rhs: NodeId) -> NodeId {
+        let intrinsic = crate::snapshot::Intrinsic::ObjectIs;
+        let empty = self.constant(value::EMPTY);
+        let (known, compare) =
+            self.branch_with_cold_side(BranchCondition::TaggedEquals { equal: true }, &[result, empty], false);
+        self.block = compare;
+        let receiver = self.constant(value::UNDEFINED);
+        let same = self.emit(Op::CallIntrinsic { intrinsic }, &[receiver, lhs, rhs], Some(Repr::Bool));
+        let same = self.emit(Op::BoxBool, &[same], Some(Repr::Tagged));
+        self.join_blocks(&[known, compare]);
+        self.add_phi(&[result, same])
+    }
+
+    fn is_constant_string(&self, id: NodeId) -> bool {
+        self.graph
+            .constant_value(id)
+            .is_some_and(|bits| value::tag(bits) == value::STRING_TAG)
     }
 
     /// `typeof x === "kind"`, its negation and its loose forms, and their
@@ -865,7 +910,7 @@ impl<'a> GraphBuilder<'a, '_> {
 
     /// Whether `values` may all be numbers: they are no constants of other
     /// kinds.
-    fn may_be_number(&self, values: &[NodeId]) -> bool {
+    pub(super) fn may_be_number(&self, values: &[NodeId]) -> bool {
         values
             .iter()
             .all(|value| self.may_be_int32(&[*value]) || self.double_constant_of(*value).is_some())
@@ -952,12 +997,12 @@ impl<'a> GraphBuilder<'a, '_> {
         )
     }
 
-    /// Makes the cold edges of a bitwise operation with `feedback` exit
+    /// Makes the cold edges of an operation with `feedback` exit
     /// instead of running its slow path, if the feedback saw nothing but
     /// numbers and booleans: the slow path then only handles operands that
     /// never came, and running it would make the code after the operation
     /// forget what it knew (see `exit_instead_of_slow_path()`).
-    fn exit_for_rare_bitwise_operands(&mut self, paths: &mut SlowPaths<'a>, feedback: u8) {
+    fn exit_for_rare_numeric_operands(&mut self, paths: &mut SlowPaths<'a>, feedback: u8) {
         if feedback & (arith_feedback::STRING | arith_feedback::BIG_INT | arith_feedback::OTHER) == 0 {
             self.exit_instead_of_slow_path(paths);
         }
@@ -1006,7 +1051,13 @@ impl<'a> GraphBuilder<'a, '_> {
     ) -> Result<Option<SlowPaths<'a>>, CompileFailure> {
         let int32_results =
             self.may_speculate_int32_results(feedback) && op != BinaryOp::Div && self.may_be_int32(&[lhs, rhs]);
-        if op.is_bitwise() {
+        // Comparators often subtract two predicates. For booleans and int32s,
+        // ToNumber and ToInt32 agree, so we can share the bitwise operand checks.
+        // Keep the overflow check in case int32 operands arrive later.
+        let boolean_arithmetic = matches!(op, BinaryOp::Add | BinaryOp::Sub)
+            && feedback == arith_feedback::BOOLEAN
+            && self.may_speculate(ExitKind::Overflow);
+        if op.is_bitwise() || boolean_arithmetic {
             // NB: ToInt32 of a boolean is 0 or 1, like `(a < b) & (c < d)`
             //     of compiled asm.js code reads it.
             let known_int32 = [lhs, rhs]
@@ -1022,9 +1073,11 @@ impl<'a> GraphBuilder<'a, '_> {
                 return Ok(None);
             }
             let (lhs, rhs) = (self.boolean_as_int32(lhs), self.boolean_as_int32(rhs));
-            let doubles = feedback & arith_feedback::DOUBLE != 0 || !self.may_be_int32(&[lhs, rhs]);
+            // Only bitwise operations may truncate a double.
+            let doubles =
+                op.is_bitwise() && (feedback & arith_feedback::DOUBLE != 0 || !self.may_be_int32(&[lhs, rhs]));
             let mut paths = self.start_slow_paths(Some(Repr::Tagged))?;
-            self.exit_for_rare_bitwise_operands(&mut paths, feedback);
+            self.exit_for_rare_numeric_operands(&mut paths, feedback);
             let lhs = self.int32_of_operand_on_path(&mut paths, lhs, doubles, booleans);
             let rhs = self.int32_of_operand_on_path(&mut paths, rhs, doubles, booleans);
             let result = if op == BinaryOp::UnsignedRightShift && !int32_results {
@@ -1090,17 +1143,12 @@ impl<'a> GraphBuilder<'a, '_> {
         let (lhs, rhs) = (self.tagged(lhs), self.tagged(rhs));
         // A constant string fixes which operand may need conversion. Avoid building a
         // second case when that conversion misses the integer string cache.
-        let is_string = |id| {
-            self.graph
-                .constant_value(id)
-                .is_some_and(|bits| value::tag(bits) == value::STRING_TAG)
-        };
-        if is_string(rhs) {
+        if self.is_constant_string(rhs) {
             let other = self.string_on_path(paths, lhs, integers);
             self.finish_concatenation(paths, other, rhs);
             return;
         }
-        let try_integer_lhs = integers && !is_string(lhs);
+        let try_integer_lhs = integers && !self.is_constant_string(lhs);
         let string = self.branch_to_next_case(paths, BranchCondition::String, &[lhs], true);
         let other = self.string_on_path(paths, rhs, integers);
         self.finish_concatenation(paths, string, other);
@@ -1197,7 +1245,7 @@ impl<'a> GraphBuilder<'a, '_> {
         }
         let mut paths = self.start_slow_paths(Some(Repr::Tagged))?;
         if matches!(op, UnaryOp::BitwiseNot | UnaryOp::ToInt32) {
-            self.exit_for_rare_bitwise_operands(&mut paths, feedback);
+            self.exit_for_rare_numeric_operands(&mut paths, feedback);
         }
         match op {
             UnaryOp::Plus => {
@@ -1386,6 +1434,29 @@ impl<'a> GraphBuilder<'a, '_> {
             self.end_hot_path(&mut paths, &[result]);
             started = true;
         }
+        // A relational comparison with an integer converts null to zero and
+        // undefined to NaN. Only null can give a true result on this path.
+        if equality.is_none() && feedback & arith_feedback::OTHER != 0 && int32s {
+            let integer = |id| self.graph.int32_constant(id).or_else(|| self.int32_constant_of(id));
+            let nullish = match (integer(lhs), integer(rhs)) {
+                (Some(n), None) => Some((rhs, comparison.compare_int32(n, 0))),
+                (None, Some(n)) => Some((lhs, comparison.compare_int32(0, n))),
+                _ => None,
+            };
+            if let Some((other, null_matches)) = nullish
+                && self.start_next_case(&mut paths)
+            {
+                let other = self.tagged(other);
+                self.branch_to_next_case(&mut paths, BranchCondition::Nullish, &[other], true);
+                let result = if null_matches {
+                    let null = self.constant(value::NULL);
+                    self.emit(Op::TaggedEquals { equal: true }, &[other, null], Some(Repr::Bool))
+                } else {
+                    self.typed_constant(0, Repr::Bool)
+                };
+                self.end_hot_path(&mut paths, &[result]);
+            }
+        }
         if let Some(equal) = equality
             && strings
             && (!started || self.start_next_case(&mut paths))
@@ -1394,7 +1465,11 @@ impl<'a> GraphBuilder<'a, '_> {
             let lhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[lhs], true);
             let rhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[rhs], true);
             let result = self.emit(Op::StringsEqual, &[lhs, rhs], Some(Repr::Tagged));
-            let result = self.branch_if_empty(&mut paths, result);
+            let result = if (self.runtime.helper_calls.0)(crate::snapshot::Intrinsic::ObjectIs) != 0 {
+                self.finish_string_comparison(result, lhs, rhs)
+            } else {
+                self.branch_if_empty(&mut paths, result)
+            };
             let truth = self.constant(value::TRUE);
             let result = self.emit(Op::TaggedEquals { equal }, &[result, truth], Some(Repr::Bool));
             self.end_hot_path(&mut paths, &[result]);

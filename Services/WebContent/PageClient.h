@@ -288,11 +288,11 @@ private:
     virtual void page_did_leave_tooltip_area() override;
     virtual void page_did_click_link(Web::HTML::PreparedNavigationDescriptor, ByteString const& target, unsigned modifiers) override;
     virtual void page_did_middle_click_link(Web::HTML::PreparedNavigationDescriptor, ByteString const& target, unsigned modifiers) override;
-    virtual void page_did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint, Web::ContextMenuForInputEventsTarget, Optional<Utf16String> misspelled_word, GC::Ptr<Web::DOM::Range> selected_text_range) override;
+    virtual void page_did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint, Web::ContextMenuForInputEventsTarget, Optional<Utf16String> misspelled_word, GC::Ptr<Web::DOM::Range> selected_text_range) override;
     virtual void page_did_request_spelling_menu_action_for_testing(Web::SpellingMenuActionForTesting, u32 guess_index) override;
-    virtual void page_did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint, Web::HTML::PreparedNavigationDescriptor, ByteString const& target, unsigned modifiers, GC::Ptr<Web::DOM::Range> selected_text_range) override;
-    virtual void page_did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint, Web::HTML::PreparedNavigationDescriptor, ByteString const& target, unsigned modifiers, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type) override;
-    virtual void page_did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint, ByteString const& target, unsigned modifiers, Web::Page::MediaContextMenu const&, Optional<Web::HTML::PreparedNavigationDescriptor>) override;
+    virtual void page_did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint, Web::HTML::PreparedNavigationDescriptor, ByteString const& target, unsigned modifiers, GC::Ptr<Web::DOM::Range> selected_text_range) override;
+    virtual void page_did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint, Web::HTML::PreparedNavigationDescriptor, ByteString const& target, unsigned modifiers, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type) override;
+    virtual void page_did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint, ByteString const& target, unsigned modifiers, Web::Page::MediaContextMenu const&, Optional<Web::HTML::PreparedNavigationDescriptor>) override;
     virtual void page_did_change_active_document_in_top_level_browsing_context(Web::DOM::Document&) override;
     virtual void page_did_change_active_document_in_child_navigable(Web::DOM::Document&) override;
     virtual void page_did_finish_loading(Web::HTML::CrossProcessId, Web::HTML::CrossProcessId) override;
@@ -371,7 +371,7 @@ private:
     virtual bool page_did_request_record_reported_session_history_for_testing() override;
     virtual String page_did_request_reported_session_history_for_testing() override;
     virtual void request_file(Web::FileRequest) override;
-    virtual void request_extension_resource(URL::URL const&, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> const& url_that_redirected, ExtensionResourceCallback) override;
+    virtual void request_extension_resource(URL::URL const&, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, ExtensionResourceCallback) override;
     virtual void page_did_send_extension_api_request(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 request_id, String namespace_name, String function_name, String arguments_json) override;
     virtual void page_did_reply_to_extension_event(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error) override;
     virtual Web::FileSystem::Response page_did_request_file_system_operation(Web::HTML::EnvironmentSettingsObject const&, Web::FileSystem::Request const&) override;
@@ -384,7 +384,7 @@ private:
     virtual void page_did_request_file_picker(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles) override;
     virtual void page_did_show_validation_message(Web::HTML::CrossProcessId, Web::CSSPixelPoint, Utf16String) override;
     virtual void page_did_close_select_dropdown() override;
-    virtual void page_did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Vector<Web::HTML::SelectItem> items) override;
+    virtual void page_did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Web::CSSPixels item_font_size, Vector<Web::HTML::SelectItem> items) override;
     virtual void page_did_request_geolocation_position(u64 request_id, Web::HTML::CrossProcessId requesting_document_id) override;
     virtual void page_did_cancel_geolocation_position_request(u64 request_id) override;
     virtual void page_did_cancel_screenshot(Compositing::ScreenshotRequestId) override;
@@ -433,6 +433,8 @@ private:
     virtual void page_did_insert_clipboard_item(Web::Clipboard::SystemClipboardItem const&, StringView presentation_style, Optional<Web::HTML::CrossProcessId> writing_document_id) override;
     virtual void page_did_request_clipboard_entries_for_paste(u64 request_id) override;
     virtual void page_did_request_clipboard_entries(u64 request_id, Web::HTML::CrossProcessId reading_document_id) override;
+    virtual void page_did_request_copy_selection_for_testing() override;
+    virtual void page_did_request_cut_selection_for_testing() override;
     virtual void page_did_request_paste_from_clipboard_for_testing() override;
     virtual void page_did_set_disk_cache_enabled_for_navigations_for_testing(bool) override;
     virtual void page_did_set_site_compatibility_data_for_testing(JsonValue const&) override;
@@ -445,9 +447,9 @@ private:
     virtual void page_did_complete_paste_action() override;
     virtual void page_did_change_input_method_context() override;
     virtual void page_did_update_primary_selection(Utf16String const&) override;
-    virtual NonnullRefPtr<Media::AudioOutputFactory> create_audio_output_factory() override;
-    virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager(Media::PlaybackMode) override;
-    virtual void rebind_media_playback_manager(MediaClient::RemotePlaybackManager&) override;
+    virtual Audio::PlaybackGroupId audio_context_playback_group() override;
+    virtual MediaClient::OwnedRemotePlaybackManager create_media_playback_manager(MediaClient::PlaybackMode) override;
+    virtual void rebind_media_playback_manager(MediaClient::RemotePlaybackManager const&) override;
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Camera::CaptureStream>>> create_camera_capture_stream(StringView device_id, Camera::StreamRequest, Function<void(Camera::Frame const&)>) override;
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Audio::RecordStream>>> create_audio_record_stream(StringView device_id, Function<void(ReadonlyBytes, Audio::SampleSpecification const&, MonotonicTime captured_at)>) override;
     virtual void page_did_change_media_session_state(Optional<Web::MediaSession::MediaSessionState> const&) override;

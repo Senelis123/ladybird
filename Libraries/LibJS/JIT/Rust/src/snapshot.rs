@@ -19,7 +19,7 @@
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut, Index, IndexMut};
 
-use ak::{Column, RowBlock, Zone};
+use ak::{Column, RowBlock};
 
 use crate::ir::Float64Function;
 use crate::ir::Locations;
@@ -124,7 +124,7 @@ pub struct ExecutableSnapshot {
     /// are mutable in every environment of their scope, so that the stores
     /// need not check that.
     pub mutable_bindings: List<EnvironmentCoordinate>,
-    /// Whether `function` is a builtin written in JavaScript. Its frames are
+    /// Whether this executable runs a builtin written in JavaScript. Its frames are
     /// set up like those of other builtins: with the environments of their
     /// caller's frame, and without a script or module.
     pub builtin: bool,
@@ -431,6 +431,8 @@ pub mod keyed_feedback_bits {
     pub const OTHER_ELEMENTS: u32 = 1 << 7;
     pub const OUT_OF_BOUNDS: u32 = 1 << 8;
     pub const TYPED_ARRAY_SHIFT: u32 = 9;
+    /// Runtime kind IDs can have gaps between the kinds supported by the JIT.
+    pub const TYPED_ARRAY_MASK: u32 = MAGICAL_LENGTH - (1 << TYPED_ARRAY_SHIFT);
     /// GetLength receivers with the array's magical length property.
     pub const MAGICAL_LENGTH: u32 = 1 << 24;
 }
@@ -474,6 +476,12 @@ impl ExecutableSnapshot {
             + u64::from(self.layout.number_of_constants)
             + u64::from(passed_argument_count.max(formal_parameter_count));
         u64::from(execution_context_size) + 8 * slots
+    }
+
+    /// An inlined builtin takes its callback feedback and exit sites from the caller.
+    /// A separately compiled builtin has its own feedback and exit sites.
+    pub fn is_inlined_builtin(&self) -> bool {
+        self.builtin && self.function.is_some()
     }
 
     /// Whether this is a function that is not strict (and no builtin).
@@ -916,6 +924,12 @@ pub enum Intrinsic {
     ArrayPrototypeSlice,
     /// `Array.prototype.splice`.
     ArrayPrototypeSplice,
+    /// `Object.is`.
+    ObjectIs,
+    /// `Object.keys`.
+    ObjectKeys,
+    /// `Object.keys` when only the length of the result is needed.
+    ObjectKeysLength,
     /// `Object.prototype.hasOwnProperty`.
     ObjectPrototypeHasOwnProperty,
     /// `String.fromCharCode`.
@@ -926,6 +940,12 @@ pub enum Intrinsic {
     ArrayConstructor,
     /// `Object`, the constructor, called as a function.
     ObjectConstructor,
+    /// `Number`, the constructor, called as a function.
+    NumberConstructor,
+    /// `isNaN`.
+    GlobalIsNaN,
+    /// `Number.isNaN`.
+    NumberIsNaN,
     /// `Boolean`, the constructor, called as a function.
     BooleanConstructor,
     /// The getter of `%TypedArray%.prototype.length`.
@@ -962,6 +982,8 @@ pub enum Intrinsic {
     StringPrototypeTrimEnd,
     /// `RegExp.prototype.exec`.
     RegExpPrototypeExec,
+    /// `RegExp.prototype.test`.
+    RegExpPrototypeTest,
     /// `Map.prototype.get`.
     MapPrototypeGet,
     /// `Map.prototype.has`.
@@ -1072,6 +1094,31 @@ impl Intrinsic {
         const START: HelperOperand = Int32 { absent: Some(0) };
         const END: HelperOperand = Int32 { absent: Some(i32::MAX) };
         match self {
+            Intrinsic::ObjectKeys | Intrinsic::ObjectKeysLength => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value],
+                result: if self == Intrinsic::ObjectKeysLength {
+                    HelperResult::Int32
+                } else {
+                    HelperResult::Value
+                },
+                reads: Locations::SHAPES.union(Locations::ELEMENTS_AND_COUNTS),
+                writes: Locations::NONE,
+            }),
+            Intrinsic::NumberConstructor => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value],
+                result: HelperResult::Value,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::ObjectIs => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value, HelperOperand::Value],
+                result: HelperResult::Bool,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
             Intrinsic::StringPrototypeIndexOf => call(&[String, START], HelperResult::Int32),
             Intrinsic::StringPrototypeLastIndexOf => call(&[String, END], HelperResult::Int32),
             Intrinsic::StringPrototypeIncludes | Intrinsic::StringPrototypeStartsWith => {
@@ -1087,7 +1134,7 @@ impl Intrinsic {
             | Intrinsic::StringPrototypeTrimStart
             | Intrinsic::StringPrototypeTrimEnd => call(&[], HelperResult::String),
             // NB: RegExpBuiltinExec reads and writes lastIndex.
-            Intrinsic::RegExpPrototypeExec => Some(HelperCall {
+            Intrinsic::RegExpPrototypeExec | Intrinsic::RegExpPrototypeTest => Some(HelperCall {
                 receiver: HelperOperand::Value,
                 arguments: &[String],
                 result: HelperResult::Value,
@@ -1402,6 +1449,11 @@ pub struct DynamicCallLayout {
     pub executable_registers_and_locals_and_constants_count: u32,
     /// `Shape::realm` (pointer).
     pub shape_realm: u32,
+    /// The exact class and fields of bound functions, or 0 without bound call support.
+    pub bound_function_class: u64,
+    pub bound_function_target: u32,
+    pub bound_function_this: u32,
+    pub bound_function_argument_count: u32,
     /// `Object::Flag::IsRawNativeFunction`, or 0 if JIT code makes no
     /// dynamic calls of raw native functions.
     pub object_flag_is_raw_native_function: u16,
@@ -1595,6 +1647,8 @@ pub struct RopeAllocationInfo {
     pub rhs_offset: u32,
     pub length_offset: u32,
     pub min_length: u32,
+    /// The most code units a string can have.
+    pub max_length: u32,
     pub slow_path: u64,
 }
 
@@ -1874,10 +1928,6 @@ pub trait Row: Copy + Send + Sync + 'static {
 /// How many bytes of rows a list that is written row by row holds at most.
 const MAX_OPEN_LIST_BYTES: usize = 16 * 1024 * 1024;
 
-/// The most bytes that the scratch zone of a capture gives out. It is address space, which costs nothing before it
-/// is used.
-const MAX_CAPTURE_SCRATCH_BYTES: usize = 1 << 30;
-
 macro_rules! rows {
     ($($name:ident: $row:ty,)*) => {
         #[allow(non_camel_case_types)]
@@ -1898,9 +1948,6 @@ macro_rules! rows {
             $($name: Column<$row>,)*
             /// Whether a list of each type is being written.
             open: [bool; ROW_TYPE_COUNT],
-            /// Where a step of a capture keeps data that only it reads, like the array of the instruction that a
-            /// walk over bytecode is at. It holds nothing from one step to the next.
-            scratch: Zone,
         }
 
         impl OpenLists {
@@ -1908,7 +1955,6 @@ macro_rules! rows {
                 Self {
                     $($name: Column::new(MAX_OPEN_LIST_BYTES / size_of::<$row>(), c"JIT snapshot open lists"),)*
                     open: [false; ROW_TYPE_COUNT],
-                    scratch: Zone::new(MAX_CAPTURE_SCRATCH_BYTES, c"JIT snapshot scratch"),
                 }
             }
 
@@ -1916,7 +1962,6 @@ macro_rules! rows {
             fn reset(&mut self) {
                 $(self.$name.clear();)*
                 self.open = [false; ROW_TYPE_COUNT];
-                self.scratch.reset();
             }
         }
 
@@ -2083,12 +2128,6 @@ impl<'a> SnapshotWriter<'a> {
     /// The memory for lists that are written row by row, for the next capture. The snapshot keeps what was written.
     pub fn finish(self) -> OpenLists {
         self.lists
-    }
-
-    /// A zone for data that one step of the capture reads and then drops (see `Zone::scope()`). Its memory serves
-    /// capture after capture, like that of the lists that are written row by row.
-    pub fn scratch(&mut self) -> &mut Zone {
-        &mut self.lists.scratch
     }
 
     /// Starts a list, which gets the rows that `push()` adds until `end()`. Only one list of a type of row can be
@@ -2448,8 +2487,8 @@ pub struct RuntimeLayout {
     pub property_iterator_property_value_count: u32,
     /// `ObjectPropertyIteratorCacheData::property_offsets`, the pointer to the first `u32`, or null.
     pub property_iterator_property_offsets: u32,
-    /// `ObjectPropertyIteratorFastPath::None`.
-    pub property_iterator_fast_path_none: u8,
+    /// `ObjectPropertyIteratorFastPath::PlainNamed`.
+    pub property_iterator_fast_path_plain_named: u8,
     /// `ObjectPropertyIteratorFastPath::PackedIndexed`.
     pub property_iterator_fast_path_packed_indexed: u8,
     /// Masks the tag bits off `PropertyLookupCache::data`, leaving the pointer to its most recently used entry.

@@ -25,8 +25,6 @@ struct ExtensionRegistry;
 
 namespace WebView {
 
-// What the user is asked before an extension is installed from a file. The text comes from the package, made fit to
-// show in the browser's UI.
 // A group of what an extension may do, with its heading, in plain words that the UI shows as plain text.
 struct ExtensionPermissionGroup {
     String heading;
@@ -129,11 +127,16 @@ public:
     void unload(Extension&);
     // Notes that the extension was told that it was installed or updated, so that it is not told again as it next loads.
     void did_deliver_install_event(Extension const&);
+    // Holds the requests that the blocking webRequest listeners of the extension's background page in its last session
+    // match, as other browsers do at start, until Extension::clear_primed_web_request_listeners().
+    void prime_web_request_listeners(Extension&);
+    // Keeps the blocking webRequest listeners of the document, the background page of the extension, for its next start.
+    void record_blocking_web_request_listeners(Extension const&, Web::HTML::CrossProcessId background_document);
     // Loads the extension with the ID, which was unloaded, again from where it last loaded, so that what changed in its
     // files applies.
     ErrorOr<NonnullRefPtr<Extension>, String> load_again(StringView id);
 
-    // The extensions that the user installed from files. See installed.rs.
+    // The warnings about the list of installed extensions, given once. See installed.rs.
     Vector<String> take_installed_warnings();
     // Gives the IDs of the installed extensions that load at the start. The browser that owns the profile first deletes
     // those that the user removed, and the packages of installs that were never answered.
@@ -154,6 +157,10 @@ public:
 
     Vector<NonnullRefPtr<Extension>> const& extensions() const { return m_extensions; }
     RefPtr<Extension> find_by_id(StringView id) const;
+
+    // The settings, as "namespace.name", whose controlling extension or value changed since the last call.
+    Vector<String> take_changed_settings();
+    static bool network_prediction_enabled();
     RefPtr<Extension> find_by_uuid(StringView uuid) const;
     // The extension whose files the URL names, if it is an extension URL of a loaded extension.
     RefPtr<Extension> extension_for_url(URL::URL const&) const;

@@ -583,11 +583,15 @@ pub extern "C" fn render_state_record_partial_relayout_escape(host: &DocumentHos
     queue(host, LayoutChange::RecordPartialRelayoutEscape);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_relayout_position_options_after_scroll(host: &DocumentHost) {
+    relayout_position_options_after_scroll(host);
+}
+
 /// Marks the boxes laid out with position options for relayout where the host scrolled a box since the last layout
 /// update. A scroll leaves layout up to date until then, or until a geometry read, as hit testing and painting clamp
 /// scroll offsets after the layout they read.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_relayout_position_options_after_scroll(host: &DocumentHost) {
+pub(super) fn relayout_position_options_after_scroll(host: &DocumentHost) {
     if !host.take_scrolled_since_layout_update()
         || host
             .known_arena_facts()
@@ -618,12 +622,24 @@ pub extern "C" fn render_state_style_node_changed(
     new: u32,
     generated_for: ak::Span<'_, u8>,
 ) {
-    let generated_for = SmallVec::from_slice(generated_for.as_slice());
-    let new = StyleNodeID::from_raw(new);
+    style_node_changed(
+        host,
+        StyleNodeID::from_raw(old),
+        StyleNodeID::from_raw(new),
+        generated_for.as_slice(),
+    );
+}
+
+pub(crate) fn style_node_changed(
+    host: &DocumentHost,
+    old: Option<StyleNodeID>,
+    new: Option<StyleNodeID>,
+    generated_for: &[u8],
+) {
     let change = LayoutChange::StyleNodeChanged {
-        old: StyleNodeID::from_raw(old),
+        old,
         new,
-        generated_for,
+        generated_for: SmallVec::from_slice(generated_for),
     };
     queue(host, change);
     if let Some(new) = new {
@@ -796,11 +812,6 @@ pub(crate) fn set_owned_image_natural_size(host: &DocumentHost, node: NodeSlotId
         natural_size: natural_size.into(),
     };
     queue(host, change);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_invalidate_searchable_text(host: &DocumentHost) {
-    queue(host, LayoutChange::InvalidateSearchableText);
 }
 
 #[unsafe(no_mangle)]

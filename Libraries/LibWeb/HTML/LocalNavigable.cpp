@@ -44,7 +44,6 @@
 #include <LibWeb/DOM/StaticRange.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/Internal/Algorithms.h>
 #include <LibWeb/Editing/TextReplacement.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
@@ -2831,7 +2830,7 @@ void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable> navigable, Use
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> serialized_data, HistoryHandlingBehavior history_handling)
+void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> serialized_data, HistoryHandlingBehavior history_handling, SameDocumentNavigationKind kind)
 {
     // 1. Let navigable be document's node navigable.
     auto navigable = document.navigable();
@@ -2910,7 +2909,7 @@ void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_
     // 14. Append the following session history synchronous navigation steps involving navigable to traversable:
     // 1. Finalize a same-document navigation given traversable, navigable, newEntry, entryToReplace,
     //    historyHandling, and "none".
-    navigable->page().history_executor().finalize_same_document_navigation(*navigable, new_entry, entry_to_replace, history_handling, UserNavigationInvolvement::None, move(previous_entry_persisted_state), SameDocumentNavigationKind::URLAndHistoryUpdate);
+    navigable->page().history_executor().finalize_same_document_navigation(*navigable, new_entry, entry_to_replace, history_handling, UserNavigationInvolvement::None, move(previous_entry_persisted_state), kind);
 
     // 2. Invoke WebDriver BiDi history updated with navigable.
     // NB: The browser process names the navigable and its URL, which is its active document's URL.
@@ -4615,22 +4614,14 @@ Utf16String LocalNavigable::selected_html_for_clipboard() const
     return Utf16String::adopt_raw(DOM::RustFFI::rust_editing_serialize_range_as_html_for_clipboard(range.ptr()));
 }
 
-Utf16String LocalNavigable::cut_selected_text() const
+void LocalNavigable::copy_selection()
 {
-    auto document = active_document();
-    if (!document)
-        return {};
+    (void)m_event_handler.perform_copy_action(EventHandler::ClipboardActionTrigger::User);
+}
 
-    auto* target = document->active_input_events_target();
-    if (!target)
-        return {};
-
-    auto text = selected_text();
-    if (text.is_empty())
-        return {};
-
-    target->handle_delete(UIEvents::InputTypes::deleteByCut);
-    return text;
+void LocalNavigable::cut_selection()
+{
+    (void)m_event_handler.perform_cut_action(EventHandler::ClipboardActionTrigger::User);
 }
 
 void LocalNavigable::select_all()

@@ -4,6 +4,7 @@
 #include <LibHTTP/Proxy.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibRequests/CertificateError.h>
+#include <LibURL/URL.h>
 #include <RequestServer/IsPrivate.h>
 #include <RequestServer/RequestType.h>
 #include <RequestServer/SiteBinding.h>
@@ -32,7 +33,14 @@ endpoint RequestServerControl
 
     // use_tls: enable DNS over TLS
     set_dns_server(ByteString host_or_address, u16 port, bool use_tls, bool validate_dnssec_locally) =|
+    // path: where the server takes queries over HTTPS (RFC 8484), such as "/dns-query".
+    set_dns_over_https_server(ByteString host_or_address, u16 port, ByteString path, bool validate_dnssec_locally) =|
     set_use_system_dns() =|
+    // Names within these domains are looked up with the system resolver instead of the configured DNS server.
+    set_dns_exceptions(Vector<ByteString> domains) =|
+    // Finds the preferred way to ask the DNS server at the host that works from here: TLS, then HTTPS, then UDP.
+    // port: 0 for each transport's default port.
+    detect_dns_server(u64 detection_id, ByteString host, u16 port) =|
 
     set_proxy_configuration(HTTP::ProxyConfiguration proxy_configuration) =|
 
@@ -60,5 +68,5 @@ endpoint RequestServerControl
     looked_up_known_hsts_host(int client_id, u64 lookup_id, bool is_known) =|
     stored_response_cookies_and_hsts_policy(int client_id, u64 request_id, u64 store_request_id) =|
     // The addresses that the system resolver found for a name, or nothing if the lookup failed.
-    resolved_host_with_system_resolver(u64 resolution_id, Optional<Vector<ByteString>> addresses) =|
+    resolved_host_with_system_resolver(u64 resolution_id, Optional<Vector<ByteString>> addresses, Optional<ByteString> canonical_name) =|
 }

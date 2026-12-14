@@ -14,7 +14,6 @@
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/PseudoClass.h>
-#include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/EditingHostManager.h>
@@ -61,6 +60,7 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Selection/Selection.h>
+#include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/WebIDL/DOMException.h>
@@ -206,16 +206,6 @@ bool HTMLElement::is_focusable() const
     };
     return (Base::is_focusable() || is_editing_host() || is_anchor_with_href() || is_summary_for_its_parent_details())
         && meets_focusable_area_rendering_requirements();
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#set-the-inner-text-steps
-// NB: libweb_rust runs the steps, see Rust/src/html/inner_text.rs.
-void HTMLElement::set_inner_text(Utf16View const& text)
-{
-    if (text.has_latin1_storage())
-        DOM::RustFFI::rust_html_set_the_inner_text_steps(this, text.latin1_span().data(), nullptr, text.length_in_code_units());
-    else
-        DOM::RustFFI::rust_html_set_the_inner_text_steps(this, nullptr, reinterpret_cast<u16 const*>(text.utf16_span().data()), text.length_in_code_units());
 }
 
 static bool is_table_row_box(Layout::Node const& node)
@@ -427,7 +417,7 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
     if (name == HTML::AttributeNames::contenteditable && old_value != value) {
         previous_read_write_states.emplace();
         for_each_in_inclusive_subtree_of_type<DOM::Element>([&](DOM::Element& element) {
-            previous_read_write_states->append({ element, SelectorMatching::element_matches_state(element, CSS::PseudoClass::ReadWrite) });
+            previous_read_write_states->append({ element, CSS::StyleEngineFFI::style_engine_element_matches_state(&element, CSS::StyleEngineFFI::FfiStateFact::ReadWrite) });
             return TraversalDecision::Continue;
         });
     }
@@ -442,7 +432,7 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
         recompute_editable_subtree_flags_and_repaint();
         if (previous_read_write_states.has_value()) {
             for (auto const& state : *previous_read_write_states)
-                CSS::Invalidation::invalidate_style_after_read_write_state_change(*state.element, state.value);
+                CSS::StyleEngineFFI::style_engine_record_element_state_moved(state.element.ptr(), CSS::StyleEngineFFI::FfiStateFact::ReadWrite, state.value);
         }
     } else if (name == HTML::AttributeNames::inert) {
         // https://html.spec.whatwg.org/multipage/interaction.html#the-inert-attribute
@@ -590,7 +580,7 @@ void HTMLElement::update_inertness(DOM::Node& root, HTMLElement const* blocking_
     GC::RootVector<PreviousReadWriteState> previous_read_write_states;
     root.for_each_shadow_including_inclusive_descendant([&](DOM::Node& node) {
         if (auto* element = as_if<DOM::Element>(node))
-            previous_read_write_states.append({ *element, SelectorMatching::element_matches_state(*element, CSS::PseudoClass::ReadWrite) });
+            previous_read_write_states.append({ *element, CSS::StyleEngineFFI::style_engine_element_matches_state(element, CSS::StyleEngineFFI::FfiStateFact::ReadWrite) });
         return TraversalDecision::Continue;
     });
 
@@ -628,7 +618,7 @@ void HTMLElement::update_inertness(DOM::Node& root, HTMLElement const* blocking_
         }
     }
     for (auto const& state : previous_read_write_states)
-        CSS::Invalidation::invalidate_style_after_read_write_state_change(*state.element, state.value);
+        CSS::StyleEngineFFI::style_engine_record_element_state_moved(state.element.ptr(), CSS::StyleEngineFFI::FfiStateFact::ReadWrite, state.value);
     root.document().page().keyboard_scroll_editability_changed(root.document());
 }
 
@@ -936,7 +926,7 @@ WebIDL::ExceptionOr<GC::Ref<ElementInternals>> HTMLElement::attach_internals()
 
     // 2. Let definition be the result of looking up a custom element definition given this's custom element registry,
     //    this's namespace, this's local name, and null.
-    auto definition = look_up_a_custom_element_definition(*this, {});
+    auto definition = look_up_a_custom_element_definition(*this);
 
     // 3. If definition is null, then throw an "NotSupportedError" DOMException.
     if (!definition)

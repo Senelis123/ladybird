@@ -20,6 +20,7 @@ use crate::parser::OuterResolutions;
 use crate::parser::ScriptData;
 use crate::parser::literals;
 use crate::parser::literals::EscapeMode;
+use crate::parser::literals::StringLiteralText;
 use crate::u32_from_usize;
 use crate::utf16::Utf16StringBuilder;
 use crate::utf16::Utf16View;
@@ -105,11 +106,36 @@ pub enum UnaryOp {
     Delete = 6,
 }
 
+impl UnaryOp {
+    pub(crate) fn from_token(token: u32) -> Self {
+        match token {
+            token if token == T::Not as u32 => Self::Not,
+            token if token == T::Tilde as u32 => Self::BitwiseNot,
+            token if token == T::Plus as u32 => Self::Plus,
+            token if token == T::Minus as u32 => Self::Minus,
+            token if token == T::KTypeof as u32 => Self::Typeof,
+            token if token == T::KVoid as u32 => Self::Void,
+            token if token == T::KDelete as u32 => Self::Delete,
+            _ => unreachable!("invalid unary operator token {token}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]
 pub enum UpdateOp {
     Increment = 0,
     Decrement = 1,
+}
+
+impl UpdateOp {
+    pub(crate) fn from_token(token: u32) -> Self {
+        match token {
+            token if token == T::Inc as u32 => Self::Increment,
+            token if token == T::Dec as u32 => Self::Decrement,
+            _ => unreachable!("invalid update operator token {token}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,6 +431,14 @@ impl SyntaxTree<'_> {
         self.script.names.text(name)
     }
 
+    /// The name with its `#`.
+    pub(crate) fn private_name_text(&self, name: Name) -> Utf16String {
+        let mut text = Utf16StringBuilder::new();
+        text.append_ascii("#");
+        text.append(self.name_text(name));
+        text.to_utf16_string()
+    }
+
     fn identifier(&self, name: Name, offset: u32, node: u32) -> Identifier<'_> {
         Identifier::new(self, name, offset, self.resolution(node))
     }
@@ -436,12 +470,7 @@ impl SyntaxTree<'_> {
     pub fn eval_referenced_private_names(&self) -> Vec<Utf16String> {
         self.eval_referenced_private_names
             .iter()
-            .map(|&name| {
-                let mut text = Utf16StringBuilder::new();
-                text.append_ascii("#");
-                text.append(self.name_text(name));
-                text.to_utf16_string()
-            })
+            .map(|&name| self.private_name_text(name))
             .collect()
     }
 
@@ -454,14 +483,29 @@ impl SyntaxTree<'_> {
         self.source_units(self.pos(node) + 1, self.a(node) - 1)
     }
 
-    fn string_value(&self, node: u32) -> Utf16String {
-        literals::process_escape_sequences_impl(self.string_units(node), EscapeMode::StringLiteral).value
+    pub(crate) fn string_literal_text(&self, node: u32) -> StringLiteralText<'_> {
+        literals::string_literal_text(self.string_units(node))
     }
 
-    fn is_proto_key(&self, key: u32) -> bool {
+    /// The text of a non-computed property key. An identifier here refers to no binding.
+    pub(crate) fn fixed_key_text(&self, key: u32) -> StringLiteralText<'_> {
         match self.tag(key) {
-            tag::IDENT => self.a(key) == N_PROTO,
-            tag::STR => literals::string_literal_text(self.string_units(key)).view() == "__proto__",
+            tag::IDENT | tag::IDENT_KEY => StringLiteralText::Source(self.name_text(Name(self.a(key)))),
+            tag::STR | tag::STR_KEY => self.string_literal_text(key),
+            tag::NUM | tag::NUM_KEY => StringLiteralText::Processed(crate::host::js_number_to_utf16(
+                literals::parse_numeric_value(self.source_units(self.pos(key), self.a(key))),
+            )),
+            tag::BIGINT => StringLiteralText::Processed(literals::bigint_property_key(
+                self.source_units(self.pos(key), self.a(key)),
+            )),
+            other => unreachable!("invalid property key tag {other}"),
+        }
+    }
+
+    pub(crate) fn is_proto_key(&self, key: u32) -> bool {
+        match self.tag(key) {
+            tag::IDENT | tag::IDENT_KEY => self.a(key) == N_PROTO,
+            tag::STR | tag::STR_KEY => self.string_literal_text(key).view() == "__proto__",
             _ => false,
         }
     }
@@ -540,7 +584,7 @@ impl SyntaxTree<'_> {
             }
         }
         ModuleRequest {
-            module_specifier: self.string_value(source),
+            module_specifier: self.string_literal_text(source).into_string(),
             attributes,
         }
     }
@@ -931,10 +975,7 @@ pub struct PrivateIdentifier<'a> {
 impl PrivateIdentifier<'_> {
     /// The name with its `#`.
     pub fn name(&self) -> Utf16String {
-        let mut text = Utf16StringBuilder::new();
-        text.append_ascii("#");
-        text.append(self.tree.name_text(self.name));
-        text.to_utf16_string()
+        self.tree.private_name_text(self.name)
     }
 
     pub fn range(&self) -> SourceRange {
@@ -1269,21 +1310,7 @@ pub struct PropertyKey<'a> {
 
 impl PropertyKey<'_> {
     pub fn text(&self) -> Utf16String {
-        let tree = self.tree;
-        let key = self.node;
-        match tree.tag(key) {
-            tag::IDENT => tree.name_text(Name(tree.a(key))).into(),
-            tag::STR => tree.string_value(key),
-            tag::NUM => crate::host::js_number_to_utf16(literals::parse_numeric_value(
-                tree.source_units(tree.pos(key), tree.a(key)),
-            )),
-            _ => {
-                let literal = tree.source_units(tree.pos(key), tree.a(key)).to_utf8();
-                let value = crate::bytecode::constant_fold::parse_bigint(literal.trim_end_matches('n'))
-                    .expect("the lexer only accepts valid BigInts");
-                Utf16String::from_utf8(&value.to_string())
-            }
-        }
+        self.tree.fixed_key_text(self.node).into_string()
     }
 
     pub fn range(&self) -> SourceRange {
@@ -2284,52 +2311,70 @@ pub enum ExpressionKind<'a> {
     Await(Expression<'a>),
 }
 
-pub(crate) const BINARY_OPERATORS: [Option<BinaryOp>; 25] = [
-    None,
-    None,
-    None,
-    Some(BinaryOp::BitwiseOr),
-    Some(BinaryOp::BitwiseXor),
-    Some(BinaryOp::BitwiseAnd),
-    Some(BinaryOp::LooselyEquals),
-    Some(BinaryOp::LooselyInequals),
-    Some(BinaryOp::StrictlyEquals),
-    Some(BinaryOp::StrictlyInequals),
-    Some(BinaryOp::LessThan),
-    Some(BinaryOp::GreaterThan),
-    Some(BinaryOp::LessThanEquals),
-    Some(BinaryOp::GreaterThanEquals),
-    Some(BinaryOp::LeftShift),
-    Some(BinaryOp::RightShift),
-    Some(BinaryOp::UnsignedRightShift),
-    Some(BinaryOp::Addition),
-    Some(BinaryOp::Subtraction),
-    Some(BinaryOp::Multiplication),
-    Some(BinaryOp::Division),
-    Some(BinaryOp::Modulo),
-    Some(BinaryOp::Exponentiation),
-    Some(BinaryOp::In),
-    Some(BinaryOp::InstanceOf),
-];
+#[derive(Clone, Copy)]
+pub(crate) enum BinaryOrLogical {
+    Binary(BinaryOp),
+    Logical(LogicalOp),
+}
 
-pub(crate) const ASSIGNMENT_OPERATORS: [AssignmentOp; 16] = [
-    AssignmentOp::Assignment,
-    AssignmentOp::AdditionAssignment,
-    AssignmentOp::SubtractionAssignment,
-    AssignmentOp::MultiplicationAssignment,
-    AssignmentOp::DivisionAssignment,
-    AssignmentOp::ModuloAssignment,
-    AssignmentOp::ExponentiationAssignment,
-    AssignmentOp::LeftShiftAssignment,
-    AssignmentOp::RightShiftAssignment,
-    AssignmentOp::UnsignedRightShiftAssignment,
-    AssignmentOp::BitwiseAndAssignment,
-    AssignmentOp::BitwiseOrAssignment,
-    AssignmentOp::BitwiseXorAssignment,
-    AssignmentOp::AndAssignment,
-    AssignmentOp::OrAssignment,
-    AssignmentOp::NullishAssignment,
-];
+impl BinaryOrLogical {
+    pub(crate) fn from_tag(node_tag: u8) -> Self {
+        use BinaryOrLogical::{Binary, Logical};
+
+        const OPERATORS: [BinaryOrLogical; 25] = [
+            Logical(LogicalOp::NullishCoalescing),
+            Logical(LogicalOp::Or),
+            Logical(LogicalOp::And),
+            Binary(BinaryOp::BitwiseOr),
+            Binary(BinaryOp::BitwiseXor),
+            Binary(BinaryOp::BitwiseAnd),
+            Binary(BinaryOp::LooselyEquals),
+            Binary(BinaryOp::LooselyInequals),
+            Binary(BinaryOp::StrictlyEquals),
+            Binary(BinaryOp::StrictlyInequals),
+            Binary(BinaryOp::LessThan),
+            Binary(BinaryOp::GreaterThan),
+            Binary(BinaryOp::LessThanEquals),
+            Binary(BinaryOp::GreaterThanEquals),
+            Binary(BinaryOp::LeftShift),
+            Binary(BinaryOp::RightShift),
+            Binary(BinaryOp::UnsignedRightShift),
+            Binary(BinaryOp::Addition),
+            Binary(BinaryOp::Subtraction),
+            Binary(BinaryOp::Multiplication),
+            Binary(BinaryOp::Division),
+            Binary(BinaryOp::Modulo),
+            Binary(BinaryOp::Exponentiation),
+            Binary(BinaryOp::In),
+            Binary(BinaryOp::InstanceOf),
+        ];
+        OPERATORS[(node_tag - tag::BINARY_BASE) as usize]
+    }
+}
+
+impl AssignmentOp {
+    pub(crate) fn from_tag(node_tag: u8) -> Self {
+        const OPERATORS: [AssignmentOp; 16] = [
+            AssignmentOp::Assignment,
+            AssignmentOp::AdditionAssignment,
+            AssignmentOp::SubtractionAssignment,
+            AssignmentOp::MultiplicationAssignment,
+            AssignmentOp::DivisionAssignment,
+            AssignmentOp::ModuloAssignment,
+            AssignmentOp::ExponentiationAssignment,
+            AssignmentOp::LeftShiftAssignment,
+            AssignmentOp::RightShiftAssignment,
+            AssignmentOp::UnsignedRightShiftAssignment,
+            AssignmentOp::BitwiseAndAssignment,
+            AssignmentOp::BitwiseOrAssignment,
+            AssignmentOp::BitwiseXorAssignment,
+            AssignmentOp::AndAssignment,
+            AssignmentOp::OrAssignment,
+            AssignmentOp::NullishAssignment,
+        ];
+        OPERATORS[(node_tag - tag::ASSIGN_BASE) as usize]
+    }
+}
 
 impl<'a> Expression<'a> {
     /// The expression at `node`, which a pair of parentheses leaves as it is.
@@ -2490,27 +2535,12 @@ impl<'a> Expression<'a> {
                 consequent: Expression::new(tree, tree.extra(b)),
                 alternate: Expression::new(tree, tree.extra(b + 1)),
             }),
-            tag::UNARY => {
-                let op = match b {
-                    token if token == T::Not as u32 => UnaryOp::Not,
-                    token if token == T::Tilde as u32 => UnaryOp::BitwiseNot,
-                    token if token == T::Plus as u32 => UnaryOp::Plus,
-                    token if token == T::Minus as u32 => UnaryOp::Minus,
-                    token if token == T::KTypeof as u32 => UnaryOp::Typeof,
-                    token if token == T::KVoid as u32 => UnaryOp::Void,
-                    _ => UnaryOp::Delete,
-                };
-                ExpressionKind::Unary {
-                    op,
-                    operand: Expression::new(tree, a),
-                }
-            }
+            tag::UNARY => ExpressionKind::Unary {
+                op: UnaryOp::from_token(b),
+                operand: Expression::new(tree, a),
+            },
             tag::PREFIX_UPDATE | tag::POSTFIX_UPDATE => ExpressionKind::Update(UpdateExpressionData {
-                op: if b == T::Inc as u32 {
-                    UpdateOp::Increment
-                } else {
-                    UpdateOp::Decrement
-                },
+                op: UpdateOp::from_token(b),
                 argument: Expression::new(tree, a),
                 prefixed: node_tag == tag::PREFIX_UPDATE,
             }),
@@ -2542,30 +2572,24 @@ impl<'a> Expression<'a> {
             tag::SEQUENCE => ExpressionKind::Sequence(List::new(tree, a, ())),
             tag::TEMPLATE => ExpressionKind::TemplateLiteral(self.template(false)),
             tag::CLASS => ExpressionKind::Class(tree.class(node)),
-            tag::ASSIGN_PATTERN => self.assignment(0, a, b),
-            _ if node_tag >= tag::BINARY_BASE => self.binary(node_tag - tag::BINARY_BASE, a, b),
-            _ if node_tag >= tag::ASSIGN_BASE => self.assignment(node_tag - tag::ASSIGN_BASE, a, b),
+            // A pattern default in expression position is a plain assignment.
+            tag::ASSIGN_PATTERN => self.assignment(AssignmentOp::Assignment, a, b),
+            _ if node_tag >= tag::BINARY_BASE => self.binary(node_tag, a, b),
+            _ if node_tag >= tag::ASSIGN_BASE => self.assignment(AssignmentOp::from_tag(node_tag), a, b),
             other => unreachable!("tag {other} is no expression"),
         }
     }
 
-    fn binary(&self, operator: u8, a: u32, b: u32) -> ExpressionKind<'a> {
+    fn binary(&self, node_tag: u8, a: u32, b: u32) -> ExpressionKind<'a> {
         let lhs = Expression::new(self.tree, a);
         let rhs = Expression::new(self.tree, b);
-        match BINARY_OPERATORS[operator as usize] {
-            Some(op) => ExpressionKind::Binary(BinaryExpressionData { op, lhs, rhs }),
-            None => {
-                let op = match operator {
-                    0 => LogicalOp::NullishCoalescing,
-                    1 => LogicalOp::Or,
-                    _ => LogicalOp::And,
-                };
-                ExpressionKind::Logical(LogicalExpressionData { op, lhs, rhs })
-            }
+        match BinaryOrLogical::from_tag(node_tag) {
+            BinaryOrLogical::Binary(op) => ExpressionKind::Binary(BinaryExpressionData { op, lhs, rhs }),
+            BinaryOrLogical::Logical(op) => ExpressionKind::Logical(LogicalExpressionData { op, lhs, rhs }),
         }
     }
 
-    fn assignment(&self, operator: u8, a: u32, b: u32) -> ExpressionKind<'a> {
+    fn assignment(&self, op: AssignmentOp, a: u32, b: u32) -> ExpressionKind<'a> {
         let tree = self.tree;
         let lhs = if matches!(tree.tag(a), tag::ARRAY_PATTERN | tag::OBJECT_PATTERN) {
             AssignmentLhs::Pattern(BindingPattern::new(tree, a, PatternMode::Assignment))
@@ -2573,7 +2597,7 @@ impl<'a> Expression<'a> {
             AssignmentLhs::Expression(Expression::new(tree, a))
         };
         ExpressionKind::Assignment(AssignmentExpressionData {
-            op: ASSIGNMENT_OPERATORS[operator as usize],
+            op,
             lhs,
             rhs: Expression::new(tree, b),
             lhs_is_parenthesized: tree.tag(a) == tag::PAREN,

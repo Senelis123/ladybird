@@ -783,6 +783,17 @@ pub(crate) fn resolve_hue(style_value: &StyleValueData, input: &ColorResolutionI
 
         js_modulo(number, 360.0)
     };
+    // NB: Calculations clamp an infinite result to the range of a float, so a calculated hue at either end of that
+    //     range was infinite.
+    let normalized_calculation = |number: f64| {
+        if number >= f64::from(f32::MAX) {
+            normalized(f64::INFINITY)
+        } else if number <= f64::from(f32::MIN) {
+            normalized(f64::NEG_INFINITY)
+        } else {
+            normalized(number)
+        }
+    };
 
     match style_value {
         StyleValueData::Number { value } => Some(normalized(*value)),
@@ -804,11 +815,11 @@ pub(crate) fn resolve_hue(style_value: &StyleValueData, input: &ColorResolutionI
             let numeric_type = resolved_type.to_calc();
             if numeric_type.matches_number(resolve_as) {
                 return resolve_calculated_number_with_channels(style_value, input.channels, input.length)
-                    .map(normalized);
+                    .map(normalized_calculation);
             }
             if numeric_type.matches_dimension(BASE_TYPE_ANGLE, resolve_as) {
                 return resolve_calculated_angle_with_channels(style_value, input.channels, input.length)
-                    .map(normalized);
+                    .map(normalized_calculation);
             }
             Some(0.0)
         }
@@ -2571,40 +2582,6 @@ pub unsafe extern "C" fn rust_style_value_to_color(
         None => FfiResolvedColorValue {
             resolved: false,
             rgba: [0; 4],
-        },
-    }
-}
-
-#[repr(C)]
-pub struct FfiResolvedColorComponents {
-    pub resolved: bool,
-    pub components: [f32; 4],
-}
-
-/// Resolves a parsed style value to a used color against a style, converted to the color space of
-/// `target_color_type` (a ColorStyleValue::ColorType), or declines. Unlike rust_style_value_to_color(), the
-/// components keep their full precision and range, with missing components as 0.
-///
-/// # Safety
-/// `style` must be null or point at a style whose group payloads outlive the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_to_color_components(
-    value: &StyleValueData,
-    style: *const FfiColorResolutionStyle,
-    target_color_type: u8,
-) -> FfiResolvedColorComponents {
-    // SAFETY: Guaranteed by the caller.
-    let resolution_input = unsafe { ColorResolutionInput::for_ffi_style(style) };
-    let components = resolve_color_for_interpolation(value, &resolution_input)
-        .and_then(|resolved| color_conversion::convert(resolved.color_type, target_color_type, resolved.components));
-    match components {
-        Some(components) => FfiResolvedColorComponents {
-            resolved: true,
-            components,
-        },
-        None => FfiResolvedColorComponents {
-            resolved: false,
-            components: [0.0; 4],
         },
     }
 }

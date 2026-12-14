@@ -10,7 +10,7 @@
 //! dom/element_core.rs, which C++ reads inline, and its cached nearest ancestor select element in its payload, an
 //! OptionCore. The selectedness algorithms of its select element are in select.rs. The rendering of the options of a
 //! select element, its label sizer, its list box and its button, stays in C++, which the steps here reach through
-//! hooks::option_step() and hooks::select_step() where a select element has that rendering to update.
+//! hooks::option_selectedness_changed() and hooks::select_step() where a select element has that rendering to update.
 //!
 //! NB: The steps here follow the spec text from before the select element was reworked for customizable select
 //!     elements, as the C++ code did: the selectedness setting algorithm keeps the option that was selected last
@@ -24,6 +24,8 @@ use core::sync::atomic::Ordering;
 use ak::Utf16StringUnits;
 use libgc_api::Trace;
 
+use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::as_element;
 use crate::dom::element_core::OPTION_DIRTINESS;
@@ -34,7 +36,6 @@ use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::hooks::OptionStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
@@ -131,15 +132,10 @@ pub(crate) fn selectedness(option: NodeRef) -> bool {
 /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-selectedness
 pub(crate) fn set_selectedness(main_thread: &mut MainThread<'_>, option: NodeRef, selected: bool) {
     if selectedness(option) != selected {
-        hooks::option_step(
-            main_thread,
-            option,
-            if selected {
-                OptionStep::SelectednessChangedToTrue
-            } else {
-                OptionStep::SelectednessChangedToFalse
-            },
-        );
+        // An option's selectedness is what `:checked` tests on it, and `:unchecked` is its negation.
+        record_element_state_changed(option, FfiStateFact::Checked, selected);
+        record_element_state_changed(option, FfiStateFact::Unchecked, !selected);
+        hooks::option_selectedness_changed(main_thread, option);
         if let Some(select) = cached_nearest_ancestor_select(option) {
             select::selected_option_count_changed(select, selected);
         }
@@ -783,8 +779,6 @@ pub enum OptionString {
     Text,
     /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-label
     IdlLabel,
-    /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-value
-    Value,
 }
 
 /// The string `string` of `option`, as the raw word of a reference to it, which passes to the caller.
@@ -799,7 +793,6 @@ pub unsafe extern "C" fn rust_html_option_string(option: &NodeCell, string: Opti
     let string = match string {
         OptionString::Text => text(&main_thread, option),
         OptionString::IdlLabel => label(&main_thread, option),
-        OptionString::Value => value(&main_thread, option),
     };
     string.into_raw()
 }
@@ -819,17 +812,4 @@ pub unsafe extern "C" fn rust_html_option_set_text(option: &NodeCell, value: usi
     let value = unsafe { BorrowedString::from_raw(value) };
     // SAFETY: The list lives for the call.
     unsafe { with_rooted_node_list(|list| string_replace_all(&mut main_thread, option, value, list)) };
-}
-
-/// Whether `option` is disabled.
-/// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-disabled
-///
-/// # Safety
-///
-/// The element must be a live option element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_option_is_disabled(option: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, option) = unsafe { main_thread_and_node(option) };
-    is_disabled(&main_thread, option)
 }

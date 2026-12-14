@@ -12,7 +12,7 @@
 // For content scripts, it runs in the realm of the extension's wrapper world instead, and builds only the API of
 // content scripts.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_scripts#webextension_apis
-(function (send, reply, setHandler, bootstrapJSON, globalObject, isContentScript, publicSuffix, views) {
+(function (send, reply, setHandler, bootstrapJSON, globalObject, isContentScript, publicSuffix, views, nextMenuItemId) {
     "use strict";
 
     const ArrayIsArray = Array.isArray;
@@ -50,6 +50,7 @@
     const TypeErrorConstructor = TypeError;
     const URLConstructor = URL;
     const consoleError = console.error;
+    const consoleWarn = console.warn;
     const fetchFunction = globalObject.fetch;
     const createImageBitmapFunction = globalObject.createImageBitmap;
     const OffscreenCanvasConstructor = globalObject.OffscreenCanvas;
@@ -61,10 +62,6 @@
     const NumberParseInt = Number.parseInt;
     const reportError = globalObject.reportError;
     const navigatorObject = globalObject.navigator;
-    const navigatorGlobalPrivacyControlGetter = ObjectGetOwnPropertyDescriptor(
-        ObjectGetPrototypeOf(navigatorObject),
-        "globalPrivacyControl"
-    ).get;
     const navigatorLanguagesGetter = ObjectGetOwnPropertyDescriptor(
         ObjectGetPrototypeOf(navigatorObject),
         "languages"
@@ -159,19 +156,47 @@
     const onStartup = makeEvent();
     const onStorageChanged = makeEvent();
     const onAlarm = makeEvent();
+    const onCookieChanged = makeEvent();
+    // NB: The onChange events of the settings, by "namespace.name", one in each of the chrome and browser namespaces.
+    const settingChangeEvents = new MapConstructor();
     const onActionClicked = makeEvent();
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/onClicked
+    // NB: The browser and chrome namespaces share the menu items that this page made, with their onclick functions.
+    const onMenuClicked = makeEvent();
+    let menuItemOnclicks = new MapConstructor();
+    // NB: The browser and chrome namespaces share the notifications, so that each sees those of the other close.
+    const onNotificationClosed = makeEvent();
+    let nextNotificationId = 1;
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs
-    // The Hub sends the events of tabs only to the documents that listen to them.
-    const tabsEventNames = ["onCreated", "onUpdated", "onRemoved", "onActivated", "onZoomChange"];
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/windows
+    // The Hub sends the events of tabs and windows only to the documents that listen to them, by their qualified names.
+    const tabsEventNames = [
+        "onCreated",
+        "onUpdated",
+        "onRemoved",
+        "onActivated",
+        "onZoomChange",
+        "onMoved",
+        "onAttached",
+        "onDetached",
+        "onHighlighted",
+    ];
+    const windowsEventNames = ["onCreated", "onRemoved", "onFocusChanged"];
+    const hubEventNames = [];
+    for (let i = 0; i < tabsEventNames.length; ++i)
+        call(ArrayPrototypePush, hubEventNames, ["tabs", tabsEventNames[i]]);
+    for (let i = 0; i < windowsEventNames.length; ++i)
+        call(ArrayPrototypePush, hubEventNames, ["windows", windowsEventNames[i]]);
     const tabsEvents = new MapConstructor();
-    for (let i = 0; i < tabsEventNames.length; ++i) {
-        const eventName = tabsEventNames[i];
+    for (let i = 0; i < hubEventNames.length; ++i) {
+        const namespace = hubEventNames[i][0];
+        const eventName = hubEventNames[i][1];
         const tabsEvent = makeEvent();
         const event = tabsEvent.event;
         const tellHub = functionName =>
-            call(PromisePrototypeThen, request("tabs", functionName, [eventName]), undefined, error =>
-                call(consoleError, console, `tabs.${eventName}.${functionName}(): ${errorMessage(error)}`)
+            call(PromisePrototypeThen, request(namespace, functionName, [eventName]), undefined, error =>
+                call(consoleError, console, `${namespace}.${eventName}.${functionName}(): ${errorMessage(error)}`)
             );
         const addListener = event.addListener;
         const removeListener = event.removeListener;
@@ -186,18 +211,22 @@
             call(removeListener, event, listener);
             if (hadListeners && !call(hasListeners, event)) tellHub("removeListener");
         };
-        call(MapPrototypeSet, tabsEvents, eventName, tabsEvent);
+        call(MapPrototypeSet, tabsEvents, `${namespace}.${eventName}`, tabsEvent);
     }
 
-    // Calls each listener of the event, made by makeEvent(), with the arguments, a list.
-    function dispatchEvent(event, args) {
-        call(MapPrototypeForEach, event.snapshot(), (value, listener) => {
+    // Calls each listener of a snapshot that makeEvent() made with the arguments, a list.
+    function callListeners(listeners, args) {
+        call(MapPrototypeForEach, listeners, (value, listener) => {
             try {
                 ReflectApply(listener, undefined, args);
             } catch (exception) {
                 report(exception);
             }
         });
+    }
+
+    function dispatchEvent(event, args) {
+        callListeners(event.snapshot(), args);
     }
 
     // An event whose listeners the Hub keeps with their filters, each by an ID that this page gives it. The Hub sends
@@ -262,6 +291,7 @@
     // The Hub keeps the filter of each listener, and sends the event of a request with the IDs of the listeners that
     // see it.
     const webRequestListeners = new MapConstructor();
+    let hasWarnedOfAuthAnswers = false;
 
     function makeWebRequestEvent(eventName) {
         return makeHubEvent("webRequest", eventName, webRequestListeners, (filter, extraInfoSpec) => {
@@ -273,6 +303,19 @@
             if (extraInfoSpec !== undefined && extraInfoSpec !== null && !ArrayIsArray(extraInfoSpec))
                 throw new TypeErrorConstructor("The options of the listener must be a list");
             const options = extraInfoSpec === undefined ? null : extraInfoSpec;
+            if (
+                eventName === "onAuthRequired" &&
+                options !== null &&
+                (call(ArrayPrototypeIncludes, options, "blocking") ||
+                    call(ArrayPrototypeIncludes, options, "asyncBlocking")) &&
+                !hasWarnedOfAuthAnswers
+            ) {
+                // FIXME: Let the answer of such a listener give credentials to the request, once the Hub can pass them
+                //        to the network without the process of the page seeing them. Until then the listener only
+                //        sees the event, as password managers add it as they start and must not fail there.
+                hasWarnedOfAuthAnswers = true;
+                call(consoleWarn, console, "webRequest.onAuthRequired: answers of listeners are not supported yet");
+            }
             return id => [eventName, id, filter, options];
         });
     }
@@ -447,15 +490,8 @@
         // NB: The listeners are those that there are as the dispatch starts.
         const listeners = onStorageChanged.snapshot();
         const areaListeners = areaEvent === undefined ? new MapConstructor() : areaEvent.snapshot();
-        const run = (listener, args) => {
-            try {
-                ReflectApply(listener, undefined, args);
-            } catch (exception) {
-                report(exception);
-            }
-        };
-        call(MapPrototypeForEach, listeners, (value, listener) => run(listener, [changes, areaName]));
-        call(MapPrototypeForEach, areaListeners, (value, listener) => run(listener, [changes]));
+        callListeners(listeners, [changes, areaName]);
+        callListeners(areaListeners, [changes]);
     }
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/Port
@@ -485,11 +521,7 @@
 
     // Sends a request whose arguments are JSON already, and whose answer nothing waits for.
     function requestWithoutAnswer(functionName, argumentsJSON) {
-        const promise = new PromiseConstructor((resolve, reject) => {
-            const requestId = send("runtime", functionName, argumentsJSON);
-            call(MapPrototypeSet, pendingRequests, requestId, { resolve, reject });
-        });
-        call(PromisePrototypeThen, promise, undefined, () => {});
+        call(PromisePrototypeThen, requestWithJSON("runtime", functionName, argumentsJSON), undefined, () => {});
     }
 
     function makePort(name, sender) {
@@ -798,6 +830,26 @@
             dispatchEvent(onActionClicked, JSONParse(json));
             return;
         }
+        if (text === "menus.onClicked") {
+            const parsed = JSONParse(json);
+            const args = [parsed[0], parsed[1]];
+            // NB: The Hub tells which page gave the onclick that stays, as each page keeps the onclicks it gave.
+            const onclick =
+                parsed[2] === true ? call(MapPrototypeGet, menuItemOnclicks, parsed[0].menuItemId) : undefined;
+            if (onclick !== undefined) callListeners(new MapConstructor([[onclick, true]]), args);
+            dispatchEvent(onMenuClicked, args);
+            return;
+        }
+        if (text === "cookies.onChanged") {
+            dispatchEvent(onCookieChanged, JSONParse(json));
+            return;
+        }
+        if (text === "settings.onChange") {
+            const parsed = JSONParse(json);
+            const settingEvents = call(MapPrototypeGet, settingChangeEvents, parsed[0] + "." + parsed[1]) ?? [];
+            for (let i = 0; i < settingEvents.length; ++i) dispatchEvent(settingEvents[i], [parsed[2]]);
+            return;
+        }
         if (text === "alarms.onAlarm") {
             dispatchEvent(onAlarm, JSONParse(json));
             return;
@@ -807,8 +859,8 @@
             dispatchStorageChange(changesAndAreaName[0], changesAndAreaName[1]);
             return;
         }
-        if (call(StringPrototypeStartsWith, text, "tabs.")) {
-            const tabsEvent = call(MapPrototypeGet, tabsEvents, call(StringPrototypeSlice, text, 5));
+        if (call(StringPrototypeStartsWith, text, "tabs.") || call(StringPrototypeStartsWith, text, "windows.")) {
+            const tabsEvent = call(MapPrototypeGet, tabsEvents, text);
             if (tabsEvent !== undefined) dispatchEvent(tabsEvent, JSONParse(json));
             return;
         }
@@ -858,24 +910,27 @@
         };
     }
 
-    // A function that the Hub runs.
-    function asyncFunction(
-        namespaceName,
-        functionName,
-        takesCallback,
-        normalizeArguments = args => args,
-        normalizeResult = null
-    ) {
-        return promiseFunction(takesCallback, args => {
-            const promise = request(namespaceName, functionName, normalizeArguments(args));
-            return normalizeResult === null ? promise : call(PromisePrototypeThen, promise, normalizeResult);
-        });
+    // Makes the functions of the namespace that the Hub runs, which send the first of their arguments unless
+    // normalizeArguments makes others of them.
+    function hubFunctions(namespaceName, takesCallback) {
+        return (functionName, normalizeArguments = firstArgument, normalizeResult = null) =>
+            promiseFunction(takesCallback, args => {
+                const promise = request(namespaceName, functionName, normalizeArguments(args));
+                return normalizeResult === null ? promise : call(PromisePrototypeThen, promise, normalizeResult);
+            });
     }
 
     // A function of a stub, which does nothing in the Hub: its promise settles at once with what the implementation
     // returns for the arguments, or rejects with what it throws.
     function stubFunction(takesCallback, implementation) {
         return promiseFunction(takesCallback, args => new PromiseConstructor(resolve => resolve(implementation(args))));
+    }
+
+    // A function of a feature that the browser does not have, which rejects to say so.
+    function notSupported(takesCallback, name) {
+        return stubFunction(takesCallback, () => {
+            throw new ErrorConstructor(`${name}() is not supported`);
+        });
     }
 
     // Whether the value can be the options of runtime.sendMessage(): null, undefined, or an object with no other
@@ -940,6 +995,10 @@
         return [args[0] ?? null];
     }
 
+    function firstTwoArguments(args) {
+        return [args[0] ?? null, args[1] ?? null];
+    }
+
     // What a function that resolves with nothing resolves with, whatever the Hub answers.
     function nothing() {
         return undefined;
@@ -951,12 +1010,13 @@
     }
 
     function buildAlarms(takesCallbacks) {
+        const alarmsFunction = hubFunctions("alarms", takesCallbacks);
         return {
-            create: asyncFunction("alarms", "create", takesCallbacks, normalizeAlarmCreateArguments, undefinedForNull),
-            get: asyncFunction("alarms", "get", takesCallbacks, firstArgument, undefinedForNull),
-            getAll: asyncFunction("alarms", "getAll", takesCallbacks, () => []),
-            clear: asyncFunction("alarms", "clear", takesCallbacks, firstArgument),
-            clearAll: asyncFunction("alarms", "clearAll", takesCallbacks, () => []),
+            create: alarmsFunction("create", normalizeAlarmCreateArguments, undefinedForNull),
+            get: alarmsFunction("get", firstArgument, undefinedForNull),
+            getAll: alarmsFunction("getAll", () => []),
+            clear: alarmsFunction("clear"),
+            clearAll: alarmsFunction("clearAll", () => []),
             onAlarm: onAlarm.event,
         };
     }
@@ -1021,6 +1081,7 @@
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/scripting
     function buildScripting(takesCallbacks) {
+        const scriptingFunction = hubFunctions("scripting", takesCallbacks);
         return {
             executeScript: promiseFunction(takesCallbacks, args => {
                 const details = new PromiseConstructor(resolve => resolve(scriptInjectionDetails(args[0])));
@@ -1029,35 +1090,12 @@
                 );
                 return call(PromisePrototypeThen, results, scriptingResults);
             }),
-            insertCSS: asyncFunction("scripting", "insertCSS", takesCallbacks, firstArgument, nothing),
-            removeCSS: asyncFunction("scripting", "removeCSS", takesCallbacks, firstArgument, nothing),
-            registerContentScripts: asyncFunction(
-                "scripting",
-                "registerContentScripts",
-                takesCallbacks,
-                firstArgument,
-                nothing
-            ),
-            getRegisteredContentScripts: asyncFunction(
-                "scripting",
-                "getRegisteredContentScripts",
-                takesCallbacks,
-                firstArgument
-            ),
-            updateContentScripts: asyncFunction(
-                "scripting",
-                "updateContentScripts",
-                takesCallbacks,
-                firstArgument,
-                nothing
-            ),
-            unregisterContentScripts: asyncFunction(
-                "scripting",
-                "unregisterContentScripts",
-                takesCallbacks,
-                firstArgument,
-                nothing
-            ),
+            insertCSS: scriptingFunction("insertCSS", firstArgument, nothing),
+            removeCSS: scriptingFunction("removeCSS", firstArgument, nothing),
+            registerContentScripts: scriptingFunction("registerContentScripts", firstArgument, nothing),
+            getRegisteredContentScripts: scriptingFunction("getRegisteredContentScripts"),
+            updateContentScripts: scriptingFunction("updateContentScripts", firstArgument, nothing),
+            unregisterContentScripts: scriptingFunction("unregisterContentScripts", firstArgument, nothing),
         };
     }
 
@@ -1095,26 +1133,19 @@
         const storage = { onChanged: onStorageChanged.event };
         for (let i = 0; i < storageAreaNames.length; ++i) {
             const areaName = storageAreaNames[i];
-            const namespaceName = `storage.${areaName}`;
+            const hubFunction = hubFunctions(`storage.${areaName}`, takesCallbacks);
             const area = {
-                get: asyncFunction(namespaceName, "get", takesCallbacks, normalizeStorageGetArguments),
-                getBytesInUse: asyncFunction(
-                    namespaceName,
-                    "getBytesInUse",
-                    takesCallbacks,
-                    normalizeStorageKeysArguments
-                ),
-                getKeys: asyncFunction(namespaceName, "getKeys", takesCallbacks, () => []),
-                set: asyncFunction(namespaceName, "set", takesCallbacks, normalizeStorageSetArguments),
-                remove: asyncFunction(namespaceName, "remove", takesCallbacks, firstArgument),
-                clear: asyncFunction(namespaceName, "clear", takesCallbacks, () => []),
+                get: hubFunction("get", normalizeStorageGetArguments),
+                getBytesInUse: hubFunction("getBytesInUse", normalizeStorageKeysArguments),
+                getKeys: hubFunction("getKeys", () => []),
+                set: hubFunction("set", normalizeStorageSetArguments),
+                remove: hubFunction("remove"),
+                clear: hubFunction("clear", () => []),
                 // https://developer.chrome.com/docs/extensions/reference/api/storage#method-StorageArea-setAccessLevel
                 // NB: The Hub keeps the level, and refuses the calls of content scripts to an area that is not open to
                 //     them, and the call of a content script to set the level.
-                setAccessLevel: asyncFunction(
-                    namespaceName,
+                setAccessLevel: hubFunction(
                     "setAccessLevel",
-                    takesCallbacks,
                     args => {
                         const options = args[0];
                         const level = options !== null && typeof options === "object" ? options.accessLevel : undefined;
@@ -1189,8 +1220,297 @@
         return typeof value === "string" ? value : "";
     }
 
-    // NB: The Hub has one window, whose ID is that of the windows of the tabs API.
-    const windowId = 1;
+    // The types with an enum of the namespaces, as the schemas of the other browser define them, each a list of its
+    // values. A namespace that the extension has gets an object per type, with each value under its name in upper case.
+    // A value that is an array holds only for that manifest version. Values the browser does not support are listed too,
+    // as the other browser lists them.
+    const schemaEnums = {
+        browserSettings: {
+            ImageAnimationBehavior: ["normal", "none", "once"],
+            ContextMenuMouseEvent: ["mouseup", "mousedown"],
+            ColorManagementMode: ["off", "full", "tagged_only"],
+        },
+        cookies: {
+            SameSiteStatus: ["unspecified", "no_restriction", "lax", "strict"],
+            OnChangedCause: ["evicted", "expired", "explicit", "expired_overwrite", "overwrite"],
+        },
+        declarativeNetRequest: {
+            ResourceType: [
+                "main_frame",
+                "sub_frame",
+                "stylesheet",
+                "script",
+                "image",
+                "object",
+                "object_subrequest",
+                "xmlhttprequest",
+                "xslt",
+                "ping",
+                "beacon",
+                "xml_dtd",
+                "font",
+                "media",
+                "websocket",
+                "csp_report",
+                "imageset",
+                "web_manifest",
+                "speculative",
+                "json",
+                "other",
+            ],
+            UnsupportedRegexReason: ["syntaxError", "memoryLimitExceeded"],
+        },
+        downloads: {
+            FilenameConflictAction: ["uniquify", "overwrite", "prompt"],
+            InterruptReason: [
+                "FILE_FAILED",
+                "FILE_ACCESS_DENIED",
+                "FILE_NO_SPACE",
+                "FILE_NAME_TOO_LONG",
+                "FILE_TOO_LARGE",
+                "FILE_VIRUS_INFECTED",
+                "FILE_TRANSIENT_ERROR",
+                "FILE_BLOCKED",
+                "FILE_SECURITY_CHECK_FAILED",
+                "FILE_TOO_SHORT",
+                "NETWORK_FAILED",
+                "NETWORK_TIMEOUT",
+                "NETWORK_DISCONNECTED",
+                "NETWORK_SERVER_DOWN",
+                "NETWORK_INVALID_REQUEST",
+                "SERVER_FAILED",
+                "SERVER_NO_RANGE",
+                "SERVER_BAD_CONTENT",
+                "SERVER_UNAUTHORIZED",
+                "SERVER_CERT_PROBLEM",
+                "SERVER_FORBIDDEN",
+                "USER_CANCELED",
+                "USER_SHUTDOWN",
+                "CRASH",
+            ],
+            DangerType: ["file", "url", "content", "uncommon", "host", "unwanted", "safe", "accepted"],
+            State: ["in_progress", "interrupted", "complete"],
+        },
+        extension: {
+            ViewType: ["tab", "popup", "sidebar"],
+        },
+        idle: {
+            IdleState: ["active", "idle"],
+        },
+        management: {
+            ExtensionDisabledReason: ["unknown", "permissions_increase"],
+            ExtensionType: ["extension", "theme"],
+            ExtensionInstallType: ["development", "normal", "sideload", "admin", "other"],
+        },
+        menus: {
+            ContextType: [
+                "all",
+                "page",
+                "frame",
+                "selection",
+                "link",
+                "editable",
+                "password",
+                "image",
+                "video",
+                "audio",
+                "launcher",
+                "bookmark",
+                "page_action",
+                "tab",
+                "tools_menu",
+                ["browser_action", 2],
+                ["action", 3],
+            ],
+            ItemType: ["normal", "checkbox", "radio", "separator"],
+        },
+        notifications: {
+            TemplateType: ["basic", "image", "list", "progress"],
+            PermissionLevel: ["granted", "denied"],
+        },
+        "privacy.network": {
+            IPHandlingPolicy: [
+                "default",
+                "default_public_and_private_interfaces",
+                "default_public_interface_only",
+                "disable_non_proxied_udp",
+                "proxy_only",
+            ],
+            HTTPSOnlyModeOption: ["always", "private_browsing", "never"],
+        },
+        "privacy.websites": {
+            TrackingProtectionModeOption: ["always", "never", "private_browsing"],
+        },
+        publicSuffix: {
+            DomainEncoding: ["punycode", "display"],
+        },
+        runtime: {
+            ContextType: ["BACKGROUND", "POPUP", "SIDE_PANEL", "TAB"],
+            PlatformOs: ["mac", "win", "android", "cros", "linux", "openbsd"],
+            PlatformArch: ["arm", "arm64", "ppc64", "riscv64", "s390x", "sparc64", "x86-32", "x86-64", "noarch"],
+            RequestUpdateCheckStatus: ["throttled", "no_update", "update_available"],
+            OnInstalledReason: ["install", "update", "browser_update"],
+            OnRestartRequiredReason: ["app_update", "os_update", "periodic"],
+            OnPerformanceWarningCategory: ["content_script"],
+            OnPerformanceWarningSeverity: ["low", "medium", "high"],
+        },
+        scripting: {
+            ExecutionWorld: ["ISOLATED", "MAIN"],
+        },
+        search: {
+            Disposition: ["CURRENT_TAB", "NEW_TAB", "NEW_WINDOW"],
+        },
+        tabGroups: {
+            Color: ["blue", "cyan", "grey", "green", "orange", "pink", "purple", "red", "yellow"],
+        },
+        tabs: {
+            MutedInfoReason: ["user", "capture", "extension"],
+            ZoomSettingsMode: ["automatic", "manual", "disabled"],
+            ZoomSettingsScope: ["per-origin", "per-tab"],
+            TabStatus: ["loading", "complete"],
+            WindowType: ["normal", "popup", "panel", "app", "devtools"],
+            UpdatePropertyName: [
+                "attention",
+                "audible",
+                "autoDiscardable",
+                "discarded",
+                "favIconUrl",
+                "groupId",
+                "hidden",
+                "isArticle",
+                "mutedInfo",
+                "pinned",
+                "sharingState",
+                "splitViewId",
+                "status",
+                "title",
+                "url",
+            ],
+        },
+        userScripts: {
+            ExecutionWorld: [
+                ["MAIN", 3],
+                ["USER_SCRIPT", 3],
+            ],
+        },
+        webNavigation: {
+            TransitionType: [
+                "link",
+                "typed",
+                "auto_bookmark",
+                "auto_subframe",
+                "manual_subframe",
+                "generated",
+                "start_page",
+                "form_submit",
+                "reload",
+                "keyword",
+                "keyword_generated",
+            ],
+            TransitionQualifier: ["client_redirect", "server_redirect", "forward_back", "from_address_bar"],
+        },
+        webRequest: {
+            ResourceType: [
+                "main_frame",
+                "sub_frame",
+                "stylesheet",
+                "script",
+                "image",
+                "object",
+                "xmlhttprequest",
+                "xslt",
+                "ping",
+                "beacon",
+                "xml_dtd",
+                "font",
+                "media",
+                "websocket",
+                "csp_report",
+                "imageset",
+                "web_manifest",
+                "speculative",
+                "json",
+                "other",
+            ],
+            OnBeforeRequestOptions: ["blocking", "requestBody"],
+            OnBeforeSendHeadersOptions: ["requestHeaders", "blocking"],
+            OnSendHeadersOptions: ["requestHeaders"],
+            OnHeadersReceivedOptions: ["blocking", "responseHeaders"],
+            OnAuthRequiredOptions: ["responseHeaders", "blocking", "asyncBlocking"],
+            OnResponseStartedOptions: ["responseHeaders"],
+            OnBeforeRedirectOptions: ["responseHeaders"],
+            OnCompletedOptions: ["responseHeaders"],
+            CertificateTransparencyStatus: [
+                "not_applicable",
+                "policy_compliant",
+                "policy_not_enough_scts",
+                "policy_not_diverse_scts",
+            ],
+            TransportWeaknessReasons: ["cipher"],
+            UrlClassificationFlags: [
+                "fingerprinting",
+                "fingerprinting_content",
+                "cryptomining",
+                "cryptomining_content",
+                "emailtracking",
+                "emailtracking_content",
+                "tracking",
+                "tracking_ad",
+                "tracking_analytics",
+                "tracking_social",
+                "tracking_content",
+                "any_basic_tracking",
+                "any_strict_tracking",
+                "any_social_tracking",
+                "consentmanager",
+                "antifraud",
+            ],
+        },
+        windows: {
+            WindowType: ["normal", "popup", "panel", "app", "devtools"],
+            WindowState: ["normal", "minimized", "maximized", "fullscreen", "docked"],
+            CreateType: ["normal", "popup", "panel", "detached_panel"],
+        },
+    };
+    schemaEnums.contextMenus = schemaEnums.menus;
+
+    // NB: The enums that the schemas give content scripts too.
+    const contentScriptEnumNames = {
+        __proto__: null,
+        runtime: [
+            "PlatformOs",
+            "PlatformArch",
+            "RequestUpdateCheckStatus",
+            "OnInstalledReason",
+            "OnRestartRequiredReason",
+        ],
+    };
+
+    function addSchemaEnums(api, isContentScript) {
+        const namespaces = ObjectKeys(schemaEnums);
+        for (let i = 0; i < namespaces.length; ++i) {
+            const path = call(StringPrototypeSplit, namespaces[i], ".");
+            let target = api;
+            for (let j = 0; j < path.length && target !== undefined; ++j) target = target[path[j]];
+            if (target === undefined) continue;
+            const types = schemaEnums[namespaces[i]];
+            const typeNames = isContentScript ? (contentScriptEnumNames[namespaces[i]] ?? []) : ObjectKeys(types);
+            for (let j = 0; j < typeNames.length; ++j) {
+                const object = {};
+                const values = types[typeNames[j]];
+                for (let k = 0; k < values.length; ++k) {
+                    let value = values[k];
+                    if (ArrayIsArray(value)) {
+                        if (value[1] !== bootstrap.manifest.manifest_version) continue;
+                        value = value[0];
+                    }
+                    object[call(StringPrototypeToUpperCase, value)] = value;
+                }
+                target[typeNames[j]] = ObjectFreeze(object);
+            }
+        }
+    }
+
     const windowIdCurrent = -2;
 
     // The namespaces of extension pages that the browser has no feature for yet. Their functions do nothing and settle
@@ -1230,12 +1550,11 @@
         //          there.
         // FIXME: Show the notifications of extensions as the browser shows those of web pages.
         if (hasPermission("notifications")) {
-            let nextNotificationId = 1;
-            const onNotificationClosed = makeEvent();
             api.notifications = {
                 create: stubFunction(takesCallbacks, args => {
                     const id = typeof args[0] === "string" ? args[0] : `notification-${nextNotificationId++}`;
                     // NB: What waits for the call runs in the job after this one, and the event fires after that.
+                    //     byUser is true, as the other browser always sends it.
                     const settled = new PromiseConstructor(resolve => resolve());
                     const afterTheCall = call(PromisePrototypeThen, settled, nothing);
                     call(PromisePrototypeThen, afterTheCall, () => dispatchEvent(onNotificationClosed, [id, true]));
@@ -1255,37 +1574,22 @@
         }
 
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus
-        // NB: A stub. The items are shown in no menu, so none is ever clicked.
-        const menuPermissions = ["contextMenus", "menus"];
-        for (let i = 0; i < menuPermissions.length; ++i) {
-            if (!hasPermission(menuPermissions[i])) continue;
-            let nextMenuItemId = 1;
-            api[menuPermissions[i]] = {
-                ACTION_MENU_TOP_LEVEL_LIMIT: 6,
-                // NB: create() returns the ID of the item, and calls its callback once the item is created.
-                create(createProperties, callback) {
-                    const id =
-                        createProperties !== null &&
-                        typeof createProperties === "object" &&
-                        createProperties.id !== undefined
-                            ? createProperties.id
-                            : nextMenuItemId++;
-                    if (typeof callback === "function") {
-                        call(PromisePrototypeThen, new PromiseConstructor(resolve => resolve()), () =>
-                            callWithLastError(callback, null, [])
-                        );
-                    }
-                    return id;
-                },
-                update: stubFunction(takesCallbacks, nothing),
-                remove: stubFunction(takesCallbacks, nothing),
-                removeAll: stubFunction(takesCallbacks, nothing),
-                onClicked: makeEvent().event,
-            };
+        // NB: Both names are one API, whose items the Hub keeps.
+        const menuNames = ["menus", "contextMenus"];
+        for (let i = 0; i < menuNames.length; ++i) {
+            if (hasPermission(menuNames[i]) || (menuNames[i] === "contextMenus" && hasPermission("menus")))
+                api[menuNames[i]] = buildMenus(takesCallbacks);
+            if (menuNames[i] === "menus" && api.menus !== undefined) {
+                // NB: The browser shows no extension items in the menus that these events are about.
+                api.menus.onShown = makeEvent().event;
+                api.menus.onHidden = makeEvent().event;
+                // NB: No click tells of a target element, so none is found.
+                api.menus.getTargetElement = () => null;
+            }
         }
 
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/commands
-        // NB: A stub. The commands of the manifest have no shortcuts, so none is ever run.
+        // NB: A stub. The commands of the manifest have no shortcuts, so none is ever run, and none can be given one.
         if (manifest.commands !== null && typeof manifest.commands === "object") {
             const commands = ObjectEntries(manifest.commands);
             api.commands = {
@@ -1302,50 +1606,15 @@
                     }
                     return result;
                 }),
-                update: stubFunction(takesCallbacks, nothing),
+                update: notSupported(takesCallbacks, "commands.update"),
                 reset: stubFunction(takesCallbacks, nothing),
                 onCommand: makeEvent().event,
                 onChanged: makeEvent().event,
             };
         }
 
-        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/windows
-        // NB: A stub. There is one window, which the extension can neither create, change nor close.
-        const describeWindow = () => ({
-            id: windowId,
-            focused: true,
-            incognito: false,
-            alwaysOnTop: false,
-            type: "normal",
-            state: "normal",
-        });
-        const getWindow = args => {
-            const id = args[0];
-            if (id !== windowId && id !== windowIdCurrent) throw new ErrorConstructor(`Invalid window ID: ${id}`);
-            return describeWindow();
-        };
-        const notSupported = name => () => {
-            throw new ErrorConstructor(`${name}() is not supported`);
-        };
-        api.windows = {
-            WINDOW_ID_NONE: -1,
-            WINDOW_ID_CURRENT: windowIdCurrent,
-            get: stubFunction(takesCallbacks, getWindow),
-            getCurrent: stubFunction(takesCallbacks, describeWindow),
-            getLastFocused: stubFunction(takesCallbacks, describeWindow),
-            getAll: stubFunction(takesCallbacks, () => [describeWindow()]),
-            create: stubFunction(takesCallbacks, notSupported("windows.create")),
-            update: stubFunction(takesCallbacks, notSupported("windows.update")),
-            remove: stubFunction(takesCallbacks, notSupported("windows.remove")),
-            onCreated: makeEvent().event,
-            onRemoved: makeEvent().event,
-            onFocusChanged: makeEvent().event,
-            // NB: The bounds of the one window are not told of.
-            onBoundsChanged: makeEvent().event,
-        };
-
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/idle
-        // NB: A stub. The user is always active.
+        // NB: A stub. Neither the Hub nor the UI knows how long the user has been idle, so the user is always active.
         if (hasPermission("idle")) {
             api.idle = {
                 queryState: stubFunction(takesCallbacks, () => "active"),
@@ -1371,14 +1640,22 @@
             permissions: JSONParse(JSONStringify(bootstrap.permissions.api)),
             hostPermissions: JSONParse(JSONStringify(bootstrap.permissions.hosts)),
         });
-        api.management = { getSelf: stubFunction(takesCallbacks, describeSelf) };
+        api.management = {
+            getSelf: stubFunction(takesCallbacks, describeSelf),
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/management/uninstallSelf
+            // NB: The browser lets no extension remove itself, and answers as the other browser does for an extension
+            //     that it may not remove.
+            uninstallSelf: stubFunction(takesCallbacks, () => {
+                throw new ErrorConstructor("The add-on cannot be uninstalled");
+            }),
+        };
         if (hasPermission("management")) {
             api.management.getAll = stubFunction(takesCallbacks, () => [describeSelf()]);
             api.management.get = stubFunction(takesCallbacks, args => {
                 if (args[0] !== bootstrap.id) throw new ErrorConstructor(`No such addon ${args[0]}`);
                 return describeSelf();
             });
-            api.management.setEnabled = stubFunction(takesCallbacks, notSupported("management.setEnabled"));
+            api.management.setEnabled = notSupported(takesCallbacks, "management.setEnabled");
             api.management.onInstalled = makeEvent().event;
             api.management.onUninstalled = makeEvent().event;
             api.management.onEnabled = makeEvent().event;
@@ -1386,68 +1663,143 @@
         }
 
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/privacy
-        // https://developer.chrome.com/docs/extensions/reference/api/privacy
-        // NB: Each setting tells what the browser does, which no extension can change, so set() and clear() resolve
-        //     with false.
-        if (hasPermission("privacy")) {
-            const makeSetting = valueOf => ({
-                get: stubFunction(takesCallbacks, () => ({ value: valueOf(), levelOfControl: "not_controllable" })),
-                set: stubFunction(takesCallbacks, () => false),
-                clear: stubFunction(takesCallbacks, () => false),
-                // FIXME: Fire onChange as the user changes the Global Privacy Control setting.
-                onChange: makeEvent().event,
-            });
-            const settingsOf = values => {
-                const settings = {};
-                const entries = ObjectEntries(values);
-                for (let i = 0; i < entries.length; ++i) {
-                    const value = entries[i][1];
-                    settings[entries[i][0]] = makeSetting(typeof value === "function" ? value : () => value);
-                }
-                return settings;
-            };
-            api.privacy = {
-                network: settingsOf({
-                    // NB: The browser resolves and connects ahead for dns-prefetch, preconnect, and prefetch links.
-                    networkPredictionEnabled: true,
-                    peerConnectionEnabled: true,
-                    // NB: A page that may not capture audio gets mDNS names in place of local addresses.
-                    webRTCIPHandlingPolicy: "default",
-                    webRTCMultipleRoutesEnabled: true,
-                    webRTCNonProxiedUdpEnabled: true,
-                    httpsOnlyMode: "never",
-                    // NB: The setting that the user chose, which the navigator of this page tells.
-                    globalPrivacyControl: () => call(navigatorGlobalPrivacyControlGetter, navigatorObject),
-                }),
-                services: settingsOf({
-                    alternateErrorPagesEnabled: false,
-                    autofillAddressEnabled: false,
-                    autofillCreditCardEnabled: false,
-                    autofillEnabled: false,
-                    passwordSavingEnabled: false,
-                    safeBrowsingEnabled: false,
-                    safeBrowsingExtendedReportingEnabled: false,
-                    spellingServiceEnabled: false,
-                }),
-                websites: settingsOf({
-                    // NB: The browser sends no hyperlink auditing pings.
-                    hyperlinkAuditingEnabled: false,
-                    referrersEnabled: true,
-                    // NB: A cookie that a site sets under another site is kept for that other site only.
-                    thirdPartyCookiesAllowed: false,
-                    doNotTrackEnabled: false,
-                    resistFingerprinting: false,
-                    firstPartyIsolate: false,
-                    topicsEnabled: false,
-                    fledgeEnabled: false,
-                    adMeasurementEnabled: false,
-                    relatedWebsiteSetsEnabled: false,
-                }),
-            };
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browserSettings
+        // NB: The Hub tells what each setting is, and decides which an extension may set.
+        const settingNamespaces = ObjectEntries(bootstrap.settings);
+        for (let i = 0; i < settingNamespaces.length; ++i) {
+            const namespaceName = settingNamespaces[i][0];
+            const settingFunction = hubFunctions(namespaceName, takesCallbacks);
+            const settings = {};
+            const names = settingNamespaces[i][1];
+            for (let j = 0; j < names.length; ++j) {
+                const withName = args => [names[j], args[0] ?? null];
+                const onChange = makeEvent();
+                const key = namespaceName + "." + names[j];
+                const events = call(MapPrototypeGet, settingChangeEvents, key) ?? [];
+                call(ArrayPrototypePush, events, onChange);
+                call(MapPrototypeSet, settingChangeEvents, key, events);
+                settings[names[j]] = {
+                    get: settingFunction("get", withName),
+                    set: settingFunction("set", withName),
+                    clear: settingFunction("clear", withName),
+                    // NB: The Hub fires it as an extension changes the setting.
+                    // FIXME: Fire it as the user changes the setting.
+                    onChange: onChange.event,
+                };
+            }
+            const path = call(StringPrototypeSplit, namespaceName, ".");
+            let parent = api;
+            for (let j = 0; j < path.length - 1; ++j) {
+                if (parent[path[j]] === undefined) parent[path[j]] = {};
+                parent = parent[path[j]];
+            }
+            // NB: The Hub names a namespace before those inside it.
+            parent[path[path.length - 1]] = settings;
         }
     }
 
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus
+    function buildMenus(takesCallbacks) {
+        const menusFunction = hubFunctions("menus", takesCallbacks);
+        // A copy of the properties of an item without its onclick, which the page keeps itself, and with the ID that the
+        // page chose for an item without one.
+        const propertiesOf = (properties, onclickOf) => {
+            if (properties === null || typeof properties !== "object")
+                throw new TypeErrorConstructor("The properties are not an object");
+            const copy = {};
+            const keys = ObjectKeys(properties);
+            for (let i = 0; i < keys.length; ++i) {
+                if (keys[i] !== "onclick") copy[keys[i]] = properties[keys[i]];
+            }
+            const onclick = properties.onclick;
+            if (onclick !== undefined && onclick !== null) {
+                if (typeof onclick !== "function") throw new TypeErrorConstructor("onclick is not a function");
+                // NB: As in the other browser, only a persistent background page of Manifest V2 keeps onclick.
+                if (bootstrap.manifest.manifest_version !== 2)
+                    throw new ErrorConstructor(
+                        'Property "onclick" cannot be used in menus.create, replace with an "onClicked" event listener.'
+                    );
+            }
+            onclickOf(onclick);
+            // NB: The Hub notes which page gave the onclick, or cleared it with null.
+            if (onclick !== undefined) copy.onclick = typeof onclick === "function";
+            return copy;
+        };
+        // NB: As in other browsers, the pages of an extension whose background page is not persistent give every item an
+        //     ID, as the items outlive that page.
+        const background = bootstrap.manifest.background;
+        const needsIds =
+            background !== null &&
+            typeof background === "object" &&
+            (bootstrap.manifest.manifest_version !== 2 || background.persistent === false);
+        // NB: The Hub answers requests in their order, so the onclick of an item is set and deleted in that order, and
+        //     only for requests that succeed.
+        const setOnclick = (id, onclick) => {
+            if (typeof onclick === "function") call(MapPrototypeSet, menuItemOnclicks, id, onclick);
+            else call(MapPrototypeDelete, menuItemOnclicks, id);
+        };
+        return {
+            ACTION_MENU_TOP_LEVEL_LIMIT: 6,
+            // NB: create() returns the ID of the item, and calls its callback once the Hub made the item.
+            create(createProperties, callback) {
+                let onclick;
+                const properties = propertiesOf(createProperties, value => (onclick = value));
+                let created;
+                if (properties.id === undefined || properties.id === null) {
+                    if (needsIds)
+                        created = new PromiseConstructor((resolve, reject) =>
+                            reject(
+                                new ErrorConstructor(
+                                    "menus.create requires an id for non-persistent background scripts."
+                                )
+                            )
+                        );
+                    else properties.id = nextMenuItemId();
+                }
+                const id = properties.id;
+                if (created === undefined) created = request("menus", "create", [properties]);
+                call(
+                    PromisePrototypeThen,
+                    created,
+                    () => {
+                        setOnclick(id, onclick);
+                        if (typeof callback === "function") callWithLastError(callback, null, []);
+                    },
+                    error => {
+                        if (typeof callback === "function") callWithLastError(callback, error, []);
+                        else call(consoleError, console, `menus.create(): ${errorMessage(error)}`);
+                    }
+                );
+                return id;
+            },
+            update: promiseFunction(takesCallbacks, args => {
+                let onclick;
+                const properties = propertiesOf(args[1], value => (onclick = value));
+                return call(PromisePrototypeThen, request("menus", "update", [args[0], properties]), () => {
+                    if (onclick !== undefined) setOnclick(args[0], onclick);
+                });
+            }),
+            // NB: The Hub answers with the IDs of the items that it removed, the item and those under it.
+            remove: menusFunction("remove", firstArgument, removed => {
+                for (let i = 0; i < removed.length; ++i) call(MapPrototypeDelete, menuItemOnclicks, removed[i]);
+            }),
+            removeAll: menusFunction(
+                "removeAll",
+                () => [],
+                () => {
+                    menuItemOnclicks = new MapConstructor();
+                }
+            ),
+            refresh: menusFunction("refresh", () => [], nothing),
+            onClicked: onMenuClicked.event,
+        };
+    }
+
     function buildAPI(takesCallbacks) {
+        const runtimeFunction = hubFunctions("runtime", takesCallbacks);
+        const tabsFunction = hubFunctions("tabs", takesCallbacks);
+        const windowsFunction = hubFunctions("windows", takesCallbacks);
+        const permissionsFunction = hubFunctions("permissions", takesCallbacks);
         const runtime = {
             id: bootstrap.id,
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getURL
@@ -1458,7 +1810,7 @@
                 if (call(StringPrototypeStartsWith, path, "/")) path = call(StringPrototypeSlice, path, 1);
                 return new URLConstructor(bootstrap.baseURL + path).href;
             },
-            sendMessage: asyncFunction("runtime", "sendMessage", takesCallbacks, normalizeSendMessageArguments),
+            sendMessage: runtimeFunction("sendMessage", normalizeSendMessageArguments),
             onMessage: onMessage.event,
             getManifest: () => JSONParse(manifestJSON),
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getVersion
@@ -1467,9 +1819,9 @@
             onConnect: onConnect.event,
         };
         if (!isContentScript) {
-            runtime.getPlatformInfo = asyncFunction("runtime", "getPlatformInfo", takesCallbacks);
+            runtime.getPlatformInfo = runtimeFunction("getPlatformInfo", args => args);
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/openOptionsPage
-            runtime.openOptionsPage = asyncFunction("runtime", "openOptionsPage", takesCallbacks, () => []);
+            runtime.openOptionsPage = runtimeFunction("openOptionsPage", () => []);
             runtime.getContexts = stubFunction(takesCallbacks, args => getContexts(args[0]));
             runtime.onInstalled = onInstalled.event;
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onStartup
@@ -1567,29 +1919,30 @@
             // NB: These are the languages that the browser asks web servers for, which pages read as navigator.languages.
             getAcceptLanguages: stubFunction(takesCallbacks, acceptLanguages),
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/i18n/getPreferredSystemLanguages
-            // NB: The browser takes its languages from the system until the user sets others, and keeps no other
-            //     list of the languages of the system.
-            getPreferredSystemLanguages: stubFunction(takesCallbacks, acceptLanguages),
+            // NB: The Hub tells the languages of the system only to a script that asks, as a page cannot learn them.
+            getPreferredSystemLanguages: hubFunctions("i18n", takesCallbacks)("getPreferredSystemLanguages", () => []),
         };
         const tabs = {
             TAB_ID_NONE: -1,
-            query: asyncFunction("tabs", "query", takesCallbacks, firstArgument),
-            get: asyncFunction("tabs", "get", takesCallbacks, firstArgument),
-            getCurrent: asyncFunction("tabs", "getCurrent", takesCallbacks, () => []),
-            create: asyncFunction("tabs", "create", takesCallbacks, firstArgument),
-            update: asyncFunction("tabs", "update", takesCallbacks, normalizeTabArguments),
-            remove: asyncFunction("tabs", "remove", takesCallbacks, firstArgument),
-            reload: asyncFunction("tabs", "reload", takesCallbacks, normalizeTabArguments),
-            discard: asyncFunction("tabs", "discard", takesCallbacks, firstArgument),
-            duplicate: asyncFunction("tabs", "duplicate", takesCallbacks, args => [args[0], args[1] ?? null]),
-            goBack: asyncFunction("tabs", "goBack", takesCallbacks, firstArgument),
-            goForward: asyncFunction("tabs", "goForward", takesCallbacks, firstArgument),
-            getZoom: asyncFunction("tabs", "getZoom", takesCallbacks, firstArgument),
-            setZoom: asyncFunction("tabs", "setZoom", takesCallbacks, normalizeOptionalTabArguments),
-            getZoomSettings: asyncFunction("tabs", "getZoomSettings", takesCallbacks, firstArgument),
-            setZoomSettings: asyncFunction("tabs", "setZoomSettings", takesCallbacks, normalizeTabArguments, nothing),
-            warmup: asyncFunction("tabs", "warmup", takesCallbacks, firstArgument, nothing),
-            detectLanguage: asyncFunction("tabs", "detectLanguage", takesCallbacks, firstArgument),
+            query: tabsFunction("query"),
+            get: tabsFunction("get"),
+            getCurrent: tabsFunction("getCurrent", () => []),
+            create: tabsFunction("create"),
+            update: tabsFunction("update", normalizeTabArguments),
+            remove: tabsFunction("remove"),
+            reload: tabsFunction("reload", normalizeTabArguments),
+            discard: tabsFunction("discard"),
+            move: tabsFunction("move", firstTwoArguments),
+            highlight: tabsFunction("highlight"),
+            duplicate: tabsFunction("duplicate", args => [args[0], args[1] ?? null]),
+            goBack: tabsFunction("goBack"),
+            goForward: tabsFunction("goForward"),
+            getZoom: tabsFunction("getZoom"),
+            setZoom: tabsFunction("setZoom", normalizeOptionalTabArguments),
+            getZoomSettings: tabsFunction("getZoomSettings"),
+            setZoomSettings: tabsFunction("setZoomSettings", normalizeTabArguments, nothing),
+            warmup: tabsFunction("warmup", firstArgument, nothing),
+            detectLanguage: tabsFunction("detectLanguage"),
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/captureVisibleTab
             // NB: The browser gives extensions no pictures of pages. Nothing grants activeTab, so an extension without
             //     the permission for every host is refused as one that the user did not invoke.
@@ -1605,35 +1958,23 @@
             print() {
                 throw new ErrorConstructor("tabs.print() is not supported");
             },
-            printPreview: stubFunction(takesCallbacks, () => {
-                throw new ErrorConstructor("tabs.printPreview() is not supported");
-            }),
+            printPreview: notSupported(takesCallbacks, "tabs.printPreview"),
             saveAsPDF: stubFunction(takesCallbacks, () => "not_saved"),
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/moveInSuccession
             // NB: The browser keeps no successor of a tab, which each tab says with its successorTabId.
-            moveInSuccession: stubFunction(takesCallbacks, () => {
-                throw new ErrorConstructor("tabs.moveInSuccession() is not supported");
-            }),
+            moveInSuccession: notSupported(takesCallbacks, "tabs.moveInSuccession"),
             // NB: The browser has no groups of tabs.
-            group: stubFunction(takesCallbacks, () => {
-                throw new ErrorConstructor("tabs.group() is not supported");
-            }),
-            ungroup: stubFunction(takesCallbacks, () => {
-                throw new ErrorConstructor("tabs.ungroup() is not supported");
-            }),
+            group: notSupported(takesCallbacks, "tabs.group"),
+            ungroup: notSupported(takesCallbacks, "tabs.ungroup"),
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/sendMessage
             connect: connectToTab,
-            sendMessage: asyncFunction("tabs", "sendMessage", takesCallbacks, args => [
-                args[0] ?? null,
-                args[1],
-                args[2] ?? null,
-            ]),
+            sendMessage: tabsFunction("sendMessage", args => [args[0] ?? null, args[1], args[2] ?? null]),
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/executeScript
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/insertCSS
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/removeCSS
-            executeScript: asyncFunction("tabs", "executeScript", takesCallbacks, normalizeTabArguments),
-            insertCSS: asyncFunction("tabs", "insertCSS", takesCallbacks, normalizeTabArguments),
-            removeCSS: asyncFunction("tabs", "removeCSS", takesCallbacks, normalizeTabArguments),
+            executeScript: tabsFunction("executeScript", normalizeTabArguments),
+            insertCSS: tabsFunction("insertCSS", normalizeTabArguments),
+            removeCSS: tabsFunction("removeCSS", normalizeTabArguments),
         };
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/hide
         // NB: The browser hides no tab, so hide() answers that it hid none.
@@ -1642,25 +1983,45 @@
             tabs.show = stubFunction(takesCallbacks, nothing);
         }
         for (let i = 0; i < tabsEventNames.length; ++i)
-            tabs[tabsEventNames[i]] = call(MapPrototypeGet, tabsEvents, tabsEventNames[i]).event;
-        // NB: These never fire: a tab keeps its ID, its window and its place, no tab is highlighted but the active one,
-        //     and pages are not zoomed by extensions.
-        const inertTabsEvents = ["onReplaced", "onMoved", "onAttached", "onDetached", "onHighlighted"];
+            tabs[tabsEventNames[i]] = call(MapPrototypeGet, tabsEvents, `tabs.${tabsEventNames[i]}`).event;
+        // NB: This never fires: a tab keeps its ID.
+        const inertTabsEvents = ["onReplaced"];
         if (bootstrap.manifest.manifest_version === 2)
             call(ArrayPrototypePush, inertTabsEvents, "onActiveChanged", "onHighlightChanged", "onSelectionChanged");
         for (let i = 0; i < inertTabsEvents.length; ++i) tabs[inertTabsEvents[i]] = makeEvent().event;
         const api = { runtime, i18n, extension };
         // NB: Only an extension with the storage permission has the storage API.
         if (bootstrap.storage !== null) api.storage = buildStorage(takesCallbacks);
-        if (isContentScript) return api;
+        if (isContentScript) {
+            addSchemaEnums(api, true);
+            return api;
+        }
         api.tabs = tabs;
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/windows
+        const windowsEvent = name => call(MapPrototypeGet, tabsEvents, `windows.${name}`).event;
+        api.windows = {
+            WINDOW_ID_NONE: -1,
+            WINDOW_ID_CURRENT: windowIdCurrent,
+            get: windowsFunction("get", firstTwoArguments),
+            getCurrent: windowsFunction("getCurrent"),
+            getLastFocused: windowsFunction("getLastFocused"),
+            getAll: windowsFunction("getAll"),
+            create: windowsFunction("create"),
+            update: windowsFunction("update", firstTwoArguments),
+            remove: windowsFunction("remove", firstArgument, nothing),
+            onCreated: windowsEvent("onCreated"),
+            onRemoved: windowsEvent("onRemoved"),
+            onFocusChanged: windowsEvent("onFocusChanged"),
+            // NB: The other browser does not tell when a window moves or changes size either.
+            onBoundsChanged: makeEvent().event,
+        };
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions
         // NB: The permissions of the extension never change, so onAdded and onRemoved never fire.
         api.permissions = {
-            contains: asyncFunction("permissions", "contains", takesCallbacks, firstArgument),
-            getAll: asyncFunction("permissions", "getAll", takesCallbacks, () => []),
-            request: asyncFunction("permissions", "request", takesCallbacks, firstArgument),
-            remove: asyncFunction("permissions", "remove", takesCallbacks, firstArgument),
+            contains: permissionsFunction("contains"),
+            getAll: permissionsFunction("getAll", () => []),
+            request: permissionsFunction("request"),
+            remove: permissionsFunction("remove"),
             onAdded: makeEvent().event,
             onRemoved: makeEvent().event,
         };
@@ -1669,37 +2030,46 @@
         // NB: Only an extension with the scripting permission has the scripting API.
         if (hasPermission("scripting")) api.scripting = buildScripting(takesCallbacks);
         if (bootstrap.manifest.manifest_version === 2) api.contentScripts = buildContentScripts(takesCallbacks);
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/cookies
+        if (hasPermission("cookies")) {
+            const cookiesFunction = hubFunctions("cookies", takesCallbacks);
+            api.cookies = {
+                get: cookiesFunction("get"),
+                getAll: cookiesFunction("getAll"),
+                set: cookiesFunction("set"),
+                remove: cookiesFunction("remove"),
+                getAllCookieStores: cookiesFunction("getAllCookieStores", () => []),
+                onChanged: onCookieChanged.event,
+            };
+        }
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/dns/resolve
         if (hasPermission("dns")) {
             api.dns = {
-                resolve: asyncFunction("dns", "resolve", takesCallbacks, args => [args[0], args[1] ?? []]),
+                resolve: hubFunctions("dns", takesCallbacks)("resolve", args => [args[0], args[1] ?? []]),
             };
         }
         addStubs(api, takesCallbacks);
         // NB: Only an extension with the webNavigation permission has the webNavigation API.
         if (bootstrap.webNavigation === true) {
+            const webNavigationFunction = hubFunctions("webNavigation", takesCallbacks);
             const webNavigation = {
                 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/getFrame
-                getFrame: asyncFunction("webNavigation", "getFrame", takesCallbacks, firstArgument),
+                getFrame: webNavigationFunction("getFrame"),
                 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/getAllFrames
-                getAllFrames: asyncFunction("webNavigation", "getAllFrames", takesCallbacks, firstArgument),
+                getAllFrames: webNavigationFunction("getAllFrames"),
             };
             for (let i = 0; i < webNavigationEventNames.length; ++i)
                 webNavigation[webNavigationEventNames[i]] = webNavigationEvents[webNavigationEventNames[i]];
             api.webNavigation = webNavigation;
         }
         // NB: Only an extension with the webRequest permission has the webRequest API.
-        if (bootstrap.webRequest !== null) {
-            const resourceTypes = {};
-            const types = bootstrap.webRequest.resourceTypes;
-            for (let i = 0; i < types.length; ++i) resourceTypes[call(StringPrototypeToUpperCase, types[i])] = types[i];
+        if (bootstrap.webRequest === true) {
             const webRequest = {
                 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/handlerBehaviorChanged
                 // NB: No memory cache serves a response to a request that a listener may see, and no cache keeps what a
                 //     listener changed, so there is nothing to flush.
                 handlerBehaviorChanged: stubFunction(takesCallbacks, nothing),
                 MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20,
-                ResourceType: ObjectFreeze(resourceTypes),
             };
             for (let i = 0; i < webRequestEventNames.length; ++i)
                 webRequest[webRequestEventNames[i]] = webRequestEvents[webRequestEventNames[i]];
@@ -1709,6 +2079,7 @@
         if (bootstrap.action !== null) api[bootstrap.action] = buildAction(bootstrap.action, takesCallbacks);
         // NB: Only an extension with the publicSuffix permission has the publicSuffix API.
         if (bootstrap.publicSuffix === true) api.publicSuffix = publicSuffixAPI;
+        addSchemaEnums(api, false);
         return api;
     }
 
@@ -1818,9 +2189,9 @@
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/pageAction
     // The API of the extension's toolbar button, whose state the Hub keeps.
     function buildAction(namespaceName, takesCallbacks) {
-        const getter = name => asyncFunction(namespaceName, name, takesCallbacks, firstArgument);
-        // NB: A setter resolves with nothing.
-        const setter = name => asyncFunction(namespaceName, name, takesCallbacks, firstArgument, nothing);
+        const hubFunction = hubFunctions(namespaceName, takesCallbacks);
+        const getter = name => hubFunction(name);
+        const setter = name => hubFunction(name, firstArgument, nothing);
         const action = {
             getTitle: getter("getTitle"),
             setTitle: setter("setTitle"),
@@ -1836,9 +2207,7 @@
                 )
             ),
             // NB: Only the user opens the popup of an extension.
-            openPopup: stubFunction(takesCallbacks, () => {
-                throw new ErrorConstructor(`${namespaceName}.openPopup() is not supported`);
-            }),
+            openPopup: notSupported(takesCallbacks, `${namespaceName}.openPopup`),
             onClicked: onActionClicked.event,
         };
         if (namespaceName === "pageAction") {
@@ -1850,25 +2219,13 @@
         action.getBadgeText = getter("getBadgeText");
         action.setBadgeText = setter("setBadgeText");
         action.getBadgeBackgroundColor = getter("getBadgeBackgroundColor");
-        action.setBadgeBackgroundColor = asyncFunction(
-            namespaceName,
-            "setBadgeBackgroundColor",
-            takesCallbacks,
-            badgeColorDetailsForHub,
-            nothing
-        );
+        action.setBadgeBackgroundColor = hubFunction("setBadgeBackgroundColor", badgeColorDetailsForHub, nothing);
         action.getBadgeTextColor = getter("getBadgeTextColor");
-        action.setBadgeTextColor = asyncFunction(
-            namespaceName,
-            "setBadgeTextColor",
-            takesCallbacks,
-            badgeColorDetailsForHub,
-            nothing
-        );
+        action.setBadgeTextColor = hubFunction("setBadgeTextColor", badgeColorDetailsForHub, nothing);
         action.enable = setter("enable");
         action.disable = setter("disable");
         action.isEnabled = getter("isEnabled");
-        action.getUserSettings = asyncFunction(namespaceName, "getUserSettings", takesCallbacks, () => []);
+        action.getUserSettings = hubFunction("getUserSettings", () => []);
         // FIXME: Fire onUserSettingsChanged as the user puts the button in the toolbar or takes it out.
         if (namespaceName === "action") action.onUserSettingsChanged = makeEvent().event;
         return action;
@@ -1881,7 +2238,7 @@
         // NB: The types are those of Web::WebExtensions::ExtensionViewType.
         let type = 0;
         let tabId = -1;
-        let inWindow = false;
+        let windowId = -1;
         if (fetchProperties !== undefined && fetchProperties !== null) {
             if (typeof fetchProperties !== "object") throw new TypeErrorConstructor("The properties are not an object");
             const viewType = fetchProperties.type;
@@ -1900,14 +2257,13 @@
             const window = fetchProperties.windowId;
             if (window !== undefined && window !== null) {
                 if (!NumberIsInteger(window)) throw new TypeErrorConstructor("The window ID is not an integer");
-                // NB: WINDOW_ID_NONE asks for views of any window.
-                if (window !== -1) {
-                    if (window !== windowId && window !== windowIdCurrent) return [];
-                    inWindow = true;
-                }
+                // NB: WINDOW_ID_NONE asks for views of any window, WINDOW_ID_CURRENT for those of the caller's window, and
+                //     no window has an ID above the largest safe integer.
+                if (window < windowIdCurrent || window > NumberMaxSafeInteger) return [];
+                windowId = window;
             }
         }
-        return views(type, tabId, inWindow);
+        return views(type, tabId, windowId);
     }
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getContexts
@@ -1939,7 +2295,7 @@
         // NB: The types are those of Web::WebExtensions::ExtensionViewType.
         const contextTypes = [null, "TAB", "POPUP", "BACKGROUND"];
         const documentOrigin = new URLConstructor(bootstrap.baseURL).origin;
-        const described = views(0, -1, false, true);
+        const described = views(0, -1, -1, true);
         const contexts = [];
         for (let i = 0; i < described.length; ++i) {
             const view = described[i];
@@ -1955,7 +2311,7 @@
                 frameId: 0,
                 incognito: false,
                 tabId: view[2],
-                windowId: contextType === "BACKGROUND" ? -1 : windowId,
+                windowId: view[4],
             };
             let matches = incognito !== true;
             for (let j = 0; matches && j < filters.length; ++j)
@@ -1967,7 +2323,7 @@
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/extension/getBackgroundPage
     function getBackgroundPage() {
-        const pages = views(3, -1, false);
+        const pages = views(3, -1, -1);
         return pages.length > 0 ? pages[0] : null;
     }
 

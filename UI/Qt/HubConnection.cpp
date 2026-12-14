@@ -398,6 +398,13 @@ void HubConnection::app_open_view_in_new_tab(u64 view_id, Optional<u64> source_v
     Application::the().open_view_in_new_tab(view_id, source_view_id, is_private, activate_tab);
 }
 
+void HubConnection::window_request(WebView::WindowRequest request)
+{
+    Application::the().do_window_request(request, [this, request_id = request.id](Optional<String> error, Optional<u64> window_key) {
+        async_window_request_done(request_id, move(error), window_key);
+    });
+}
+
 void HubConnection::app_display_error_dialog(String message)
 {
     Application::the().display_error_dialog(message);
@@ -1302,10 +1309,10 @@ void HubConnection::view_close_select_dropdown(u64 view_id)
         view->on_close_select_dropdown();
 }
 
-void HubConnection::view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)
+void HubConnection::view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_select_dropdown)
-        view->on_request_select_dropdown(request_id, move(content_position), move(minimum_width), move(items));
+        view->on_request_select_dropdown(request_id, move(content_position), move(minimum_width), move(item_font_size), move(items));
 }
 
 void HubConnection::view_picture_in_picture_control_activated(u64 view_id, Compositing::PictureInPictureControl control)

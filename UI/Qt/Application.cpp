@@ -150,6 +150,9 @@
 #    include <AK/TemporaryChange.h>
 #    include <AK/Windows.h>
 #    include <QAbstractNativeEventFilter>
+#    include <QAccessible>
+#    include <objbase.h>
+#    include <uiautomation.h>
 #endif
 
 template<>
@@ -308,6 +311,21 @@ private:
     bool m_is_delivering { false };
 };
 
+class NativeWindowsAccessibilityRequestEventFilter : public QAbstractNativeEventFilter {
+public:
+    bool nativeEventFilter(QByteArray const& event_type, void* message, qintptr* result) override
+    {
+        if (event_type != QByteArrayLiteral("windows_generic_MSG") || QAccessible::isActive())
+            return false;
+        auto const* msg = static_cast<MSG const*>(message);
+        if (msg->message != WM_GETOBJECT || static_cast<LONG>(msg->lParam) == UiaRootObjectId)
+            return false;
+        if (result)
+            *result = 0;
+        return true;
+    }
+};
+
 #endif
 
 static constexpr int new_window_cascade_offset = 32;
@@ -343,6 +361,7 @@ public:
         installEventFilter(&m_plain_text_event_filter);
 #if defined(AK_OS_WINDOWS)
         installNativeEventFilter(&m_dispatcher_event_filter);
+        installNativeEventFilter(&m_accessibility_request_event_filter);
 #endif
 
         // Suppress some warnings that end up flooding the console when Orca is in use. QSpiAccessibleBridge logs both
@@ -456,6 +475,7 @@ public:
     PlainTextEventFilter m_plain_text_event_filter;
 #if defined(AK_OS_WINDOWS)
     NativeWindowsDispatcherEventFilter m_dispatcher_event_filter;
+    NativeWindowsAccessibilityRequestEventFilter m_accessibility_request_event_filter;
 #endif
 
 #if defined(AK_OS_MACOS)
@@ -1376,9 +1396,11 @@ Optional<String> Application::system_font_family() const
 #endif
 }
 
-BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, ShowWindow show_window, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation)
+BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, ShowWindow show_window, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation, Function<void(BrowserWindow&)> const& arrange)
 {
     auto* window = new BrowserWindow(initial_urls, is_popup_window, is_private, hub_view_id);
+    // NB: The Hub hears of the window once, as it shows, with its tabs and its frame as arrange() left them.
+    auto batch = window->batch_reports_to_hub();
 
     auto should_focus_location_editor = initial_urls.size() == 1 && initial_urls.first() == Application::settings().new_tab_page_url();
     if (should_focus_location_editor) {
@@ -1397,6 +1419,8 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Win
         else
             tab.navigate(initial_urls[initial_url_index - 1]);
     });
+    if (arrange)
+        arrange(*window);
 
     if (should_focus_location_editor && show_window == ShowWindow::Yes) {
         QTimer::singleShot(0, window, [window] {
@@ -2155,6 +2179,173 @@ static BrowserWindow* window_for_view(RemoteView const& view)
             return window;
     }
     return nullptr;
+}
+
+// The window that reported to the Hub with the key, which is never a private one.
+static BrowserWindow* window_with_hub_key(u64 key)
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget); window && window->hub_window_key() == key && window->is_private() == WebView::IsPrivate::No)
+            return window;
+    }
+    return nullptr;
+}
+
+// The tab that shows the view, with its window, if a window that is not private has it.
+static Tab* tab_with_view(u64 view_id, BrowserWindow*& window)
+{
+    auto* view = RemoteView::find(view_id);
+    window = view ? window_for_view(*view) : nullptr;
+    if (!window || window->is_private() == WebView::IsPrivate::Yes)
+        return nullptr;
+    return window->tab_for_view(*view);
+}
+
+static Optional<String> move_tabs_for_extension(Vector<WebView::TabMove> const& moves)
+{
+    // NB: Every tab and window is checked before any tab moves, as other browsers do, so that a call that fails moves
+    //     nothing.
+    for (auto const& tab_move : moves) {
+        BrowserWindow* window = nullptr;
+        if (!tab_with_view(tab_move.view_id, window) || !window_with_hub_key(tab_move.window_key))
+            return "The tab or the window is gone"_string;
+    }
+    for (auto const& tab_move : moves) {
+        BrowserWindow* window = nullptr;
+        auto* tab = tab_with_view(tab_move.view_id, window);
+        auto* target = window_with_hub_key(tab_move.window_key);
+        if (!tab || !target)
+            continue;
+        auto index = static_cast<int>(min(tab_move.index, static_cast<u32>(NumericLimits<int>::max())));
+        // NB: The index is where the tab ends up, as other browsers place it. A tab that moves to another window does
+        //     not become its active tab, as in other browsers.
+        if (target == window)
+            window->move_tab(window->tab_index(tab), index);
+        else
+            window->move_tab_to_window(window->tab_index(tab), *target, index, Web::HTML::ActivateTab::No);
+    }
+    return {};
+}
+
+// NB: The bounds are those of the frame, as the window reports them, and the geometry is that of the inside. A bound that
+//     the request does not give stays as it is.
+static void set_window_frame(BrowserWindow& window, WebView::WindowRequest const& request)
+{
+    auto frame = window.frameGeometry();
+    auto inside = window.geometry();
+    auto left = request.left.value_or(frame.x()) + (inside.x() - frame.x());
+    auto top = request.top.value_or(frame.y()) + (inside.y() - frame.y());
+    auto width = request.width.value_or(frame.width()) - (frame.width() - inside.width());
+    auto height = request.height.value_or(frame.height()) - (frame.height() - inside.height());
+    window.setGeometry(left, top, max(width, 1), max(height, 1));
+}
+
+static void set_window_state(BrowserWindow& window, WebView::WindowState state)
+{
+    // NB: A page in full screen leaves it first, as that gives the window back the state it had before the page.
+    if (window.fullscreen_mode().is_api_fullscreen())
+        window.fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::UI);
+    switch (state) {
+    case WebView::WindowState::Normal:
+        window.showNormal();
+        return;
+    case WebView::WindowState::Minimized:
+        window.showMinimized();
+        return;
+    case WebView::WindowState::Maximized:
+        window.showMaximized();
+        return;
+    case WebView::WindowState::Fullscreen:
+        window.showFullScreen();
+        return;
+    }
+}
+
+static Optional<Web::DevicePixels> device_pixels(Optional<i32> value)
+{
+    return value.has_value() ? Optional<Web::DevicePixels> { *value } : Optional<Web::DevicePixels> {};
+}
+
+void Application::do_window_request(WebView::WindowRequest const& request, Function<void(Optional<String> error, Optional<u64> window_key)> on_done)
+{
+    using Kind = WebView::WindowRequest::Kind;
+    BrowserWindow* window = nullptr;
+    auto* tab = request.view_id.has_value() ? tab_with_view(*request.view_id, window) : nullptr;
+    if (request.view_id.has_value() && !tab) {
+        on_done("The tab is gone"_string, {});
+        return;
+    }
+    if (request.kind == Kind::MoveTabs) {
+        on_done(move_tabs_for_extension(request.moves), {});
+        return;
+    }
+    if (request.kind == Kind::ActivateTab || request.kind == Kind::SetTabPinned) {
+        if (request.kind == Kind::ActivateTab)
+            window->activate_tab(window->tab_index(tab));
+        else if (request.pinned)
+            window->pin_tab(*tab);
+        else
+            window->unpin_tab(*tab);
+        on_done({}, {});
+        return;
+    }
+    if (request.kind == Kind::OpenWindow) {
+        // NB: What the request does not give is as for a window that the user opens.
+        auto configuration = configuration_for_new_window();
+        auto has_bounds = request.left.has_value() || request.top.has_value() || request.width.has_value() || request.height.has_value();
+        if (has_bounds || request.state.has_value()) {
+            configuration.x = device_pixels(request.left).value_or(configuration.x.value_or(0));
+            configuration.y = device_pixels(request.top).value_or(configuration.y.value_or(0));
+            configuration.width = device_pixels(request.width).value_or(configuration.width.value_or(0));
+            configuration.height = device_pixels(request.height).value_or(configuration.height.value_or(0));
+            configuration.maximized = false;
+        }
+        auto is_popup = request.is_popup ? BrowserWindow::IsPopupWindow::Yes : BrowserWindow::IsPopupWindow::No;
+        auto urls = request.urls;
+        if (!tab && urls.is_empty())
+            urls.append(Application::settings().new_tab_page_url());
+        auto& new_window = this->new_window(tab ? Vector<URL::URL> {} : urls, configuration, is_popup, WebView::IsPrivate::No, {}, ShowWindow::Yes, {}, [&](BrowserWindow& new_window) {
+            if (tab)
+                window->move_tab_to_window(window->tab_index(tab), new_window, 0);
+            if (has_bounds)
+                set_window_frame(new_window, request);
+            if (request.state.has_value())
+                set_window_state(new_window, *request.state);
+        });
+        on_done({}, new_window.hub_window_key());
+        return;
+    }
+    auto* target = window_with_hub_key(request.window_key);
+    if (!target) {
+        on_done("The window is gone"_string, {});
+        return;
+    }
+    if (request.kind == Kind::ChangeWindow) {
+        if (request.state.has_value())
+            set_window_state(*target, *request.state);
+        // NB: A bound that the request does not give stays as it is. The Hub takes bounds only with the normal state.
+        if (request.left.has_value() || request.top.has_value() || request.width.has_value() || request.height.has_value()) {
+            if (!request.state.has_value() && (target->isMaximized() || target->isFullScreen() || target->isMinimized()))
+                target->showNormal();
+            set_window_frame(*target, request);
+        }
+        if (request.focused == true)
+            target->bring_to_front();
+        if (request.draw_attention)
+            QApplication::alert(target);
+        on_done({}, {});
+        return;
+    }
+    // NB: The window closes as when the user closes it, once its pages may close.
+    if (!target->may_stop_active_downloads_on_close()) {
+        on_done("The window was not closed"_string, {});
+        return;
+    }
+    target->request_close_preflight([target = QPointer { target }, on_done = move(on_done)](bool approved) mutable {
+        if (approved && target)
+            target->close();
+        on_done(approved ? Optional<String> {} : "The window was not closed"_string, {});
+    });
 }
 
 OwnPtr<WebView::MediaSessionPlatformBackend> Application::create_media_session_platform_backend()

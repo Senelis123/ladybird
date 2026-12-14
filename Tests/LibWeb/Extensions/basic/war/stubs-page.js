@@ -30,6 +30,14 @@
         `notifications.create(): ${await settle(browser.notifications.create({ type: "basic", title: "t", message: "m" }))}`
     );
     report(`notifications.onClosed: ${JSON.stringify(await closed)}`);
+    const closedInBrowser = new Promise(resolve =>
+        browser.notifications.onClosed.addListener(function listener(...args) {
+            browser.notifications.onClosed.removeListener(listener);
+            resolve(args);
+        })
+    );
+    chrome.notifications.create("from-chrome", { type: "basic", title: "t", message: "m" });
+    report(`chrome notification closes in browser: ${JSON.stringify(await closedInBrowser)}`);
     report(
         `notifications.create("id"): ${await settle(browser.notifications.create("id", { type: "basic", title: "t", message: "m" }))}`
     );
@@ -40,26 +48,28 @@
         `notifications events: ${["onClicked", "onButtonClicked", "onClosed", "onShown"].every(name => isEvent(browser.notifications[name]))}`
     );
 
-    report(`contextMenus.create({id}): ${JSON.stringify(browser.contextMenus.create({ id: "item", title: "Item" }))}`);
-    report(`contextMenus.create(): ${typeof browser.contextMenus.create({ title: "Other" })}`);
-    await new Promise(resolve => chrome.contextMenus.create({ id: "called", title: "Called" }, resolve));
-    report("contextMenus.create() calls its callback");
-    report(`contextMenus.update(): ${await settle(browser.contextMenus.update("item", { title: "New" }))}`);
-    report(`contextMenus.removeAll(): ${await settle(browser.contextMenus.removeAll())}`);
     report(`contextMenus.onClicked: ${isEvent(browser.contextMenus.onClicked)}`);
 
     report(`commands.getAll(): ${await settle(browser.commands.getAll())}`);
+    report(`commands.update(): ${await settle(browser.commands.update({ name: "x", shortcut: "Ctrl+Shift+Y" }))}`);
     report(`commands.onCommand: ${isEvent(browser.commands.onCommand)}`);
 
     report(
         `windows.WINDOW_ID_NONE: ${browser.windows.WINDOW_ID_NONE}, WINDOW_ID_CURRENT: ${browser.windows.WINDOW_ID_CURRENT}`
     );
     const tab = await browser.tabs.getCurrent();
-    report(`windows.getCurrent(): ${await settle(browser.windows.getCurrent())}`);
-    report(`windows.get() of the tab's window: ${await settle(browser.windows.get(tab.windowId))}`);
-    report(`windows.get(7): ${await settle(browser.windows.get(7))}`);
-    report(`windows.getAll(): ${(await browser.windows.getAll()).length}`);
-    report(`windows.create(): ${await settle(browser.windows.create({}))}`);
+    // NB: Other tests open windows at the same time, so the IDs and the number of windows vary.
+    const describeWindow = window =>
+        `the tab's window ${window.id === tab.windowId}, ${window.type}, ${window.state}, incognito ${window.incognito}`;
+    report(`windows.getCurrent(): ${describeWindow(await browser.windows.getCurrent())}`);
+    const ownWindow = await browser.windows.get(tab.windowId, { populate: true });
+    report(`windows.get() of the tab's window: ${describeWindow(ownWindow)}, tabs ${ownWindow.tabs.length}`);
+    report(`windows.get(999999999): ${await settle(browser.windows.get(999999999))}`);
+    report(
+        `windows.getAll(): has the tab's window ${(await browser.windows.getAll()).some(window => window.id === tab.windowId)}`
+    );
+    // NB: A window that no UI reported is a tab, which a popup window cannot be.
+    report(`windows.create() of a popup: ${await settle(browser.windows.create({ type: "popup" }))}`);
     report(
         `windows events: ${["onCreated", "onRemoved", "onFocusChanged", "onBoundsChanged"].every(name => isEvent(browser.windows[name]))}`
     );
@@ -68,6 +78,7 @@
         ["contains", { permissions: ["storage"] }],
         ["contains", { permissions: ["storage", "cookies"] }],
         ["contains", { origins: ["*://a.webrequest.localhost/*"] }],
+        ["contains", { origins: ["*://a.contentscript.localhost/*"] }],
         ["contains", { origins: ["https://example.com/*"] }],
         ["contains", { origins: ["not a pattern"] }],
         ["request", { permissions: ["storage"] }],
@@ -82,7 +93,9 @@
         `chrome.permissions.contains() with a callback: ${await new Promise(resolve => chrome.permissions.contains({ permissions: ["alarms"] }, resolve))}`
     );
     const all = await browser.permissions.getAll();
-    report(`permissions.getAll(): ${all.permissions.includes("storage")}, ${all.origins.length}`);
+    report(
+        `permissions.getAll(): ${all.permissions.includes("storage")}, ${all.origins.includes("*://*.contentscript.localhost/*")}`
+    );
     report(`permissions events: ${isEvent(browser.permissions.onAdded) && isEvent(browser.permissions.onRemoved)}`);
     // NB: The arguments of a listener with a filter are serialized once, which runs code of the extension once.
     let toJSONCalls = 0;
@@ -122,16 +135,26 @@
         `management.getSelf().permissions: ${self.permissions.includes("storage")}, hosts: ${self.hostPermissions.length > 0}`
     );
     report(`management.getAll: ${typeof browser.management.getAll}`);
+    report(`management.uninstallSelf(): ${await settle(browser.management.uninstallSelf())}`);
 
     const setting = browser.privacy.services.passwordSavingEnabled;
     report(`privacy.services.passwordSavingEnabled.get(): ${await settle(setting.get({}))}`);
     report(`privacy.services.passwordSavingEnabled.set(): ${await settle(setting.set({ value: true }))}`);
+    // NB: The namespaces also have the objects of their enum types, which are no settings.
+    const settingNames = namespace =>
+        Object.keys(namespace)
+            .filter(name => typeof namespace[name].get === "function")
+            .sort();
+    // NB: Extensions may control these, which extension-privacy-settings does while other tests run.
+    const controllable = ["networkPredictionEnabled", "webRTCIPHandlingPolicy", "hyperlinkAuditingEnabled"];
     for (const [group, names] of Object.entries(browser.privacy)) {
-        for (const name of Object.keys(names).sort())
+        for (const name of settingNames(names).filter(name => !controllable.includes(name)))
             report(`privacy.${group}.${name}: ${await settle(browser.privacy[group][name].get({}))}`);
     }
+    for (const name of settingNames(browser.browserSettings))
+        report(`browserSettings.${name}: ${await settle(browser.browserSettings[name].get({}))}`);
     report(
-        `privacy.websites.hyperlinkAuditingEnabled.clear(): ${await settle(browser.privacy.websites.hyperlinkAuditingEnabled.clear({}))}`
+        `browserSettings.verticalTabs.set(): ${await settle(chrome.browserSettings.verticalTabs.set({ value: true }))}`
     );
 
     report(`browserAction.getTitle(): ${await settle(browser.browserAction.getTitle({}))}`);
@@ -156,8 +179,8 @@
         })
     );
     await new Promise(resolve =>
-        chrome.windows.get(7, () => {
-            report(`chrome.windows.get(7, callback): lastError: ${chrome.runtime.lastError.message}`);
+        chrome.windows.get(999999999, () => {
+            report(`chrome.windows.get(999999999, callback): lastError: ${chrome.runtime.lastError.message}`);
             resolve();
         })
     );

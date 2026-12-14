@@ -38,9 +38,11 @@ set(SOURCES
     ExtensionActions.cpp
     ExtensionBackgroundPage.cpp
     ExtensionContentScripts.cpp
+    ExtensionCookies.cpp
     ExtensionPopup.cpp
     ExtensionPorts.cpp
     ExtensionRegistry.cpp
+    ExtensionMenus.cpp
     ExtensionTabs.cpp
     ExtensionToolbarIcons.cpp
     ExtensionWebNavigation.cpp
@@ -82,6 +84,7 @@ set(SOURCES
     PlatformFeatureDecisions.cpp
     Process.cpp
     ProcessManager.cpp
+    ProcessResponsiveness.cpp
     ProcessSnapshot.cpp
     SecurityKey.cpp
     TabDiscarder.cpp
@@ -180,6 +183,8 @@ set(GENERATED_SOURCES ${CURRENT_LIB_GENERATED})
 
 compile_ipc(UIProcessServer.ipc UIProcessServerEndpoint.h)
 compile_ipc(UIProcessClient.ipc UIProcessClientEndpoint.h)
+compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControl.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h)
+compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControlClient.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h)
 
 set(GENERATED_SOURCES
     ${GENERATED_SOURCES}
@@ -231,7 +236,7 @@ if (LADYBIRD_ENABLE_UPDATE_CHECK)
 endif()
 
 target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibSandbox LibWebCommon)
-target_link_libraries(LibWebView PRIVATE LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
+target_link_libraries(LibWebView PRIVATE LibAudio LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMediaClient LibMediaCodecs LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h)
 # The crate calls OpenSSL through libcrypto_rust, which leaves linking it to its users.

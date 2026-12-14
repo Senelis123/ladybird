@@ -82,13 +82,6 @@ void handle_request(WebContentPage& page, Extension& extension, Web::HTML::Cross
         Application::the().extensions_did_change();
 }
 
-// The user invoked the extension in the tab, with a click on its toolbar button.
-static void extension_was_invoked(Extension&, ViewImplementation&)
-{
-    // FIXME: Grant the extension the host of the tab for activeTab, and let a call of permissions.request() that the
-    //        click handles ask the user.
-}
-
 // The last click on the toolbar button of each extension that fired onClicked, until a document of the extension says it
 // listens, or all say they do not, which the terminal notes for the developer.
 // NB: A document that goes away never answers, so only the last click of each extension waits for answers.
@@ -145,13 +138,20 @@ ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id)
         return "No extension has this ID"_string;
     if (!ExtensionTabs::is_tab(tab))
         return "Only a tab has the toolbar buttons of extensions"_string;
+    if (!ExtensionTabs::tab_json(*extension, tab).has_value())
+        return "The tab is in no window yet"_string;
     auto state = extension->action_state(tab.view_id());
     if (!state.has_value())
         return "The extension has no toolbar button"_string;
     // NB: A disabled button does nothing, as a page action that is not shown for the tab does.
     if (!state->enabled)
         return {};
-    extension_was_invoked(*extension, tab);
+    extension->grant_active_tab(tab);
+    // FIXME: Let a call of permissions.request() that the click handles ask the user.
+    // NB: The click granted activeTab, so the tab of the event may tell more.
+    auto tab_json = ExtensionTabs::tab_json(*extension, tab);
+    if (!tab_json.has_value())
+        return "The tab is in no window yet"_string;
     if (state->popup_url_path.has_value())
         return Application::the().open_extension_popup(tab, extension_id);
 
@@ -159,7 +159,7 @@ ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id)
     // NB: The click is a left click with no modifier keys, as the UI tells of no other. A document that has yet to commit
     //     may listen already, as its scripts run before it commits.
     auto event_name = MUST(String::formatted("{}.onClicked", *extension->action_namespace()));
-    auto arguments = MUST(String::formatted("[{},{{\"modifiers\":[],\"button\":0}}]", ExtensionTabs::tab_json(*extension, tab)));
+    auto arguments = MUST(String::formatted("[{},{{\"modifiers\":[],\"button\":0}}]", *tab_json));
     ClickAwaitingListeners click { .token = Extension::allocate_event_token(), .event_name = event_name, .awaited_documents = {} };
     WebContentPage::for_each_extension_document(*extension, IsPrivate::No, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
         click.awaited_documents.set(document_id, &page);

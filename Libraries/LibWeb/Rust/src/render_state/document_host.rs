@@ -121,6 +121,9 @@ pub struct DocumentHost {
     marks: RefCell<HostMarks>,
     /// The rules the host published to each of its document's style sheets.
     published_rules: PublishedRules,
+    /// The compiled programs the document's sheets share.
+    shared_compiled_sheets: crate::css::style::shared_sheets::SharedCompiledSheets,
+    non_author_sheets: crate::css::style::non_author_sheets::NonAuthorSheets,
     /// What the host learned of its document's style engine.
     engine_memo: crate::css::style::engine_calls::EngineMemo,
     /// The facts of the render state as the host's last job or frame left it, which a frame in flight forgets.
@@ -131,8 +134,6 @@ pub struct DocumentHost {
     selector_tested_attribute_names: RefCell<crate::css::style::SelectorAttributeNames>,
     /// What an arrival has to carry to reach a `:has()` anchor, as its last job left it.
     relational_arrival_keys: RefCell<std::sync::Arc<crate::css::style::RelationalArrivalKeys>>,
-    /// The keys the host was last told of, kept alive for as long as it reads them.
-    lent_relational_arrival_keys: RefCell<std::sync::Arc<crate::css::style::RelationalArrivalKeys>>,
     /// The ticks the render clock hands the lanes of the document's presented frames.
     ticks: Arc<ClockTicks>,
     /// The steps the hover of the lanes decided that the last rendering update took in, which the host runs as the lanes
@@ -240,12 +241,13 @@ impl DocumentHost {
                 written_beside_flight: Vec::new(),
             }),
             published_rules: PublishedRules::default(),
+            shared_compiled_sheets: Default::default(),
+            non_author_sheets: Default::default(),
             engine_memo: Default::default(),
             facts: Cell::new(None),
             selector_value_text_names: RefCell::default(),
             selector_tested_attribute_names: RefCell::default(),
             relational_arrival_keys: RefCell::default(),
-            lent_relational_arrival_keys: RefCell::default(),
             ticks: ClockTicks::new(document),
             lane_transitions: RefCell::default(),
             adopts_lane_transitions: Cell::default(),
@@ -304,6 +306,14 @@ impl DocumentHost {
     /// The rules the host published to each of its document's style sheets, which it reads in place of the engine's.
     pub(crate) fn published_rules(&self) -> &PublishedRules {
         &self.published_rules
+    }
+
+    pub(crate) fn shared_compiled_sheets(&self) -> &crate::css::style::shared_sheets::SharedCompiledSheets {
+        &self.shared_compiled_sheets
+    }
+
+    pub(crate) fn non_author_sheets(&self) -> &crate::css::style::non_author_sheets::NonAuthorSheets {
+        &self.non_author_sheets
     }
 
     /// The style atoms of the process, which the host interns names in.
@@ -900,15 +910,6 @@ impl DocumentHost {
             .facts_where(|moves| !moves.selectors)?
             .relational_arrival_keys_version;
         Some((version, std::sync::Arc::clone(&self.relational_arrival_keys.borrow())))
-    }
-
-    /// Keeps `keys` alive until the host next asks, and answers them.
-    pub(crate) fn lend_relational_arrival_keys(
-        &self,
-        keys: std::sync::Arc<crate::css::style::RelationalArrivalKeys>,
-    ) -> std::cell::Ref<'_, crate::css::style::RelationalArrivalKeys> {
-        *self.lent_relational_arrival_keys.borrow_mut() = keys;
-        std::cell::Ref::map(self.lent_relational_arrival_keys.borrow(), |keys| &**keys)
     }
 
     /// Whether the engine's selectors read the value text of an attribute that answers to any of `keys`, where the host

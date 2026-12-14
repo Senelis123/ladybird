@@ -65,6 +65,7 @@ use crate::layout::shape::{Shape, WatchpointSet};
 use crate::layout::value::Value;
 use crate::layout::vm::VmHead;
 use crate::runtime::array_iterator::ArrayIterator;
+use crate::runtime::bound_function::BoundFunction;
 use crate::runtime::function_environment::{
     FUNCTION_ENVIRONMENT_FUNCTION_OBJECT_OFFSET, FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET,
 };
@@ -344,7 +345,7 @@ fn runtime_layout() -> RuntimeLayout {
             property_values.size
         )),
         property_iterator_property_offsets: offset(offset_of!(ObjectPropertyIteratorCacheData, property_offsets)),
-        property_iterator_fast_path_none: ObjectPropertyIteratorFastPath::None as u8,
+        property_iterator_fast_path_plain_named: ObjectPropertyIteratorFastPath::PlainNamed as u8,
         property_iterator_fast_path_packed_indexed: ObjectPropertyIteratorFastPath::PackedIndexed as u8,
         property_lookup_cache_data_pointer_mask: {
             const { assert!(PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA & !PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK == 0) };
@@ -627,6 +628,10 @@ fn dynamic_call_layout(vm: &Vm) -> DynamicCallLayout {
             registers_and_locals_and_constants_count
         )),
         shape_realm: offset(offset_of!(Shape, realm)),
+        bound_function_class: core::ptr::from_ref(BoundFunction::CLASS) as u64,
+        bound_function_target: offset(BoundFunction::TARGET_OFFSET),
+        bound_function_this: offset(BoundFunction::THIS_OFFSET),
+        bound_function_argument_count: offset(BoundFunction::ARGUMENT_COUNT_OFFSET),
         object_flag_is_raw_native_function: object_flag::IS_RAW_NATIVE_FUNCTION,
         raw_native_function_index: offset(offset_of!(NativeFunction, raw_native_function_index)),
         vm_native_function_table: offset(offset_of!(VmHead, native_function_table_data)),

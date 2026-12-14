@@ -76,10 +76,12 @@ pub use css::canvas_values;
 pub use css::image_resource_key;
 pub use css::serialize::TextSink;
 pub use css::typed_om;
+pub use html::media::media_element_playback_manager;
 pub use painting::svg_filter::build_canvas_filter;
+pub use svg::animation as svg_animation;
 pub use svg::{
     TRANSFORM_MATRIX, TRANSFORM_ROTATE, TRANSFORM_SCALE, TRANSFORM_SKEW_X, TRANSFORM_SKEW_Y, TRANSFORM_TRANSLATE,
-    gfx_path_from_path_data, parse_svg_integer, parse_svg_length_list, parse_svg_number,
+    gfx_path_from_path_data, parse_svg_angle, parse_svg_integer, parse_svg_length_list, parse_svg_number,
     parse_svg_number_optional_number, parse_svg_number_percentage, parse_svg_points, parse_svg_preserve_aspect_ratio,
     parse_svg_table_values, parse_svg_transform, parse_svg_view_box,
 };

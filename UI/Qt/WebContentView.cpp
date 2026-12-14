@@ -65,7 +65,7 @@
 
 #if defined(Q_OS_MACOS)
 #    include "WebContentViewAccessibility.h"
-#elif !defined(Q_OS_WIN)
+#else
 #    include "AccessibilityInterface.h"
 #endif
 
@@ -100,6 +100,11 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWindow>
+
+#if __has_include(<QtGui/private/qkeymapper_p.h>)
+#    define LADYBIRD_QT_HAS_KEY_MAPPER
+#    include <QtGui/private/qkeymapper_p.h>
+#endif
 
 template<>
 constexpr bool AllocatedWithSystemAllocator<QKeyEvent> = true;
@@ -227,7 +232,7 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
 
 #if defined(Q_OS_MACOS)
     install_accessibility(this);
-#elif !defined(Q_OS_WIN)
+#else
     static bool accessibility_factory_installed = false;
     if (!accessibility_factory_installed) {
         QAccessible::installFactory(accessibility_factory);
@@ -235,8 +240,6 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     }
 #endif
 
-    // Windows has no bridge for the tree, so it never fetches one.
-#if !defined(Q_OS_WIN)
     // A navigation listener rather than on_load_finish: Tab installs its own on_load_finish handler on the view right
     // after constructing it, which would replace one set here and leave the accessibility tree never requested.
     NavigationListener navigation_listener;
@@ -250,8 +253,9 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         m_report_accessibility_focus_with_next_tree = false;
         // Fetch the new page's tree only for an assistive technology: Qt's accessibility is active once one is running
         // (on Linux, AT-SPI's org.a11y.Status reports IsEnabled or ScreenReaderEnabled, which Gecko's a11y::
-        // ShouldA11yBeEnabled() checks too) or has queried a window (-[QNSView activateQtAccessibility] on macOS). One
-        // that turns up later gets the tree from accessibilityActiveChanged().
+        // ShouldA11yBeEnabled() checks too) or has queried a window (-[QNSView activateQtAccessibility] on macOS, and a
+        // request for a window's UI Automation provider on Windows). One that turns up later gets the tree from
+        // accessibilityActiveChanged().
         if (!QAccessible::isActive())
             return;
         // Once asked for the tree, WebContent sends every change to it, a new document's whole tree included, and sends
@@ -267,7 +271,6 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
     add_navigation_listener(AK::move(navigation_listener));
     QAccessible::installActivationObserver(this);
-#endif
 
     on_accessibility_tree_received = [this](u64 sequence, auto const& tree) {
         auto nodes = tree.decode();
@@ -305,7 +308,7 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         m_accessibility_manager->set_focused_node(node_id);
 #if defined(Q_OS_MACOS)
         Ladybird::post_accessibility_focus_changed(this, node_id);
-#elif !defined(Q_OS_WIN)
+#else
         // Focus leaving every element lands on the document root, as in Gecko, WebKit, and Blink. Post that the way the
         // load-time focus is posted, so a hidden tab's page can't pull Orca to its root.
         if (auto const* root = m_accessibility_manager->root(); root && node_id == root->id) {
@@ -315,8 +318,13 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         // A hidden tab's element focus stays quiet too: its page can still call focus() (from a timer, e.g.), and
         // posting that would pull Orca into a tab the user isn't looking at, through an interface hideEvent() had
         // deregistered. The tree keeps the focus, and focusInEvent() re-announces it once the tab is back.
+#    if defined(Q_OS_WIN)
+        if (!hasFocus())
+            return;
+#    else
         if (!isVisible())
             return;
+#    endif
         auto* iface = accessibility_interface_for_node(node_id);
         if (iface) {
             QAccessibleEvent focus_event(iface, QAccessible::Focus);
@@ -334,6 +342,14 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
 #if defined(Q_OS_MACOS)
     m_accessibility_manager->on_live_region_changed = [](auto text, auto live_value) {
         Ladybird::post_accessibility_announcement(text, live_value);
+    };
+#elif defined(Q_OS_WIN)
+    m_accessibility_manager->on_live_region_changed = [this](auto text, auto live_value) {
+        if (text.is_empty() || !isVisible())
+            return;
+        QAccessibleAnnouncementEvent event(this, qstring_from_ak_string(text));
+        event.setPoliteness(live_value == "assertive"sv ? QAccessible::AnnouncementPoliteness::Assertive : QAccessible::AnnouncementPoliteness::Polite);
+        QAccessible::updateAccessibility(&event);
     };
 #endif
 
@@ -420,10 +436,10 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             show_tooltip(map_point_to_global_position(position), qstring_from_utf16_string(message), *this);
     };
 
-    on_request_select_dropdown = [this](u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) {
+    on_request_select_dropdown = [this](u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items) {
         // NB: Showing the dropdown runs a nested event loop, which may destroy this view along with this callback. So it
         //     runs with nothing of the request on the stack.
-        QTimer::singleShot(0, m_select_dropdown, [this, request_id, content_position, minimum_width, items = AK::move(items), crash_count = m_select_dropdown_crash_count, refreshes_showing_menu = m_select_dropdown->isVisible() && m_select_dropdown_closes_queued == 0] {
+        QTimer::singleShot(0, m_select_dropdown, [this, request_id, content_position, minimum_width, item_font_size, items = AK::move(items), crash_count = m_select_dropdown_crash_count, refreshes_showing_menu = m_select_dropdown->isVisible() && m_select_dropdown_closes_queued == 0] {
             // NB: A request from a page that crashed since doesn't open, and neither do new options for a menu the user
             //     has closed since. The page hears that the request closed without a choice, as it can be another
             //     select's.
@@ -437,7 +453,7 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             //     dropdown opens from the top-level window instead, which can change when the tab moves to another one.
             if (m_select_dropdown->parentWidget() != this->window())
                 m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
-            m_select_dropdown->open(request_id, map_point_to_global_position(content_position), minimum_width, items);
+            m_select_dropdown->open(request_id, map_point_to_global_position(content_position), minimum_width, item_font_size, items);
         });
     };
 
@@ -477,11 +493,9 @@ WebContentView::~WebContentView()
     // NB: The dropdown can belong to the top-level window, which outlives the view.
     delete m_select_dropdown;
 
-#if !defined(Q_OS_WIN)
     QAccessible::removeActivationObserver(this);
-#endif
 
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
     // A view can be destroyed without a hide event, so deregister the accessibility interfaces here too.
     deregister_accessibility_interfaces();
 #endif
@@ -584,7 +598,7 @@ static Web::ScrollGesturePhase scroll_gesture_phase_from_qt_event(QWheelEvent co
     return Web::ScrollGesturePhase::None;
 }
 
-static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& event)
+static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
 {
     struct Mapping {
         constexpr Mapping(Qt::Key q, Web::UIEvents::KeyCode s)
@@ -634,6 +648,8 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         { Qt::Key_Colon, Web::UIEvents::Key_Colon },
         { Qt::Key_Comma, Web::UIEvents::Key_Comma },
         { Qt::Key_Control, Web::UIEvents::Key_LeftControl },
+        { Qt::Key_Copy, Web::UIEvents::Key_Copy },
+        { Qt::Key_Cut, Web::UIEvents::Key_Cut },
         { Qt::Key_D, Web::UIEvents::Key_D },
         { Qt::Key_Delete, Web::UIEvents::Key_Delete },
         { Qt::Key_Dollar, Web::UIEvents::Key_Dollar },
@@ -682,6 +698,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         { Qt::Key_PageUp, Web::UIEvents::Key_PageUp },
         { Qt::Key_ParenLeft, Web::UIEvents::Key_LeftParen },
         { Qt::Key_ParenRight, Web::UIEvents::Key_RightParen },
+        { Qt::Key_Paste, Web::UIEvents::Key_Paste },
         { Qt::Key_Percent, Web::UIEvents::Key_Percent },
         { Qt::Key_Period, Web::UIEvents::Key_Period },
         { Qt::Key_Plus, Web::UIEvents::Key_Plus },
@@ -714,6 +731,16 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         { Qt::Key_Z, Web::UIEvents::Key_Z },
     };
 
+    for (auto const& mapping : mappings) {
+        if (key == mapping.qt_key)
+            return mapping.serenity_key;
+    }
+    return Web::UIEvents::Key_Invalid;
+}
+
+static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& event)
+{
+
 #if defined(AK_OS_MACOS)
     // Qt reports the Command key as Key_Control and the Control key as Key_Meta on macOS, just as it swaps their
     // modifiers (see get_modifiers_from_qt_keyboard_modifiers()), so swap them back.
@@ -723,11 +750,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         return Web::UIEvents::Key_LeftControl;
 #endif
 
-    for (auto const& mapping : mappings) {
-        if (event.key() == mapping.qt_key)
-            return mapping.serenity_key;
-    }
-    return Web::UIEvents::Key_Invalid;
+    return get_keycode_from_qt_key(static_cast<Qt::Key>(event.key()));
 }
 
 static bool is_menu_bar_mnemonic(QKeyEvent const& event, QWidget const& window)
@@ -1289,7 +1312,7 @@ void WebContentView::dropEvent(QDropEvent* event)
 void WebContentView::focusInEvent(QFocusEvent*)
 {
     update_page_focus();
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
     // Notify Orca that the document now has focus. This handles the case where the user navigates from the address bar
     // to the document area by tabbing or clicking. The 1000ms timer in on_accessibility_tree_received skips this
     // notification when another widget had focus — so we do it here instead.
@@ -2256,7 +2279,7 @@ void WebContentView::showEvent(QShowEvent* event)
 #endif
 }
 
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
 void WebContentView::deregister_accessibility_interfaces()
 {
     // Deregister every accessibility interface this view registered, deleting each (which frees the QObject it owns).
@@ -2305,7 +2328,7 @@ void WebContentView::hideEvent(QHideEvent* event)
         enqueue_native_event(Web::MouseEvent::Type::MouseWheel, *wheel_end);
 #endif
 
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
     // When this tab becomes inactive, deregister all its accessibility interfaces from Qt's global registry.
     deregister_accessibility_interfaces();
 #endif
@@ -2399,14 +2422,19 @@ void WebContentView::update_palette(PaletteMode mode)
     update_interface_color_scheme();
 }
 
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
 void WebContentView::notify_accessibility_focus_on_document_root()
 {
     // A background tab must not post document focus: the 1s singleShot timer that schedules this is not cancelled when
     // the tab is hidden, so a tab finishing its load after the user switched away would yank the screen reader to its
     // document root. The other caller, focusInEvent, only runs with Qt focus, so the widget is visible there anyway.
+#    if defined(Q_OS_WIN)
+    if (!hasFocus())
+        return;
+#    else
     if (!isVisible())
         return;
+#    endif
 
     if (m_accessibility_manager && !m_accessibility_manager->is_empty()) {
         auto const* root = m_accessibility_manager->root();
@@ -2423,7 +2451,9 @@ void WebContentView::notify_accessibility_focus_on_document_root()
         }
     }
 }
+#endif
 
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
 // Qt's AT-SPI2 bridge sends children-changed only for ObjectDestroyed and ObjectCreated. An object that leaves needs its
 // event while it still has its old parent, so these go out before the delta is applied, and those for arrivals after.
 void WebContentView::announce_accessibility_objects_leaving(WebView::AccessibilityTreeDelta const& delta,
@@ -2721,7 +2751,9 @@ void WebContentView::announce_accessibility_objects_arriving()
         }
     }
 }
+#endif
 
+#if !defined(Q_OS_MACOS)
 // Tell Orca where the focus is: on the DOM element that holds it, or else on the document root.
 void WebContentView::announce_accessibility_focus()
 {
@@ -2761,7 +2793,7 @@ void WebContentView::did_update_accessibility_tree([[maybe_unused]] Optional<Vec
     QTimer::singleShot(100, this, [this, announce_load, report_focus, removed_ids = AK::move(removed_ids)] {
         update_accessibility_tree(this, announce_load, report_focus, removed_ids);
     });
-#elif !defined(Q_OS_WIN)
+#else
     // Prune interfaces for nodes no longer in the tree: after a change, the ones it removed; after a whole new tree,
     // every one whose node is gone.
     QList<i64> stale_ids;
@@ -2812,13 +2844,17 @@ void WebContentView::did_update_accessibility_tree([[maybe_unused]] Optional<Vec
     if (!m_posted_initial_accessibility_focus && m_accessibility_manager && !m_accessibility_manager->is_empty()) {
         m_posted_initial_accessibility_focus = true;
         QTimer::singleShot(1000, this, [this] {
+#    if defined(Q_OS_WIN)
+            if (hasFocus())
+                announce_accessibility_focus();
+#    else
             notify_accessibility_focus_on_document_root();
+#    endif
         });
     }
 #endif
 }
 
-#if !defined(Q_OS_WIN)
 void WebContentView::fetch_accessibility_tree()
 {
     m_requested_accessibility_tree = true;
@@ -2837,7 +2873,6 @@ void WebContentView::accessibilityActiveChanged(bool active)
     m_report_accessibility_focus_with_next_tree = !is_loading();
     fetch_accessibility_tree();
 }
-#endif
 
 // A screen's geometry changes when its resolution or scale does, and its available geometry when the dock or a
 // taskbar changes size, so each is reported as it happens.
@@ -3326,6 +3361,20 @@ static Web::UIEvents::KeyCode get_physical_key_from_qt_key_event(QKeyEvent const
 #endif
 }
 
+static Web::UIEvents::KeyCode get_unmodified_key_from_qt_key_event(QKeyEvent const& event)
+{
+#ifdef LADYBIRD_QT_HAS_KEY_MAPPER
+    // The first combination the key mapper lists is the key's character without modifiers, with the event's modifiers.
+    auto combinations = QKeyMapper::possibleKeys(&event);
+    auto modifiers = event.modifiers() & ~(Qt::KeypadModifier | Qt::GroupSwitchModifier);
+    if (!combinations.isEmpty() && combinations.first().keyboardModifiers() == modifiers)
+        return get_keycode_from_qt_key(combinations.first().key());
+#else
+    (void)event;
+#endif
+    return Web::UIEvents::Key_Invalid;
+}
+
 void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent const& event)
 {
     auto keycode = get_keycode_from_qt_key_event(event);
@@ -3351,6 +3400,7 @@ void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent co
 
     auto web_event = to_web_event();
     web_event.physical_key = get_physical_key_from_qt_key_event(event);
+    web_event.unmodified_key = get_unmodified_key_from_qt_key_event(event);
 #ifdef AK_OS_MACOS
     if (type == Web::KeyEvent::Type::KeyDown) {
         auto binding = m_native_text_editing_bindings.commands_for_key_event(event);
@@ -3379,7 +3429,7 @@ void WebContentView::finish_handling_key_event(Web::KeyEvent const& key_event)
         QApplication::sendEvent(parent(), &event);
 }
 
-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
 QAccessibleInterface* WebContentView::accessibility_interface_for_node(i64 node_id)
 {
     if (auto* existing = m_accessibility_elements.value(node_id, nullptr))

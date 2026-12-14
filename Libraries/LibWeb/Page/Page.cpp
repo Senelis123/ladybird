@@ -51,6 +51,7 @@
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
+#include <LibWeb/MediaClient/RemotePlaybackManager.h>
 #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/NotificationsAPI/Notification.h>
 #include <LibWeb/Page/Page.h>
@@ -553,8 +554,12 @@ EventResult Page::handle_mouseup(HTML::LocalNavigable& root, DevicePixelPoint po
     return result;
 }
 
+// NB: The input of these, which only tests send, goes to the top-level traversable. A page that hosts only frames of
+//     another process has none, as its input comes through the UI process to one of its local roots, so it drops it.
 EventResult Page::handle_mouseup(DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers)
 {
+    if (!has_local_traversable())
+        return EventResult::Dropped;
     return handle_mouseup(local_traversable(), position, screen_position, button, buttons, modifiers, nullptr);
 }
 
@@ -580,6 +585,8 @@ EventResult Page::handle_mousedown(HTML::LocalNavigable& root, DevicePixelPoint 
 
 EventResult Page::handle_mousedown(DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, int click_count)
 {
+    if (!has_local_traversable())
+        return EventResult::Dropped;
     return handle_mousedown(local_traversable(), position, screen_position, button, buttons, modifiers, click_count, {}, nullptr);
 }
 
@@ -623,6 +630,8 @@ EventResult Page::handle_mousemove(HTML::LocalNavigable& root, DevicePixelPoint 
 
 EventResult Page::handle_mousemove(DevicePixelPoint position, DevicePixelPoint screen_position, unsigned buttons, unsigned modifiers)
 {
+    if (!has_local_traversable())
+        return EventResult::Dropped;
     return handle_mousemove(local_traversable(), position, screen_position, buttons, modifiers, nullptr);
 }
 
@@ -633,6 +642,8 @@ EventResult Page::handle_mouseleave(HTML::LocalNavigable& root)
 
 EventResult Page::handle_mouseleave()
 {
+    if (!has_local_traversable())
+        return EventResult::Dropped;
     return handle_mouseleave(local_traversable());
 }
 
@@ -652,6 +663,8 @@ EventResult Page::handle_mousecancel(HTML::LocalNavigable& root)
 
 EventResult Page::handle_mousecancel()
 {
+    if (!has_local_traversable())
+        return EventResult::Dropped;
     return handle_mousecancel(local_traversable());
 }
 
@@ -684,6 +697,8 @@ EventResult Page::handle_mousewheel(HTML::LocalNavigable& root, DevicePixelPoint
 
 EventResult Page::handle_mousewheel(DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision wheel_delta_precision, Web::ScrollGesturePhase scroll_gesture_phase, bool async_scroll_performed_default_action, Optional<AsyncScrollOperation>* async_scroll_operation)
 {
+    if (!has_local_traversable())
+        return EventResult::Dropped;
     return handle_mousewheel(local_traversable(), position, screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, nullptr, {});
 }
 
@@ -694,6 +709,8 @@ EventResult Page::handle_drag_and_drop_event(HTML::LocalNavigable& root, DragEve
 
 EventResult Page::handle_drag_and_drop_event(DragEvent::Type type, DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Vector<HTML::SelectedFile> files)
 {
+    if (!has_local_traversable())
+        return EventResult::Dropped;
     return handle_drag_and_drop_event(local_traversable(), type, position, screen_position, button, buttons, modifiers, move(files));
 }
 
@@ -712,6 +729,8 @@ EventResult Page::handle_pinch_event(DevicePixelPoint position, unsigned modifie
         .modifiers = static_cast<UIEvents::KeyModifier>(modifiers),
         .scale_delta = scale,
     };
+    if (!has_local_traversable())
+        return EventResult::Dropped;
     auto result = handle_pinch_event(local_traversable(), event, nullptr);
     if (result != EventResult::Accepted)
         return result;
@@ -721,7 +740,7 @@ EventResult Page::handle_pinch_event(DevicePixelPoint position, unsigned modifie
     return handle_pinch_event(local_traversable(), event, nullptr);
 }
 
-EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved, Optional<u64> user_input_scroll_count_with_nothing_to_scroll, UIEvents::KeyCode physical_key)
+EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved, Optional<u64> user_input_scroll_count_with_nothing_to_scroll, UIEvents::KeyCode physical_key, UIEvents::KeyCode unmodified_key)
 {
     // The compositor forwards these updates ahead of keyboard events. Both DOM listeners and a main-thread
     // fallback default action must observe the offsets that have already been presented.
@@ -735,16 +754,16 @@ EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 
     if (user_input_scroll_count_with_nothing_to_scroll.has_value()
         && navigable->local_root()->compositor_user_input_scroll_count() > *user_input_scroll_count_with_nothing_to_scroll)
         async_scroll_performed_default_action = true;
-    return navigable->event_handler().handle_keydown(key, modifiers, code_point, repeat, should_insert_text, async_scroll_performed_default_action, editing_commands, native_editing_binding_resolved, physical_key);
+    return navigable->event_handler().handle_keydown(key, modifiers, code_point, repeat, should_insert_text, async_scroll_performed_default_action, editing_commands, native_editing_binding_resolved, physical_key, unmodified_key);
 }
 
-EventResult Page::handle_keyup(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, UIEvents::KeyCode physical_key)
+EventResult Page::handle_keyup(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, UIEvents::KeyCode physical_key, UIEvents::KeyCode unmodified_key)
 {
     auto navigable = hosted_focused_navigable();
     if (!navigable)
         return EventResult::Dropped;
     navigable->local_root()->adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness::Pushed);
-    return navigable->event_handler().handle_keyup(key, modifiers, code_point, repeat, physical_key);
+    return navigable->event_handler().handle_keyup(key, modifiers, code_point, repeat, physical_key, unmodified_key);
 }
 
 void Page::handle_gamepad_connected(Gamepad::GamepadDescription const& description)
@@ -1601,7 +1620,7 @@ void Page::file_picker_closed(Span<HTML::SelectedFile> selected_files)
     }
 }
 
-bool Page::did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Vector<Web::HTML::SelectItem> items)
+bool Page::did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Web::CSSPixels item_font_size, Vector<Web::HTML::SelectItem> items)
 {
     // A picker left pending by a select that's gone, or by one in a document that's no longer fully active, blocks
     // nothing: That select can't take the choice.
@@ -1625,7 +1644,7 @@ bool Page::did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target,
     m_pending_non_blocking_dialog = PendingNonBlockingDialog::Select;
     m_pending_non_blocking_dialog_target = move(target);
     m_select_dropdown_items = items;
-    m_client->page_did_request_select_dropdown(m_select_dropdown_request_id, local_root_id, content_position, minimum_width, move(items));
+    m_client->page_did_request_select_dropdown(m_select_dropdown_request_id, local_root_id, content_position, minimum_width, item_font_size, move(items));
     return true;
 }
 
@@ -2350,10 +2369,10 @@ void Page::copy_context_menu_image()
     client().page_did_insert_clipboard_item({ move(representations) }, "unspecified"sv, {});
 }
 
-void Page::did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, CSSPixelPoint position, ByteString const& target, unsigned modifiers, MediaContextMenu const& menu, Optional<HTML::PreparedNavigationDescriptor> navigation)
+void Page::did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, HTML::CrossProcessId navigable_id, CSSPixelPoint position, ByteString const& target, unsigned modifiers, MediaContextMenu const& menu, Optional<HTML::PreparedNavigationDescriptor> navigation)
 {
     m_media_context_menu_element_id = media_id;
-    client().page_did_request_media_context_menu(local_root_id, position, target, modifiers, menu, move(navigation));
+    client().page_did_request_media_context_menu(local_root_id, navigable_id, position, target, modifiers, menu, move(navigation));
 }
 
 void Page::toggle_media_play_state()
@@ -2798,7 +2817,7 @@ void Page::update_find_in_page_active_match(Vector<GC::Root<DOM::Range>> const& 
     Layout::ForcedReadScope read { document };
     DOM::scroll_a_target_into_view(
         read,
-        DOM::ScrollIntoViewTarget { current_range.ptr() },
+        DOM::ScrollIntoViewTarget { static_cast<DOM::AbstractRange*>(current_range.ptr()) },
         DOM::Element::ScrollBehavior::Instant,
         DOM::Element::ScrollLogicalPosition::Nearest,
         DOM::Element::ScrollLogicalPosition::Nearest);
@@ -3270,17 +3289,17 @@ void PageClient::changing_navigable_history_job_reached_population(HTML::CrossPr
     VERIFY_NOT_REACHED();
 }
 
-NonnullRefPtr<Media::AudioOutputFactory> PageClient::create_audio_output_factory()
+Audio::PlaybackGroupId PageClient::audio_context_playback_group()
 {
     VERIFY_NOT_REACHED();
 }
 
-NonnullOwnPtr<MediaClient::RemotePlaybackManager> PageClient::create_media_playback_manager(Media::PlaybackMode)
+MediaClient::OwnedRemotePlaybackManager PageClient::create_media_playback_manager(MediaClient::PlaybackMode)
 {
     VERIFY_NOT_REACHED();
 }
 
-void PageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager&)
+void PageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager const&)
 {
     VERIFY_NOT_REACHED();
 }

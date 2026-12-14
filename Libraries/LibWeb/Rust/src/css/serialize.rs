@@ -2117,16 +2117,34 @@ pub(crate) fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData,
                         else {
                             unreachable!("Transformation style values must have valid value graphs");
                         };
-                        if x > 0.0 && y == 0.0 && z == 0.0 {
-                            sink.push_ascii("x ");
-                            return serialize_style_value(sink, angle, mode);
-                        }
-                        if x == 0.0 && y > 0.0 && z == 0.0 {
-                            sink.push_ascii("y ");
-                            return serialize_style_value(sink, angle, mode);
-                        }
-                        if x == 0.0 && y == 0.0 && z > 0.0 {
-                            return serialize_style_value(sink, angle, mode);
+                        // https://drafts.csswg.org/css-transforms-2/#individual-transforms
+                        // If the axis is parallel with the x or y axes, it must serialize as the appropriate keyword.
+                        // If a rotation about the z axis (that is, in 2D) is specified, the property must serialize as
+                        // just an <angle>.
+                        // NB: An axis that points the other way negates the angle, as in other engines. A calculated
+                        //     angle keeps the axis instead.
+                        let keyword = match (x != 0.0, y != 0.0, z != 0.0) {
+                            (true, false, false) => Some(("x ", x)),
+                            (false, true, false) => Some(("y ", y)),
+                            (false, false, true) => Some(("", z)),
+                            _ => None,
+                        };
+                        if let Some((keyword, component)) = keyword {
+                            if component > 0.0 {
+                                sink.push_ascii(keyword);
+                                return serialize_style_value(sink, angle, mode);
+                            }
+                            if let StyleValueData::Angle { value, unit } = angle {
+                                sink.push_ascii(keyword);
+                                return serialize_style_value(
+                                    sink,
+                                    &StyleValueData::Angle {
+                                        value: -value,
+                                        unit: *unit,
+                                    },
+                                    mode,
+                                );
+                            }
                         }
                         for value in [x, y, z] {
                             serialize_a_number(sink, value, mode);
@@ -3010,6 +3028,18 @@ fn serialize_color_component(
             }
             if let Some(clamp_max) = clamp_max {
                 resolved = resolved.min(clamp_max);
+            }
+            // https://drafts.csswg.org/css-values-4/#calc-serialize
+            // NB: Calculations clamp an infinite result to the range of a float, so a calculated component at either
+            //     end of that range was infinite, and serializes as such.
+            let is_calculated = matches!(value, StyleValueData::Calculated { .. });
+            if is_calculated && resolved >= f64::from(f32::MAX) {
+                sink.push_ascii("calc(infinity)");
+                return;
+            }
+            if is_calculated && resolved <= f64::from(f32::MIN) {
+                sink.push_ascii("calc(-infinity)");
+                return;
             }
             serialize_a_number(sink, resolved, mode);
         }

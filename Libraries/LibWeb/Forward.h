@@ -95,8 +95,6 @@ namespace Web::Animations {
 class Animatable;
 class AnimationRef;
 class EffectRef;
-class KeyframeSetView;
-class NamedTimelines;
 class TimelineView;
 
 }
@@ -130,7 +128,6 @@ enum class CanvasLineJoin : u8;
 enum class CanvasTextAlign : u8;
 enum class CanvasTextBaseline : u8;
 enum class ColorGamut : u8;
-enum class DOMParserSupportedType : u8;
 enum class EndingType : u8;
 enum class HdrMetadataType : u8;
 enum class ImageSmoothingQuality : u8;
@@ -237,7 +234,6 @@ class CalculatedStyleValue;
 class CustomPropertyData;
 enum class IsAnimationOverlay : bool;
 class ColorStyleValue;
-class ComputedStyleWorkingSet;
 class ComputedValues;
 class ComputedStyleRecordView;
 class CSSFontFaceRule;
@@ -556,12 +552,6 @@ class DOMRectReadOnly;
 
 }
 
-namespace Web::HTML::Parser {
-
-struct EndState;
-
-}
-
 namespace Web::HTML {
 
 enum class CheckIfUnloadingIsCanceledResult;
@@ -585,7 +575,6 @@ class DataTransfer;
 class DecodedImageData;
 class DedicatedWorkerThreadLink;
 class DocumentState;
-class DOMParser;
 class DOMStringList;
 class DOMStringMap;
 class DragDataStore;
@@ -643,7 +632,6 @@ class HTMLOListElement;
 class HTMLOptGroupElement;
 class HTMLOptionElement;
 class HTMLOptionsCollection;
-class HTMLOrSVGScriptElement;
 class HTMLOutputElement;
 class HTMLParagraphElement;
 class HTMLParamElement;
@@ -683,7 +671,6 @@ class MediaError;
 class MediaStreamPlayback;
 class MessagePort;
 class MimeTypeArray;
-class ModuleMap;
 class Navigable;
 class NavigableContainer;
 class Navigation;
@@ -698,7 +685,6 @@ class RadioNodeList;
 class RemoteNavigable;
 class RemoteWindow;
 class Sanitizer;
-class SanitizerConfiguration;
 class ScriptCompilation;
 class ScriptRegistry;
 class SessionHistoryEntry;
@@ -931,8 +917,6 @@ class StorageManager;
 
 namespace Web::SVG {
 
-class Path;
-class SMILTimeContainer;
 class SVGAnimateElement;
 class SVGAnimateMotionElement;
 class SVGAnimationElement;

@@ -13,7 +13,7 @@ use libgc_api::Trace;
 use libjs_abi::{Builtin, PutKind};
 
 use crate::bytecode::executable::PropertyLookupCache;
-use crate::bytecode::property_access::{Strict, put_by_property_key};
+use crate::bytecode::property_access::{Strict, get_with_property_lookup_cache, put_by_property_key};
 use crate::embedding::abi_types::JSRealm;
 use crate::gc::class::{Class, Extends, GcCell, cast_ref, class_at, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -102,6 +102,7 @@ pub struct CacheableGetPropertyMetadata {
     pub property_offset: Option<u32>,
     pub prototype: Option<Gc<Object>>,
     pub property_absence_is_cacheable: bool,
+    pub allow_cached_accessors: bool,
 }
 
 impl Default for CacheableGetPropertyMetadata {
@@ -111,6 +112,7 @@ impl Default for CacheableGetPropertyMetadata {
             property_offset: None,
             prototype: None,
             property_absence_is_cacheable: true,
+            allow_cached_accessors: true,
         }
     }
 }
@@ -172,6 +174,38 @@ pub enum MayInterfereWithIndexedPropertyAccess {
 pub enum PropertyLookupPhase {
     OwnProperty,
     PrototypeChain,
+}
+
+/// Keep visited objects rooted so that running a getter or proxy trap cannot recycle their addresses.
+pub(crate) struct SeenObjects<'vm> {
+    objects: MarkedVec<'vm, Gc<Object>>,
+    addresses: HashSet<usize>,
+}
+
+impl<'vm> SeenObjects<'vm> {
+    pub(crate) fn new(vm: &'vm Vm) -> Self {
+        Self {
+            objects: MarkedVec::new(vm),
+            addresses: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, object: Gc<Object>) -> bool {
+        if !self.addresses.insert(object.as_ptr().addr()) {
+            return false;
+        }
+        self.objects.push(object);
+        true
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.addresses.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.addresses.clear();
+        self.objects.clear();
+    }
 }
 
 /// What FunctionObject::get_stack_frame_info reports: the frame a call to the function needs.
@@ -256,7 +290,8 @@ pub struct ObjectMethods {
     pub is_cacheable_for_absence_of: fn(&Object, &Vm, &PropertyKey) -> bool,
     pub is_cacheable_for_inherited_property: fn(&Object) -> bool,
     pub is_cacheable_across_realms: fn(&Object) -> bool,
-    pub eligible_for_own_property_enumeration_fast_path: fn(&Object) -> bool,
+    /// None when the class always supports enumerating its own properties directly.
+    pub eligible_for_own_property_enumeration_fast_path: Option<fn(&Object) -> bool>,
     /// The step of a built-in iterator whose next method is the original one, which IteratorStep takes without calling
     /// it; given the iterator and the next method of its iterator record.
     pub as_builtin_iterator_if_next_is_not_redefined: fn(&Object, Value) -> Option<BuiltinIteratorNext>,
@@ -300,7 +335,7 @@ pub static ORDINARY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     is_cacheable_for_absence_of: |object, _, _| object.is_cacheable_for_property_absence(),
     is_cacheable_for_inherited_property: |_| true,
     is_cacheable_across_realms: |_| true,
-    eligible_for_own_property_enumeration_fast_path: |_| true,
+    eligible_for_own_property_enumeration_fast_path: None,
     as_builtin_iterator_if_next_is_not_redefined: |_, _| None,
     error_data: error_data_of_error,
     has_internal_slots: None,
@@ -907,7 +942,8 @@ impl Object {
         cache: &PropertyLookupCache,
     ) -> ThrowCompletionOr<Value> {
         // 1. Return ? O.[[Get]](P, O).
-        Value::from_object(self.as_gc()).get_with_cache(vm, property_key, cache)
+        let object = self.as_gc();
+        get_with_property_lookup_cache(vm, object, property_key, Value::from_object(object), cache, 0)
     }
 
     // NOTE: 7.3.3 GetV ( V, P ) is implemented as Value::get().
@@ -2274,8 +2310,12 @@ impl Object {
         (self.methods().is_cacheable_across_realms)(self)
     }
 
+    pub(crate) fn own_property_enumeration_check(&self) -> Option<fn(&Object) -> bool> {
+        self.methods().eligible_for_own_property_enumeration_fast_path
+    }
+
     pub fn eligible_for_own_property_enumeration_fast_path(&self) -> bool {
-        (self.methods().eligible_for_own_property_enumeration_fast_path)(self)
+        self.own_property_enumeration_check().is_none_or(|check| check(self))
     }
 
     /// Whether this object's own string-keyed properties are exactly the properties of its shape, in the shape's
@@ -2645,6 +2685,9 @@ impl Object {
             );
         };
 
+        let allow_cached_accessors = cacheable_metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.allow_cached_accessors);
         let mut update_inline_cache = |property_offset: u32| {
             // Non-standard: If the caller has requested cacheable metadata and the property is an own property, fill it in.
             let Some(cacheable_metadata) = cacheable_metadata.as_deref_mut() else {
@@ -2722,6 +2765,9 @@ impl Object {
                     && let Some(cache_object) = cache_object
                     && let Some(cached_value) = cache_object.get_engine_private_property(cached_value_key)
                 {
+                    if !allow_cached_accessors {
+                        return Ok(cached_value.value);
+                    }
                     // NB: An inherited receiver cache keeps the accessor's offset in the prototype lookup cache.
                     update_inline_cache(if cache_object == self.as_gc() {
                         cached_value
@@ -2734,7 +2780,9 @@ impl Object {
                 }
             }
 
-            update_inline_cache(property_offset);
+            if allow_cached_accessors || accessor.is_none_or(|accessor| accessor.cached_value_key().is_none()) {
+                update_inline_cache(property_offset);
+            }
         }
 
         // 7. Return ? Call(getter, Receiver).
@@ -4752,7 +4800,23 @@ impl Object {
     }
 
     pub fn indexed_append(&self, value: Value, attributes: PropertyAttributes) {
-        self.indexed_put(self.indexed_array_like_size(), value, attributes);
+        let index = self.indexed_array_like_size();
+        // Appending a value to packed elements cannot create a gap or fill a hole.
+        // An empty object can start packed too, unless it needs dictionary storage.
+        let packed = match self.indexed_storage_kind() {
+            IndexedStorageKind::Packed => true,
+            IndexedStorageKind::None => index == 0 && !self.is_ecmascript_function_object(),
+            _ => false,
+        };
+        if !packed || attributes != DEFAULT_ATTRIBUTES || value.is_empty() {
+            self.indexed_put(index, value, attributes);
+            return;
+        }
+        let new_size = index.checked_add(1).expect("the new length fits in u32");
+        self.indexed_storage_kind.set(IndexedStorageKind::Packed);
+        self.ensure_indexed_elements(new_size);
+        self.set_indexed_element(index, value);
+        self.set_indexed_array_like_size_field(new_size);
     }
 
     pub fn indexed_append_packed_elements_of(&self, source: &Object) {
