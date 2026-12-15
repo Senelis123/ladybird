@@ -85,7 +85,7 @@ use crate::runtime::module::{Module, finish_loading_imported_module};
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::IntrinsicAccessor;
+use crate::runtime::object::NativeIntrinsicAccessor;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, PromiseState, RejectionOperation};
 use crate::runtime::property_key::PropertyKey;
@@ -211,7 +211,7 @@ impl Drop for NativeFunctionTableMemory {
 /// The intrinsic accessors of each object that still has any, by the object's address.
 pub type IntrinsicAccessorMap = HashMap<
     Gc<Object>,
-    HashMap<Utf16FlyString, IntrinsicAccessor, foldhash::fast::RandomState>,
+    HashMap<Utf16FlyString, NativeIntrinsicAccessor, foldhash::fast::RandomState>,
     foldhash::fast::RandomState,
 >;
 
@@ -1105,6 +1105,12 @@ impl Vm {
     /// The address below which did_reach_stack_space_limit().
     pub fn native_stack_limit(&self) -> usize {
         self.head.native_stack_limit.get()
+    }
+
+    pub fn did_reach_jit_native_stack_limit(&self) -> bool {
+        let marker = 0u8;
+        let current = core::ptr::from_ref(&marker) as usize;
+        current < self.jit_native_stack_limit.load(Ordering::Relaxed)
     }
 
     /// Stops script on this VM for good. This and interrupt_requested() are the only methods of a VM that any thread

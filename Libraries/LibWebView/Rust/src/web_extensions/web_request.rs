@@ -14,7 +14,8 @@
 use std::collections::BTreeMap;
 
 use liburl_rust::Url;
-use liburl_rust::url::{ExtensionFlavor, default_port_for_scheme, is_extension_scheme};
+use liburl_rust::url::{ExcludeFragment, ExtensionFlavor, default_port_for_scheme, is_extension_scheme};
+use libwebcommon_rust::fetch::request_body::RequestBody;
 use libwebcommon_rust::web_extensions::match_pattern::{MatchPattern, MatchPatternSet};
 use serde_json::{Map, Value, json};
 
@@ -93,6 +94,15 @@ const MAX_RECORDED_LISTENERS: usize = 64;
 /// The longest URL that a blocking listener may redirect a request to.
 const MAX_REDIRECT_URL_LENGTH: usize = 2 * 1024 * 1024;
 
+/// The longest data: URL, in bytes as the listener gave it, whose body a blocking listener may answer a request with.
+/// This stays below the part of an answer that the renderer sends.
+pub const MAX_DATA_REDIRECT_URL_LENGTH: usize = 512 * 1024;
+
+/// The types of request that a blocking listener may answer with the body of a data: URL. The body is the response for
+/// the URL of the request, so no type whose response becomes a document or runs as a worker of that URL's origin is
+/// here: "script" is also the type of worker scripts, and navigations to data: are refused as other browsers do.
+pub const DATA_REDIRECT_TYPES: [&str; 6] = ["font", "image", "imageset", "media", "stylesheet", "xmlhttprequest"];
+
 /// The most headers that a blocking listener may give a request or a response, and the longest name and value of one.
 const MAX_HEADER_COUNT: usize = 1000;
 const MAX_HEADER_NAME_LENGTH: usize = 1024;
@@ -135,6 +145,8 @@ struct Listener {
     blocking: bool,
     /// Whether the listener sees the headers of the request or the response that the event is for.
     with_headers: bool,
+    /// Whether the listener of onBeforeRequest sees the body of the request.
+    with_request_body: bool,
 }
 
 /// A request that the extension may see, as RequestServer described it.
@@ -161,6 +173,8 @@ pub struct RequestInfo<'a> {
     pub parent_frame_id: i64,
     /// The URL that the response redirects to, for onBeforeRedirect.
     pub redirect_url: Option<&'a str>,
+    /// The body of the request, for onBeforeRequest, as request_body_json() gives it.
+    pub request_body: Option<&'a Value>,
     /// The error that the request failed with, for onErrorOccurred.
     pub error: Option<&'a str>,
 }
@@ -174,11 +188,22 @@ pub struct Recipient {
     pub arguments_json: String,
 }
 
+/// The MIME type and the body of a data: URL.
+pub type DataResponse = (String, Vec<u8>);
+
+/// Decodes a data: URL that a listener redirects a request to, see parse_blocking_response().
+pub type DecodeDataUrl<'a> = &'a dyn Fn(&Url) -> Option<DataResponse>;
+
 /// What a blocking listener asked for.
 #[derive(Debug, Default, PartialEq)]
 pub struct BlockingResponse {
     pub cancel: bool,
     pub redirect_url: Option<String>,
+    /// The MIME type and the body of the data: URL that `redirect_url` is, which answer the request in its place.
+    pub data_response: Option<DataResponse>,
+    /// Why each data: URL that a listener gave for the redirect was passed over, for the extension to be told:
+    /// "type" for a request that no data: URL answers, "length", "body" for a URL without one, or "decode".
+    pub refused_data_redirects: Vec<&'static str>,
     /// The headers that replace those of the request, for onBeforeSendHeaders, or of the response, for
     /// onHeadersReceived.
     pub headers: Option<Vec<Header>>,
@@ -191,6 +216,9 @@ pub struct WebRequestListeners {
     /// The patterns of `host_permissions`, as the manifest gave them.
     host_permission_patterns: Vec<String>,
     may_block: bool,
+    /// Whether webRequest.filterResponseData() may filter the responses that the host permissions grant: with
+    /// webRequestBlocking, and from manifest version 3 on also with webRequestFilterResponse, as in other browsers.
+    may_filter_responses: bool,
     uuid: String,
     own_origin: String,
     listeners: BTreeMap<DocumentKey, BTreeMap<u64, Listener>>,
@@ -218,6 +246,8 @@ impl WebRequestListeners {
             host_permissions,
             host_permission_patterns: manifest.permissions.hosts.clone(),
             may_block: manifest.permissions.has("webRequestBlocking"),
+            may_filter_responses: manifest.permissions.has("webRequestBlocking")
+                && (manifest.manifest_version < 3 || manifest.permissions.has("webRequestFilterResponse")),
             uuid: uuid.to_owned(),
             own_origin: format!("{}://{uuid}", flavor.scheme()),
             listeners: BTreeMap::new(),
@@ -320,6 +350,7 @@ impl WebRequestListeners {
         };
         let mut blocking = false;
         let mut with_headers = false;
+        let mut with_request_body = false;
         match extra_info_spec {
             Value::Null => {}
             Value::Array(options) => {
@@ -330,8 +361,8 @@ impl WebRequestListeners {
                         Some("blocking") => blocking |= BLOCKING_EVENTS.contains(&event),
                         Some("requestHeaders") => with_headers |= REQUEST_HEADERS_EVENTS.contains(&event),
                         Some("responseHeaders") => with_headers |= RESPONSE_HEADERS_EVENTS.contains(&event),
-                        // FIXME: Give the listeners of onBeforeRequest the requestBody of the request.
-                        Some("requestBody" | "extraHeaders" | "asyncBlocking") => {}
+                        Some("requestBody") => with_request_body |= event == "onBeforeRequest",
+                        Some("extraHeaders" | "asyncBlocking") => {}
                         _ => return Err(format!("{option} is not an option of the listener")),
                     }
                 }
@@ -352,6 +383,7 @@ impl WebRequestListeners {
             private_only,
             blocking,
             with_headers,
+            with_request_body,
         })
     }
 
@@ -386,7 +418,11 @@ impl WebRequestListeners {
                     .collect();
                 filter["types"] = json!(names);
             }
-            json!({ "event": listener.event, "filter": filter })
+            let mut recorded = json!({ "event": listener.event, "filter": filter });
+            if listener.with_request_body {
+                recorded["requestBody"] = json!(true);
+            }
+            recorded
         };
         if blocking.len() <= MAX_RECORDED_LISTENERS {
             let json = Value::Array(blocking.iter().map(|listener| filter_of(listener)).collect()).to_string();
@@ -396,28 +432,39 @@ impl WebRequestListeners {
         }
         // NB: "<all_urls>" does not match the extension's own files, so a pattern of all of them is kept too.
         let own_files = format!("{}/*", self.own_origin);
-        let mut events: Vec<(&str, bool)> = blocking
+        let mut events: Vec<(&str, bool, bool)> = blocking
             .iter()
-            .map(|listener| (listener.event.as_str(), !listener.own_file_patterns.is_empty()))
+            .map(|listener| {
+                (
+                    listener.event.as_str(),
+                    !listener.own_file_patterns.is_empty(),
+                    listener.with_request_body,
+                )
+            })
             .collect();
         events.sort_unstable();
         events.dedup_by(|next, kept| {
             let same_event = next.0 == kept.0;
             if same_event {
                 kept.1 |= next.1;
+                kept.2 |= next.2;
             }
             same_event
         });
         Value::Array(
             events
                 .into_iter()
-                .map(|(event, has_own_files)| {
+                .map(|(event, has_own_files, with_request_body)| {
                     let urls = if has_own_files {
                         vec!["<all_urls>", own_files.as_str()]
                     } else {
                         vec!["<all_urls>"]
                     };
-                    json!({ "event": event, "filter": { "urls": urls } })
+                    let mut recorded = json!({ "event": event, "filter": { "urls": urls } });
+                    if with_request_body {
+                        recorded["requestBody"] = json!(true);
+                    }
+                    recorded
                 })
                 .collect(),
         )
@@ -435,12 +482,19 @@ impl WebRequestListeners {
             return;
         };
         let blocking = json!(["blocking"]);
+        // NB: The body of a request that the listener holds is read as it starts, before the listener is added again.
+        let blocking_with_request_body = json!(["blocking", "requestBody"]);
         self.primed = recorded
             .iter()
             .take(MAX_RECORDED_LISTENERS)
             .filter_map(|entry| {
+                let options = if entry.get("requestBody") == Some(&Value::Bool(true)) {
+                    &blocking_with_request_body
+                } else {
+                    &blocking
+                };
                 let listener = self
-                    .parse_listener(entry.get("event")?, entry.get("filter")?, &blocking)
+                    .parse_listener(entry.get("event")?, entry.get("filter")?, options)
                     .ok()?;
                 listener.blocking.then_some(listener)
             })
@@ -451,6 +505,30 @@ impl WebRequestListeners {
     /// own files, which it may guard from the pages that probe for them.
     fn may_see_requests_for(&self, url: &Url) -> bool {
         self.host_permissions.grants_host_of(url) || origin_of(url).as_deref() == Some(self.own_origin.as_str())
+    }
+
+    /// Whether the extension may see the document that a request is for: one of its own, or one that its host
+    /// permissions grant.
+    // FIXME: Let an extension that the user allows to access files see the requests of file: documents.
+    fn may_see_document(&self, document_url: &Url) -> bool {
+        origin_of(document_url).as_deref() == Some(self.own_origin.as_str())
+            || (document_url.scheme() != "file" && self.host_permissions.grants_host_of(document_url))
+    }
+
+    /// Whether a blocking listener of the extension may answer the request with the body of a data: URL: one of
+    /// `DATA_REDIRECT_TYPES`, whose URL its host permissions grant, and whose document it may see. A request for a file
+    /// of the extension is not one, as the Hub serves those itself and follows no redirect of them.
+    pub fn may_answer_with_data_url(&self, request_url: &str, resource_type: &str, document_url: Option<&str>) -> bool {
+        DATA_REDIRECT_TYPES.contains(&resource_type)
+            && parse_url(request_url).is_some_and(|url| self.host_permissions.grants_host_of(&url))
+            && document_url
+                .and_then(parse_url)
+                .is_some_and(|document_url| self.may_see_document(&document_url))
+    }
+
+    /// Whether webRequest.filterResponseData() may filter the response to a request to the URL.
+    pub fn may_filter_response(&self, url: &str) -> bool {
+        self.may_filter_responses && parse_url(url).is_some_and(|url| self.host_permissions.grants_host_of(&url))
     }
 
     /// Stops holding requests for the listeners of the last session. Returns whether it held any.
@@ -527,6 +605,25 @@ impl WebRequestListeners {
         patterns
     }
 
+    /// The match patterns of the URLs of the requests whose body a listener of a page of the extension, or one of the
+    /// last session that holds requests, reads, or of more URLs, as observed_url_patterns().
+    pub fn request_body_url_patterns(&self) -> Vec<String> {
+        let listeners = || self.all_listeners().filter(|listener| listener.with_request_body);
+        if listeners().any(|listener| listener.urls.matches_all_web_urls()) {
+            return self
+                .host_permission_patterns
+                .iter()
+                .map(|pattern| MatchPattern::with_every_path(pattern))
+                .collect();
+        }
+        let mut patterns: Vec<String> = listeners()
+            .flat_map(|listener| listener.url_patterns.iter().cloned())
+            .collect();
+        patterns.sort();
+        patterns.dedup();
+        patterns
+    }
+
     /// The listeners that the event of the request goes to, by document.
     pub fn recipients(&self, event: &str, request: &RequestInfo) -> Vec<Recipient> {
         let Some(url) = parse_url(request.url) else {
@@ -554,10 +651,9 @@ impl WebRequestListeners {
         // INTEROP: An extension sees a request only if it may also see the document that the request is for, as other
         //          browsers do for requests that are not top-level navigations. A top-level navigation is shown without
         //          the document that started it.
-        // FIXME: Let an extension that the user allows to access files see the requests of file: documents.
-        let may_see_document = document_url.as_ref().is_some_and(|document_url| {
-            is_own_document || (document_url.scheme() != "file" && self.host_permissions.grants_host_of(document_url))
-        });
+        let may_see_document = document_url
+            .as_ref()
+            .is_some_and(|document_url| self.may_see_document(document_url));
         // NB: A request for a file of the extension is its own business whatever document makes it, so that a page
         //     cannot hide its probes in a document that the extension may not see, such as an about:srcdoc frame.
         let is_own_file = origin_of(&url).as_deref() == Some(self.own_origin.as_str());
@@ -639,16 +735,36 @@ impl WebRequestListeners {
             details.insert("responseHeaders".to_owned(), headers_json(request.response_headers));
         }
         let details_with_headers = Value::Object(details);
+        // NB: The body of a request goes only to the listeners that asked for it, of an extension that may also see
+        //     the document that made the request, if there is one, as it is that document's data.
+        let details_with_request_body = request
+            .request_body
+            .filter(|_| event == "onBeforeRequest" && (document_url.is_none() || may_see_document))
+            .map(|request_body| {
+                let mut details = details_without_headers.clone();
+                if let Value::Object(details) = &mut details {
+                    details.insert("requestBody".to_owned(), request_body.clone());
+                }
+                details
+            });
 
         let mut recipients = Vec::new();
         for (document, listeners) in &self.listeners {
-            for (blocking, with_headers) in [(true, true), (true, false), (false, true), (false, false)] {
+            for (blocking, with_headers, with_request_body) in [
+                (true, true, false),
+                (true, false, true),
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+                (false, false, false),
+            ] {
                 let ids: Vec<u64> = listeners
                     .iter()
                     .filter(|(_, listener)| {
                         listener.event == event
                             && listener.blocking == blocking
                             && listener.with_headers == with_headers
+                            && (listener.with_request_body && details_with_request_body.is_some()) == with_request_body
                             && listener.urls.matches(&url)
                             && listener.types.is_none_or(|types| {
                                 resource_type_bit(resource_type).is_some_and(|bit| types & bit != 0)
@@ -662,10 +778,10 @@ impl WebRequestListeners {
                     .map(|(id, _)| *id)
                     .collect();
                 if !ids.is_empty() {
-                    let details = if with_headers {
-                        &details_with_headers
-                    } else {
-                        &details_without_headers
+                    let details = match (with_headers, &details_with_request_body) {
+                        (true, _) => &details_with_headers,
+                        (false, Some(details)) if with_request_body => details,
+                        _ => &details_without_headers,
                     };
                     recipients.push(Recipient {
                         document: *document,
@@ -740,6 +856,35 @@ fn realm_of(parameters: &str) -> Option<String> {
     }
 }
 
+/// The requestBody of the details of onBeforeRequest, with the bytes of a body that is not a form in base64, which the
+/// pages of the extension decode to an ArrayBuffer.
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onBeforeRequest#requestbody
+pub fn request_body_json(request_body: &RequestBody, encode_base64: &dyn Fn(&[u8]) -> String) -> Value {
+    match request_body {
+        RequestBody::FormData(pairs) => {
+            let mut form_data = Map::new();
+            for (name, value) in pairs {
+                if let Value::Array(values) = form_data.entry(name.clone()).or_insert_with(|| json!([])) {
+                    values.push(json!(value));
+                }
+            }
+            json!({ "formData": form_data })
+        }
+        RequestBody::Raw { bytes, original_size } => {
+            let mut chunk = json!({ "bytes": encode_base64(bytes) });
+            // INTEROP: A body over the limit is cut, and says so, as other browsers do.
+            if *original_size > bytes.len() as u64
+                && let Value::Object(chunk) = &mut chunk
+            {
+                chunk.insert("truncated".to_owned(), json!(true));
+                chunk.insert("originalSize".to_owned(), json!(original_size));
+            }
+            json!({ "raw": [chunk] })
+        }
+        RequestBody::Error(error) => json!({ "error": error }),
+    }
+}
+
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/HttpHeaders
 fn headers_json(headers: &[Header]) -> Value {
     Value::Array(
@@ -798,7 +943,9 @@ fn parse_headers(value: &Value) -> Option<Vec<Header>> {
 /// What the JSON of the answer of a document's blocking listeners to the event of the request asks for. A cancel
 /// overrides the rest. Each other part lists what each listener gave for it, in the order of the listeners, and the
 /// first that is valid counts. A redirect, for onBeforeRequest and onHeadersReceived, is to an http or https URL other
-/// than that of the request, or to a URL that `may_redirect_to_extension_url` allows. The headers replace those of the
+/// than that of the request, to a URL that `may_redirect_to_extension_url` allows, or, if there is `decode_data_url`,
+/// to a data: URL of at most `MAX_DATA_REDIRECT_URL_LENGTH` that it decodes to the MIME type and the body that answer the
+/// request. The headers replace those of the
 /// request, for onBeforeSendHeaders, or of the response, for onHeadersReceived, and a list with one header that is not
 /// valid is not.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/BlockingResponse
@@ -807,6 +954,7 @@ pub fn parse_blocking_response(
     event: &str,
     request_url: &str,
     may_redirect_to_extension_url: &dyn Fn(&Url) -> bool,
+    decode_data_url: Option<DecodeDataUrl>,
 ) -> BlockingResponse {
     let Ok(Value::Object(response)) = serde_json::from_str::<Value>(json) else {
         return BlockingResponse::default();
@@ -823,20 +971,38 @@ pub fn parse_blocking_response(
             .and_then(Value::as_array)
             .map_or(&[][..], Vec::as_slice)
     };
-    let redirect_url = candidates("redirectUrl")
+    let mut refused_data_redirects = Vec::new();
+    let (redirect_url, data_response) = candidates("redirectUrl")
         .iter()
         .filter(|_| matches!(event, "onBeforeRequest" | "onHeadersReceived"))
         .filter_map(Value::as_str)
         .filter(|url| url.len() <= MAX_REDIRECT_URL_LENGTH)
-        .filter_map(parse_url)
-        .find(|url| match url.scheme() {
-            "http" | "https" => url.as_str() != request_url,
+        .filter_map(|given| Some((given.len(), parse_url(given)?)))
+        .find_map(|(given_length, url)| match url.scheme() {
+            "http" | "https" => (url.as_str() != request_url).then_some((url, None)),
             // FIXME: A main_frame request redirected to an extension page loads nothing, as navigations do not follow
             //        such a redirect yet.
-            scheme if is_extension_scheme(scheme) => may_redirect_to_extension_url(url),
-            _ => false,
+            scheme if is_extension_scheme(scheme) => may_redirect_to_extension_url(&url).then_some((url, None)),
+            "data" => {
+                // NB: The length is that of the URL as the listener gave it, and the body is what follows the first
+                //     comma before the fragment.
+                let refusal = match decode_data_url {
+                    None => "type",
+                    Some(_) if given_length > MAX_DATA_REDIRECT_URL_LENGTH => "length",
+                    Some(_) if !url.serialize(ExcludeFragment::Yes).contains(',') => "body",
+                    Some(decode) => match decode(&url) {
+                        Some(data_response) => return Some((url, Some(data_response))),
+                        None => "decode",
+                    },
+                };
+                refused_data_redirects.push(refusal);
+                None
+            }
+            _ => None,
         })
-        .map(|url| url.as_str().to_owned());
+        .map_or((None, None), |(url, data_response)| {
+            (Some(url.as_str().to_owned()), data_response)
+        });
     let headers = match event {
         "onBeforeSendHeaders" => candidates("requestHeaders")
             .iter()
@@ -858,6 +1024,8 @@ pub fn parse_blocking_response(
     BlockingResponse {
         cancel: false,
         redirect_url,
+        data_response,
+        refused_data_redirects,
         headers,
     }
 }
@@ -879,6 +1047,24 @@ mod tests {
             }
         }
         WebRequestListeners::new(&manifest, ExtensionFlavor::Firefox, UUID).unwrap()
+    }
+
+    #[test]
+    fn response_filters_need_blocking_and_the_host_permission() {
+        let url = "https://a.org/x.js";
+        assert!(listeners(&["webRequest", "webRequestBlocking", "*://a.org/*"]).may_filter_response(url));
+        assert!(!listeners(&["webRequest", "*://a.org/*"]).may_filter_response(url));
+        assert!(!listeners(&["webRequest", "webRequestBlocking", "*://b.org/*"]).may_filter_response(url));
+
+        let mv3 = |permissions: &[&str]| {
+            let mut manifest = Manifest::default();
+            manifest.manifest_version = 3;
+            manifest.permissions.api = permissions.iter().map(|&permission| permission.to_owned()).collect();
+            manifest.permissions.hosts.push("<all_urls>".to_owned());
+            WebRequestListeners::new(&manifest, ExtensionFlavor::Firefox, UUID).unwrap()
+        };
+        assert!(!mv3(&["webRequest", "webRequestBlocking"]).may_filter_response(url));
+        assert!(mv3(&["webRequest", "webRequestBlocking", "webRequestFilterResponse"]).may_filter_response(url));
     }
 
     fn add(listeners: &mut WebRequestListeners, arguments: &str) -> Result<(), String> {
@@ -905,6 +1091,7 @@ mod tests {
             parent_frame_id: -1,
             redirect_url: None,
             error: None,
+            request_body: None,
         }
     }
 
@@ -1096,8 +1283,90 @@ mod tests {
     }
 
     fn parse(json: &str, event: &str) -> BlockingResponse {
+        parse_with_data_urls(json, event, false)
+    }
+
+    fn parse_with_data_urls(json: &str, event: &str, may_redirect_to_data_url: bool) -> BlockingResponse {
         let may_redirect = |url: &Url| url.as_str() == "moz-extension://00000000-0000-4000-8000-0000000000aa/war.js";
-        parse_blocking_response(json, event, "https://example.com/", &may_redirect)
+        // NB: The decoder of the Hub calls into C++, which these tests do not link. This one takes "data:<type>,<body>".
+        let decode = |url: &Url| {
+            let (mime_type, body) = url.as_str().strip_prefix("data:")?.split_once(',')?;
+            (mime_type != "undecodable").then(|| (mime_type.to_owned(), body.as_bytes().to_vec()))
+        };
+        let decode_data_url: Option<DecodeDataUrl> = may_redirect_to_data_url.then_some(&decode);
+        parse_blocking_response(json, event, "https://example.com/", &may_redirect, decode_data_url)
+    }
+
+    #[test]
+    fn blocking_responses_answer_with_data_urls_only_where_allowed() {
+        let response = parse_with_data_urls(
+            r#"{"redirectUrl":["data:application/json,{}"]}"#,
+            "onBeforeRequest",
+            true,
+        );
+        assert_eq!(response.redirect_url.as_deref(), Some("data:application/json,{}"));
+        assert_eq!(
+            response.data_response,
+            Some(("application/json".to_owned(), b"{}".to_vec()))
+        );
+        assert_eq!(
+            parse_with_data_urls(r#"{"redirectUrl":["data:text/plain,x"]}"#, "onHeadersReceived", true).data_response,
+            Some(("text/plain".to_owned(), b"x".to_vec()))
+        );
+        // A data: URL that is too long, has no body before its fragment, or does not decode, is passed over for the
+        // next valid one, with the reason.
+        let too_long = format!("data:text/plain,{}", "x".repeat(MAX_DATA_REDIRECT_URL_LENGTH));
+        for (redirect_url, reason) in [
+            ("data:no-comma", "body"),
+            ("data:text/plain#x,y", "body"),
+            ("data:undecodable,x", "decode"),
+            (too_long.as_str(), "length"),
+        ] {
+            let response = parse_with_data_urls(
+                &format!(r#"{{"redirectUrl":["{redirect_url}","https://a.org/"]}}"#),
+                "onBeforeRequest",
+                true,
+            );
+            assert_eq!(response.redirect_url.as_deref(), Some("https://a.org/"));
+            assert_eq!(response.data_response, None);
+            assert_eq!(response.refused_data_redirects, [reason]);
+        }
+        assert_eq!(
+            parse(r#"{"redirectUrl":["data:application/json,{}"]}"#, "onBeforeRequest"),
+            BlockingResponse {
+                refused_data_redirects: vec!["type"],
+                ..BlockingResponse::default()
+            }
+        );
+        assert_eq!(
+            parse_with_data_urls(r#"{"redirectUrl":["data:text/plain,x"]}"#, "onBeforeSendHeaders", true),
+            BlockingResponse::default()
+        );
+    }
+
+    #[test]
+    fn listeners_answer_with_data_urls_only_for_sub_resources_of_documents_that_they_see() {
+        let listeners = listeners(&["webRequest", "webRequestBlocking", "*://*.a.org/*"]);
+        let page = Some("https://page.a.org/");
+        assert!(listeners.may_answer_with_data_url("https://x.a.org/", "xmlhttprequest", page));
+        assert!(listeners.may_answer_with_data_url("https://x.a.org/", "image", page));
+        let own_file = "moz-extension://00000000-0000-4000-8000-0000000000aa/war.json";
+        assert!(!listeners.may_answer_with_data_url(own_file, "xmlhttprequest", page));
+        let own_page = Some("moz-extension://00000000-0000-4000-8000-0000000000aa/page.html");
+        assert!(listeners.may_answer_with_data_url("https://x.a.org/", "xmlhttprequest", own_page));
+        for resource_type in ["main_frame", "sub_frame", "object", "script", "websocket", "other"] {
+            assert!(
+                !listeners.may_answer_with_data_url("https://x.a.org/", resource_type, page),
+                "{resource_type}"
+            );
+        }
+        // Both the URL and the document must be the extension's to see.
+        assert!(!listeners.may_answer_with_data_url("https://b.org/", "xmlhttprequest", page));
+        assert!(!listeners.may_answer_with_data_url("https://x.a.org/", "xmlhttprequest", Some("https://b.org/")));
+        assert!(!listeners.may_answer_with_data_url("https://x.a.org/", "xmlhttprequest", Some("file:///a.org/x")));
+        assert!(!listeners.may_answer_with_data_url("https://x.a.org/", "xmlhttprequest", None));
+        let other_extension = Some("moz-extension://00000000-0000-4000-8000-0000000000bb/page.html");
+        assert!(!listeners.may_answer_with_data_url("https://x.a.org/", "xmlhttprequest", other_extension));
     }
 
     #[test]
@@ -1409,6 +1678,24 @@ mod tests {
         assert!(!started.clear_primed());
         assert!(!started.holds_at_start("onBeforeRequest", "https://x.a.org/s.js", "script"));
 
+        // NB: The body of a request that a listener of the last session holds is read for it as the request starts.
+        add(
+            &mut last_session,
+            r#"["onBeforeRequest",3,{"urls":["https://*.a.org/form"]},["blocking","requestBody"]]"#,
+        )
+        .unwrap();
+        let recorded_with_body = last_session.blocking_listeners_of(DOCUMENT);
+        assert_eq!(
+            recorded_with_body,
+            r#"[{"event":"onBeforeRequest","filter":{"urls":["https://*/*"],"types":["script"]}},{"event":"onBeforeRequest","filter":{"urls":["https://*.a.org/form"]},"requestBody":true}]"#
+        );
+        assert!(started.request_body_url_patterns().is_empty());
+        started.prime(&recorded_with_body);
+        assert_eq!(started.request_body_url_patterns(), ["https://*.a.org/form"]);
+        assert!(started.clear_primed());
+        assert!(started.request_body_url_patterns().is_empty());
+        assert!(last_session.handle(DOCUMENT, "removeListener", &[json!(3)]).is_ok());
+
         // NB: Without webRequestBlocking now, nothing of the last session holds requests, nor does what is not valid.
         let mut without_blocking = listeners(&["webRequest", "https://*.a.org/*"]);
         without_blocking.prime(&recorded);
@@ -1467,5 +1754,95 @@ mod tests {
         let mut started = listeners(&["webRequest", "webRequestBlocking"]);
         started.prime(&recorded);
         assert!(started.holds_at_start("onBeforeRequest", &own_file, "script"));
+    }
+
+    #[test]
+    fn only_listeners_that_ask_see_the_request_body() {
+        let mut listeners = listeners(&["webRequest", "*://a.example.com/*"]);
+        assert!(listeners.request_body_url_patterns().is_empty());
+        for arguments in [
+            r#"["onBeforeRequest",1,{"urls":["*://a.example.com/form"]},["requestBody"]]"#,
+            r#"["onBeforeRequest",2,{"urls":["<all_urls>"]},null]"#,
+            r#"["onSendHeaders",3,{"urls":["<all_urls>"]},["requestBody"]]"#,
+        ] {
+            assert!(add(&mut listeners, arguments).is_ok());
+        }
+        assert_eq!(listeners.request_body_url_patterns(), ["*://a.example.com/form"]);
+
+        let body = request_body_json(
+            &RequestBody::FormData(vec![("a".into(), "1".into()), ("a".into(), "2".into())]),
+            &|_| unreachable!(),
+        );
+        assert_eq!(body, json!({ "formData": { "a": ["1", "2"] } }));
+        let details_of = |request: &RequestInfo| -> Vec<(Value, Option<Value>)> {
+            listeners
+                .recipients("onBeforeRequest", request)
+                .into_iter()
+                .map(|recipient| {
+                    let arguments: Value = serde_json::from_str(&recipient.arguments_json).unwrap();
+                    (arguments[0].clone(), arguments[1].get("requestBody").cloned())
+                })
+                .collect()
+        };
+        let mut post = request(
+            "https://a.example.com/form",
+            "main_frame",
+            Some("https://a.example.com/"),
+        );
+        post.request_body = Some(&body);
+        assert_eq!(
+            details_of(&post),
+            [(json!([1]), Some(body.clone())), (json!([2]), None)]
+        );
+        // NB: The body is the data of the document that sent it, which the extension may not see.
+        post.document_url = Some("https://b.example.com/");
+        assert_eq!(details_of(&post), [(json!([1, 2]), None)]);
+        post.document_url = None;
+        assert_eq!(
+            details_of(&post),
+            [(json!([1]), Some(body.clone())), (json!([2]), None)]
+        );
+
+        assert!(listeners.handle(DOCUMENT, "removeListener", &[json!(1)]).is_ok());
+        assert!(listeners.request_body_url_patterns().is_empty());
+        assert!(
+            add(
+                &mut listeners,
+                r#"["onBeforeRequest",4,{"urls":["<all_urls>"]},["requestBody"]]"#
+            )
+            .is_ok()
+        );
+        assert_eq!(listeners.request_body_url_patterns(), ["*://a.example.com/*"]);
+        listeners.retain_documents(&[]);
+        assert!(listeners.request_body_url_patterns().is_empty());
+    }
+
+    #[test]
+    fn raw_request_bodies_say_whether_they_were_cut() {
+        let encode = |bytes: &[u8]| format!("<{}>", bytes.len());
+        assert_eq!(
+            request_body_json(
+                &RequestBody::Raw {
+                    bytes: vec![1, 2],
+                    original_size: 2
+                },
+                &encode
+            ),
+            json!({ "raw": [{ "bytes": "<2>" }] })
+        );
+        assert_eq!(
+            request_body_json(
+                &RequestBody::Raw {
+                    bytes: vec![1, 2],
+                    original_size: 9
+                },
+                &encode
+            ),
+            json!({ "raw": [{ "bytes": "<2>", "truncated": true, "originalSize": 9 }] })
+        );
+        assert_eq!(
+            request_body_json(&RequestBody::Error("Invalid MIME stream"), &encode),
+            json!({ "error": "Invalid MIME stream" })
+        );
     }
 }

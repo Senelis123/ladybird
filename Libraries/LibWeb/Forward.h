@@ -57,7 +57,6 @@ namespace Web {
 class AutoScrollHandler;
 class EventHandler;
 class MiddleButtonScrollHandler;
-class InputEventsTarget;
 class Page;
 class PageClient;
 class Resource;
@@ -405,7 +404,6 @@ class DocumentType;
 class DOMEventListener;
 class DOMImplementation;
 class DOMTokenList;
-class EditingHostManager;
 class Element;
 class Event;
 class EventHandler;
@@ -679,8 +677,6 @@ class NavigationObserver;
 class Navigator;
 class OffscreenCanvas;
 class PluginArray;
-class PreloadEntry;
-struct PreloadKey;
 class RadioNodeList;
 class RemoteNavigable;
 class RemoteWindow;
@@ -765,7 +761,6 @@ class IntersectionObserver;
 namespace Web::Layout::RustFFI {
 
 struct BegunRead;
-enum class FfiTextCaretMovement : u8;
 
 }
 

@@ -93,6 +93,7 @@
 #include <LibWebCommon/HTML/WindowType.h>
 #include <LibWebCommon/HTML/WorkerAgentForward.h>
 #include <LibWebCommon/IndexedDB/TransactionChanges.h>
+#include <LibWebCommon/Page/CompositorContextId.h>
 #include <LibWebCommon/Page/ContextMenuForInputEventsTarget.h>
 #include <LibWebCommon/Page/EventResult.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -995,6 +996,8 @@ public:
     virtual double device_pixel_ratio() const = 0;
     virtual double device_pixels_per_css_pixel() const = 0;
     virtual double maximum_frames_per_second() const { return 60.0; }
+    // Answers whether the dedicated worker of this client will hear of a display tick, or of a refusal to wait for one.
+    virtual bool wait_for_display_tick() { return false; }
     virtual CSS::PreferredColorScheme preferred_color_scheme() const = 0;
     // Whether the screen the page is shown on can show colors brighter than SDR white.
     virtual bool screen_shows_high_dynamic_range() const { return false; }
@@ -1004,6 +1007,7 @@ public:
     virtual Queue<QueuedInputEvent>& input_event_queue() = 0;
     virtual void did_handle_input_event([[maybe_unused]] Web::PageId page_id, [[maybe_unused]] InputEvent const&) { }
     virtual void report_finished_handling_input_event(Web::PageId page_id, u64 event_id, EventResult event_was_handled) = 0;
+    virtual void forward_hover_to_remote_navigable(HTML::CrossProcessId, Optional<CSSPixelPoint>, CSSPixelPoint, u32, u32) { }
     // The event lands on content another process hosts, which handles it and finishes it.
     virtual void forward_mouse_event_to_remote_navigable([[maybe_unused]] Web::PageId page_id, [[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] Web::MouseEvent) { }
     virtual void forward_pinch_event_to_remote_navigable([[maybe_unused]] Web::PageId page_id, [[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] Web::PinchEvent) { }
@@ -1156,12 +1160,13 @@ public:
     using ExtensionResourceCallback = Function<void(Optional<ByteBuffer>, Vector<HTTP::Header>)>;
     // NB: The navigable of the Window that asks lets the browser decide which files of an extension it may load.
     // NB: The URL that redirected the request, if one did, keeps the request to what that URL's origin may load too.
-    virtual void request_extension_resource(URL::URL const&, Optional<HTML::CrossProcessId> /* client_document_id */, Optional<URL::URL> const& /* url_that_redirected */, StringView /* web_request_type */, ExtensionResourceCallback on_complete) { on_complete({}, {}); }
+    virtual void request_extension_resource(URL::URL const&, StringView /* method */, Optional<HTML::CrossProcessId> /* client_document_id */, Optional<URL::URL> const& /* document_url */, Optional<URL::URL> const& /* url_that_redirected */, StringView /* web_request_type */, ExtensionResourceCallback on_complete) { on_complete({}, {}); }
     // Sends a request that a page of the WebExtension whose pages this process hosts, or the content scripts of the
     // extension with the UUID in a document, made through its API to the Hub, which answers it with
     // WebExtensions::deliver_response().
     virtual void page_did_send_extension_api_request([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] Optional<String> content_script_extension_uuid, [[maybe_unused]] u64 request_id, [[maybe_unused]] String namespace_name, [[maybe_unused]] String function_name, [[maybe_unused]] String arguments_json) { }
     // Answers an event of the WebExtension API that the Hub gave a document of this process, which it waits for.
+    virtual void page_did_control_extension_response_filter([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] u64 filter_id, [[maybe_unused]] u8 command, [[maybe_unused]] u64 argument, [[maybe_unused]] ReadonlyBytes data) { }
     virtual void page_did_reply_to_extension_event([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] Optional<String> content_script_extension_uuid, [[maybe_unused]] u64 token, [[maybe_unused]] bool has_listeners, [[maybe_unused]] bool has_response, [[maybe_unused]] Optional<String> response_json, [[maybe_unused]] Optional<String> error) { }
 
     // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
@@ -1307,7 +1312,7 @@ public:
         bool is_hosted_in_this_process { false };
     };
     virtual StartedWorkerAgent start_worker_agent([[maybe_unused]] HTML::WorkerAgentStartRequest&& request) { return {}; }
-    virtual RefPtr<HTML::DedicatedWorkerThreadLink> start_dedicated_worker([[maybe_unused]] HTML::WorkerAgentStartRequest&& request) { return {}; }
+    virtual RefPtr<HTML::DedicatedWorkerThreadLink> start_dedicated_worker([[maybe_unused]] HTML::WorkerAgentStartRequest&& request, [[maybe_unused]] Optional<CompositorContextId> display_tick_context_id) { return {}; }
     virtual void close_worker_agent([[maybe_unused]] HTML::WorkerAgentId agent_id, [[maybe_unused]] HTML::WorkerAgentOwnerToken owner_token) { }
 
     virtual void page_did_mutate_dom([[maybe_unused]] Utf16FlyString const& type, [[maybe_unused]] DOM::Node const& target, [[maybe_unused]] DOM::NodeList& added_nodes, [[maybe_unused]] DOM::NodeList& removed_nodes, [[maybe_unused]] GC::Ptr<DOM::Node> previous_sibling, [[maybe_unused]] GC::Ptr<DOM::Node> next_sibling, [[maybe_unused]] Optional<Utf16FlyString> const& attribute_name) { }

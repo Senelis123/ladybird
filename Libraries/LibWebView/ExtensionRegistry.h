@@ -105,6 +105,9 @@ public:
     // in the user's locale, such as "en-US", as far as they have it.
     ExtensionRegistry(Optional<ByteString> uuids_path, StringView ui_locale);
     ~ExtensionRegistry();
+    // Stops each extension as the browser exits, while the registry can still be reached: the requests that wait for
+    // their listeners go on, and may reach the next listeners.
+    void unload_all_for_exit();
 
     // Forgets the UUID of the extension with the ID and the directory that the ID is bound to, as the user asked with
     // --forget-extension.
@@ -136,6 +139,15 @@ public:
     // files applies.
     ErrorOr<NonnullRefPtr<Extension>, String> load_again(StringView id);
 
+    // The origins of the extension UUIDs that were forgotten since the last call, whose site data is to be deleted.
+    Vector<String> take_forgotten_origins();
+    // The storage keys of the origins of extensions are those from the first up to the end, but not the end.
+    struct StorageKeyRange {
+        String first;
+        String end;
+    };
+    static StorageKeyRange storage_key_range();
+    void find_orphaned_origins(ReadonlySpan<String> storage_keys);
     // The warnings about the list of installed extensions, given once. See installed.rs.
     Vector<String> take_installed_warnings();
     // Gives the IDs of the installed extensions that load at the start. The browser that owns the profile first deletes
@@ -154,6 +166,13 @@ public:
     ErrorOr<Vector<ExtensionPermissionGroup>, String> installed_permissions(StringView id) const;
     ErrorOr<InstalledExtensionChange, String> set_installed_enabled(StringView id, bool enabled);
     ErrorOr<InstalledExtensionChange, String> remove_installed(StringView id);
+
+    // Runs management.getAll() or management.get() for the extension. See management.rs.
+    struct ManagementAnswer {
+        Optional<String> error;
+        String result_json;
+    };
+    ManagementAnswer management_request(Extension const&, StringView function_name, StringView arguments_json) const;
 
     Vector<NonnullRefPtr<Extension>> const& extensions() const { return m_extensions; }
     RefPtr<Extension> find_by_id(StringView id) const;

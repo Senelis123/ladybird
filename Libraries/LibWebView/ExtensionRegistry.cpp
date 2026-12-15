@@ -32,9 +32,14 @@ ExtensionRegistry::ExtensionRegistry(Optional<ByteString> uuids_path, StringView
 
 ExtensionRegistry::~ExtensionRegistry()
 {
-    for (auto& extension : m_extensions)
-        extension->did_unload({});
+    unload_all_for_exit();
     FFI::web_extensions_registry_destroy(m_registry);
+}
+
+void ExtensionRegistry::unload_all_for_exit()
+{
+    for (auto& extension : exchange(m_extensions, {}))
+        extension->did_unload({});
 }
 
 ErrorOr<void, String> ExtensionRegistry::forget(StringView id)
@@ -88,6 +93,29 @@ Vector<String> ExtensionRegistry::take_installed_warnings()
     Vector<String> warnings;
     FFI::web_extensions_registry_take_installed_warnings(m_registry, &warnings, append_string);
     return warnings;
+}
+
+Vector<String> ExtensionRegistry::take_forgotten_origins()
+{
+    Vector<String> origins;
+    FFI::web_extensions_registry_take_forgotten_origins(m_registry, &origins, append_string);
+    return origins;
+}
+
+ExtensionRegistry::StorageKeyRange ExtensionRegistry::storage_key_range()
+{
+    Vector<String> keys;
+    FFI::web_extensions_storage_key_range(&keys, append_string);
+    return { keys[0], keys[1] };
+}
+
+void ExtensionRegistry::find_orphaned_origins(ReadonlySpan<String> storage_keys)
+{
+    Vector<FFI::FfiBytes> keys;
+    keys.ensure_capacity(storage_keys.size());
+    for (auto const& storage_key : storage_keys)
+        keys.unchecked_append(bytes_of(storage_key));
+    FFI::web_extensions_registry_find_orphaned_origins(m_registry, keys.data(), keys.size());
 }
 
 Vector<String> ExtensionRegistry::prepare_installed_for_start(ProfileOwnership ownership, Vector<String>& warnings)
@@ -247,6 +275,24 @@ ErrorOr<ExtensionRegistry::InstallAnswer, ExtensionError> ExtensionRegistry::ans
     if (change == FFI::FfiInstalledChange::Failed)
         return move(answer.error);
     return InstallAnswer { move(answer.id), MUST(change_of(change, {})) };
+}
+
+ExtensionRegistry::ManagementAnswer ExtensionRegistry::management_request(Extension const& caller, StringView function_name, StringView arguments_json) const
+{
+    Vector<FFI::FfiExtension const*> extensions;
+    extensions.ensure_capacity(m_extensions.size());
+    for (auto const& extension : m_extensions)
+        extensions.unchecked_append(extension->ffi_extension({}));
+    ManagementAnswer answer;
+    FFI::web_extensions_registry_management_request(
+        m_registry, caller.ffi_extension({}), extensions.data(), extensions.size(), bytes_of(function_name), bytes_of(arguments_json), &answer,
+        [](void* context, FFI::FfiBytes result) { set_error(&static_cast<ManagementAnswer*>(context)->result_json, result); },
+        [](void* context, FFI::FfiBytes error) {
+            String message;
+            set_error(&message, error);
+            static_cast<ManagementAnswer*>(context)->error = move(message);
+        });
+    return answer;
 }
 
 Vector<InstalledExtension> ExtensionRegistry::installed() const

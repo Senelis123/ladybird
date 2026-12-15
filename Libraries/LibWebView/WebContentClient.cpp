@@ -50,6 +50,7 @@
 #include <LibWebView/ImageDecoderManager.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NotificationManager.h>
+#include <LibWebView/PageHost.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
@@ -779,7 +780,8 @@ void WebContentClient::replay_compositor_view_state_after_reconnect(Badge<Applic
             continue;
         auto& view = page->view();
         Application::the().update_compositor_context_scales_frames_to_fit(context_id, view.scales_frames_to_fit());
-        view.recreate_remote_layer_after_compositor_reconnect({});
+        if (auto* page_host = view.page_host())
+            page_host->view_reconnected_to_compositor({}, view);
         Application::the().update_compositor_viewport(context_id, view.viewport_size().to_type<int>(), view.device_pixel_ratio());
         Application::the().update_compositor_display_metadata(context_id, view.display_id(), view.maximum_frames_per_second(), view.high_dynamic_range_headroom());
         Application::the().update_compositor_context_visibility(context_id, view.traversable().system_visibility_state());
@@ -1085,7 +1087,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(action == "menu-items"sv ? ExtensionMenus::items_for_testing(*view, argument) : ExtensionMenus::click_for_testing(*view, argument));
             return;
         }
-        if (action.is_one_of("window-report"sv, "window-request"sv, "window-request-done"sv)) {
+        if (action.is_one_of("window-report"sv, "window-request"sv, "window-request-done"sv, "tab-placement-hold"sv, "tab-placement-release"sv)) {
             auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
             if (!view.has_value()) {
                 answer("The page has no view"_string);
@@ -1115,6 +1117,27 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
                 return;
             }
             ExtensionWebRequests::when_no_event_waits_for_testing(url.release_value(), [answer = move(answer)] { answer(String {}); });
+            return;
+        }
+        if (action == "forget-and-load"sv) {
+            auto extension = Application::the().forget_extension_and_load_again_for_testing(argument);
+            if (extension.is_error()) {
+                answer(extension.release_error());
+                return;
+            }
+            auto* background_page = extension.value()->background_page();
+            if (!background_page) {
+                answer(String {});
+                return;
+            }
+            background_page->when_loaded_for_testing([answer = move(answer)](Optional<String> error) {
+                answer(error.has_value() ? error.release_value() : String {});
+            });
+            return;
+        }
+        if (action == "uninstall-url"sv) {
+            auto extension = Application::extension_registry().find_by_id(argument);
+            answer(extension ? extension->uninstall_url().value_or({}) : "No loaded extension has the ID"_string);
             return;
         }
         if (action == "unload"sv) {

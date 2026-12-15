@@ -18,6 +18,7 @@
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
+#include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -287,11 +288,11 @@ void ConnectionFromClient::request_file(Web::FileRequest request)
     async_did_request_file(path, request_id);
 }
 
-void ConnectionFromClient::request_extension_resource(URL::URL const& url, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, Web::PageClient::ExtensionResourceCallback on_complete)
+void ConnectionFromClient::request_extension_resource(URL::URL const& url, StringView method, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, Web::PageClient::ExtensionResourceCallback on_complete)
 {
     auto request_id = ++last_id;
     m_requested_extension_resources.set(request_id, move(on_complete));
-    async_did_request_extension_resource(url, url_that_redirected, web_request_type, request_id);
+    async_did_request_extension_resource(url, method, url_that_redirected, web_request_type, request_id);
 }
 
 void ConnectionFromClient::handle_extension_resource_return(i32 request_id, Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers)
@@ -643,6 +644,25 @@ void ConnectionFromClient::rtc_transform_encoded_frame(u64 transform_id, Web::We
 
     if (!transformer->enqueue_encoded_frame(encoded_frame))
         dbgln_if(WEBRTC_DEBUG, "rtc_transform_encoded_frame: enqueue failed for transform_id={}", transform_id);
+}
+
+Web::HTML::DedicatedWorkerGlobalScope* ConnectionFromClient::dedicated_worker_global_scope()
+{
+    if (!m_worker_host)
+        return nullptr;
+    return as_if<Web::HTML::DedicatedWorkerGlobalScope>(m_worker_host->global_scope().ptr());
+}
+
+void ConnectionFromClient::display_ticked()
+{
+    if (auto* global_scope = dedicated_worker_global_scope())
+        global_scope->display_ticked();
+}
+
+void ConnectionFromClient::display_tick_was_refused()
+{
+    if (auto* global_scope = dedicated_worker_global_scope())
+        global_scope->display_tick_was_refused();
 }
 
 }
