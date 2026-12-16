@@ -1715,6 +1715,11 @@ void ConnectionFromClient::storage_area_write_refused(Web::StorageAPI::StorageAr
     Web::StorageAPI::storage_area_did_refuse_write(area_id, move(keys), move(values));
 }
 
+void ConnectionFromClient::storage_area_write_failed(Web::StorageAPI::StorageAreaId area_id)
+{
+    Web::StorageAPI::storage_area_did_fail_write(area_id);
+}
+
 void ConnectionFromClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values)
 {
     Web::StorageAPI::storage_area_did_reset(area_id, move(keys), move(values));
@@ -4065,7 +4070,7 @@ void ConnectionFromClient::select_dropdown_closed(Web::PageId page_id, u64 reque
         page->page().select_dropdown_closed(request_id, selected_item_id);
 }
 
-void ConnectionFromClient::retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem> items)
+void ConnectionFromClient::retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Optional<Vector<Web::Clipboard::SystemClipboardItem>> items)
 {
     if (auto page = this->page(page_id); page.has_value())
         page->page().retrieved_clipboard_entries(request_id, move(items));

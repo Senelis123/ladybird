@@ -31,7 +31,9 @@ use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::realm::Realm;
 use crate::runtime::shape::Shape;
-use crate::utf16::{Utf16View, is_json_special_code_unit, json_special_code_unit_lanes};
+use crate::utf16::{
+    Utf16View, is_json_special_code_unit, json_special_byte_lanes, utf16_json_special_code_unit_position,
+};
 
 /// The code units of a JSON text: ASCII bytes or UTF-16 code units.
 trait CodeUnit: Copy + Eq + Into<u32> + 'static {
@@ -128,7 +130,7 @@ impl CodeUnit for u8 {
         let (chunks, remainder) = units[position..].as_chunks::<8>();
         for (index, chunk) in chunks.iter().enumerate() {
             let word = u64::from_le_bytes(*chunk);
-            let special_lanes = json_special_code_unit_lanes(word, 0x0101_0101_0101_0101);
+            let special_lanes = json_special_byte_lanes(word);
             if special_lanes != 0 {
                 return position + index * 8 + (special_lanes.trailing_zeros() / 8) as usize;
             }
@@ -181,26 +183,9 @@ impl CodeUnit for u16 {
         }
     }
 
-    fn skip_ordinary_string_units(units: &[u16], mut position: usize) -> usize {
-        let (chunks, remainder) = units[position..].as_chunks::<4>();
-        for (index, chunk) in chunks.iter().enumerate() {
-            let word = u64::from(chunk[0])
-                | (u64::from(chunk[1]) << 16)
-                | (u64::from(chunk[2]) << 32)
-                | (u64::from(chunk[3]) << 48);
-            let special_lanes = json_special_code_unit_lanes(word, 0x0001_0001_0001_0001);
-            if special_lanes != 0 {
-                return position + index * 4 + (special_lanes.trailing_zeros() / 16) as usize;
-            }
-        }
-        position += chunks.len() * 4;
-        for &unit in remainder {
-            if is_json_special_code_unit(u32::from(unit)) {
-                break;
-            }
-            position += 1;
-        }
-        position
+    fn skip_ordinary_string_units(units: &[u16], position: usize) -> usize {
+        utf16_json_special_code_unit_position::<false>(&units[position..])
+            .map_or(units.len(), |offset| position + offset)
     }
 }
 
@@ -270,12 +255,20 @@ fn are_code_units_of<C: CodeUnit>(units: &[C], key: &PropertyKey) -> bool {
     C::equals_utf16_view(units, Utf16View::of_fly_string(key.as_string()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum CachedStringLength {
+    #[default]
+    Empty,
+    Ascii(u8),
+    Utf16(u8),
+}
+
 /// For ASCII text the two words hold the entire value, padded with zeros. For UTF-16 text they
-/// hold a sample of the value, so a hit must also compare the string itself.
+/// hold the first and last four code units, which may overlap.
 #[derive(Clone, Copy, Default)]
 struct StringValueEntry {
     units: [u64; 2],
-    length: u8,
+    length: CachedStringLength,
     string: Option<Gc<PrimitiveString>>,
 }
 
@@ -297,7 +290,7 @@ impl Default for StringValueCache {
                 [const {
                     Cell::new(StringValueEntry {
                         units: [0; 2],
-                        length: 0,
+                        length: CachedStringLength::Empty,
                         string: None,
                     })
                 }; Self::ENTRY_COUNT],
@@ -331,18 +324,20 @@ impl StringValueCache {
             let packed = [word(units), word(&units[units.len() - 4..])];
             let entry = self.entry(packed, units.len());
             let cached = entry.get();
+            // The first and last four code units together hold the whole string up to length eight.
+            let length = CachedStringLength::Utf16(units.len() as u8);
             if cached.units == packed
+                && cached.length == length
                 && let Some(string) = cached.string
-                && C::equals_utf16_view(units, string.utf16_string_view())
+                && (units.len() <= 8 || C::equals_utf16_view(units, string.utf16_string_view()))
             {
                 return string;
             }
 
             let string = C::make_primitive_string(vm, units);
-            // Zero is never the length of a cached ASCII value.
             entry.set(StringValueEntry {
                 units: packed,
-                length: 0,
+                length,
                 string: Some(string),
             });
             return string;
@@ -363,7 +358,7 @@ impl StringValueCache {
         }
         let packed = u128::from_le_bytes(bytes);
         let packed = [packed as u64, (packed >> 64) as u64];
-        let length = units.len() as u8;
+        let length = CachedStringLength::Ascii(units.len() as u8);
 
         let entry = self.entry(packed, units.len());
         let cached = entry.get();
@@ -859,7 +854,7 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
 
         // NB: The elements become the packed indexed storage of the array in one step.
         let array = Array::create(self.vm, self.realm, 0, None).must();
-        array.set_indexed_property_elements(&self.values.borrow()[first_value..]);
+        array.set_packed_indexed_property_elements(&self.values.borrow()[first_value..]);
         self.values.borrow_mut().truncate(first_value);
         Ok(Value::from_object(array))
     }

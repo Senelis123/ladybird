@@ -706,16 +706,30 @@ static bool descendant_needs_removal_report(Node const& node)
     return node.style_node_id().value() || node.child_style_arrivals_wait() || node.is_shadow_root();
 }
 
+// Neither gathering the nodes to report to style nor collecting the layout identities changes the tree.
+// Follow the links in tree order and recurse only to enter a shadow tree. As in a shadow-including walk,
+// visit that tree between its host and the host's children.
+template<typename Visit>
+static void for_each_node_before_removal(Node& root, Visit const& visit)
+{
+    for (auto* node = &root; node; node = node->next_in_pre_order(&root)) {
+        visit(*node);
+        if (auto* element = as_if<Element>(*node)) {
+            if (auto shadow_root = element->shadow_root())
+                for_each_node_before_removal(*shadow_root, visit);
+        }
+    }
+}
+
 void Node::report_removal_to_style_engine()
 {
     // OPTIMIZATION: Layout goes first, while the removed nodes still have the StyleNodeIDs the style engine retires,
     //               and one walk of the subtree gathers its nodes for both. Nothing that runs before the style engine
     //               hears of the last of them changes the subtree.
     GC::RootVector<GC::Ref<Node>, 64> nodes;
-    for_each_shadow_including_inclusive_descendant([&](Node& node) {
+    for_each_node_before_removal(*this, [&](Node& node) {
         if (&node == this || descendant_needs_removal_report(node))
             nodes.append(node);
-        return TraversalDecision::Continue;
     });
     detach_remaining_layout_nodes(document(), [&](auto const& visit) {
         for (auto node : nodes)
@@ -775,12 +789,11 @@ static size_t report_removal_of_children(Node& parent)
         if (!a_child_contributes_to_layout_tree)
             a_child_contributes_to_layout_tree = node_contributes_to_layout_tree(*child);
         bool holds_a_navigable_container = false;
-        child->for_each_shadow_including_inclusive_descendant([&](Node& node) {
+        for_each_node_before_removal(*child, [&](Node& node) {
             if (&node == child || descendant_needs_removal_report(node))
                 nodes.append(node);
             if (node.is_navigable_container())
                 holds_a_navigable_container = true;
-            return TraversalDecision::Continue;
         });
         if (holds_a_navigable_container)
             break;
@@ -803,10 +816,7 @@ static size_t report_removal_of_children(Node& parent)
 void Node::detach_remaining_layout_nodes_for_removal()
 {
     detach_remaining_layout_nodes(document(), [&](auto const& visit) {
-        for_each_shadow_including_inclusive_descendant([&](Node& node) {
-            visit(node);
-            return TraversalDecision::Continue;
-        });
+        for_each_node_before_removal(*this, visit);
     });
 }
 
@@ -2219,14 +2229,6 @@ void Node::build_accessibility_tree(AccessibilityTreeNode& parent)
         if (is<HTML::HTMLScriptElement>(element) || is<HTML::HTMLStyleElement>(element))
             return;
 
-        // A display:contents element generates no layout node of its own, but its children are still rendered. So the
-        // absence of a layout node must not exclude it: it is included under the usual rules, and when it isn't (for
-        // a presentational role, e.g.), its children get flattened into its parent below.
-        auto is_display_contents = element->has_display_contents();
-        auto const* inherited_values = element->style_inherited_set_values();
-        auto is_visibility_hidden = inherited_values
-            && CSS::visibility_from_inherited_bits(inherited_values->bits) != CSS::Visibility::Visible;
-
         if (element->include_in_accessibility_tree()) {
             auto current_node = AccessibilityTreeNode::create(this);
             parent.append_child(current_node.ptr());
@@ -2266,14 +2268,23 @@ void Node::build_accessibility_tree(AccessibilityTreeNode& parent)
                     child.build_accessibility_tree(*current_node);
                 });
             }
-        } else if ((!element->layout_node(read) && !is_display_contents) || element->is_aria_hidden()) {
+        } else {
+            if (document().layout_is_known_stale())
+                document().update_layout(UpdateLayoutReason::InspectAccessibilityTree);
+
+            // A display:contents element has no box of its own, but its children can still render.
             // https://www.w3.org/TR/wai-aria-1.2/#tree_exclusion
             // The following elements are not exposed via the accessibility API and user agents MUST NOT include them
             // in the accessibility tree: Elements, including their descendent elements, that have host language
             // semantics specifying that the element is not displayed, such as CSS display:none, visibility:hidden, or
             // the HTML hidden attribute.
-            return;
-        } else {
+            if ((!element->layout_node(read) && !element->has_display_contents()) || element->is_aria_hidden())
+                return;
+
+            auto const* inherited_values = element->style_inherited_set_values();
+            auto is_visibility_hidden = inherited_values
+                && CSS::visibility_from_inherited_bits(inherited_values->bits) != CSS::Visibility::Visible;
+
             // An excluded element's children are flattened into its parent, each under its own checks.
             //
             // AD-HOC: The tree-exclusion text above lists visibility:hidden with display:none, descendants
@@ -3326,12 +3337,12 @@ public:
         return facts;
     }
 
-    static void follow_the_hyperlink(Node* element, size_t hyperlink_suffix, u8 user_involvement)
+    static void follow_the_hyperlink(Node* element, size_t hyperlink_suffix, u8 user_involvement, bool in_new_top_level_traversable)
     {
         Optional<Utf16String> suffix;
         if (hyperlink_suffix)
             suffix = Utf16String::from_raw(hyperlink_suffix);
-        as<Element>(*element).follow_the_hyperlink(move(suffix), static_cast<HTML::UserNavigationInvolvement>(user_involvement));
+        as<Element>(*element).follow_the_hyperlink(move(suffix), static_cast<HTML::UserNavigationInvolvement>(user_involvement), in_new_top_level_traversable ? Element::InNewTopLevelTraversable::Yes : Element::InNewTopLevelTraversable::No);
     }
 
     static void download_the_hyperlink(Node* element, size_t hyperlink_suffix, u8 user_involvement)
@@ -4202,16 +4213,7 @@ public:
             }
         }
 
-        auto navigable = element.document().navigable();
-        if (!navigable)
-            return false;
-        auto weak_element = GC::Weak<HTML::HTMLSelectElement> { element };
-        CSSPixelRect rect;
-        RustFFI::rust_dom_element_bounding_client_rect(&element, &rect);
-        auto position = navigable->to_page_position(CSSPixelPoint { rect.x(), rect.bottom() });
-        auto style = element.computed_style();
-        auto item_font_size = style ? style->font_size() : CSS::InitialValues::font_size();
-        return element.document().page().did_request_select_dropdown(weak_element, navigable->local_root()->id(), position, rect.width(), item_font_size, move(items));
+        return element.document().page().did_request_select_dropdown(element, move(items));
     }
 
     static i64 select_type_ahead(Node* select, u32 code_point, size_t count, i64 current, RustFFI::TypeAheadLabelAt label_at, void const* context)

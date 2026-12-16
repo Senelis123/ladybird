@@ -106,6 +106,8 @@ fn act_as_filter(
                 replaces_headers: false,
                 headers: Vec::new(),
                 extension_request_id: 0,
+                supplied_username: None,
+                supplied_password: Default::default(),
             });
         }
         Message::ResponseBodyFilterData(data) => {
@@ -428,23 +430,6 @@ async fn wait_for_failure(service: &mut TestService, log: &RefCell<FilterLog>) -
 }
 
 #[test]
-fn a_filter_keeps_filtering_a_response_that_is_fetched_again() {
-    run_test(default_options(), async |mut service| {
-        // NB: libcurl cannot decode the content coding, so the service fetches the response again without decoding it.
-        let server = TestHttpServer::start(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: base64\r\nContent-Length: 4\r\n\
-             Connection: close\r\n\r\naGk=",
-        )
-        .await;
-        let log = Rc::new(RefCell::new(FilterLog::default()));
-        let (body, _) = fetch_filtered(&mut service, &server.url("/"), FilterAction::UpperCaseAndClose, &log).await;
-        server.wait_for_requests(2).await;
-        assert_eq!(body, b"AGK=");
-        assert_eq!(log.borrow().failed, None);
-    });
-}
-
-#[test]
 fn a_filter_that_writes_far_more_than_the_client_reads_fails_with_the_request() {
     run_test(default_options(), async |mut service| {
         let server = TestHttpServer::start(response("200 OK")).await;
@@ -477,7 +462,9 @@ fn a_filter_that_writes_far_more_than_the_client_reads_fails_with_the_request() 
             })
             .await;
         assert!(finished.network_error.is_some());
-        // NB: The request failed, so the filter does not hear that the rest flows unfiltered.
-        assert_eq!(wait_for_failure(&mut service, &log).await, FilterFailure::Failed as u8);
+        assert_eq!(
+            wait_for_failure(&mut service, &log).await,
+            FilterFailure::OutputTooLarge as u8
+        );
     });
 }

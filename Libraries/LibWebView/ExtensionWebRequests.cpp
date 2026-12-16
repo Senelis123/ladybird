@@ -99,6 +99,10 @@ struct PendingEvent {
             }
             if (!decision.headers.has_value())
                 decision.headers = answer.decision.headers;
+            if (!decision.supplied_username.has_value()) {
+                decision.supplied_username = answer.decision.supplied_username;
+                decision.supplied_password = answer.decision.supplied_password;
+            }
         }
     }
 };
@@ -329,6 +333,11 @@ static RefPtr<Extension> extension_of_process_of_client(int client_id)
     return extension;
 }
 
+RefPtr<Extension> extension_of_client(int client_id)
+{
+    return extension_of_process_of_client(client_id);
+}
+
 // NB: The Hub's own clients name the document that a request is for. A process of pages names it by the ID of a
 //     document that its page hosts, and by a URL, which the Hub takes only if it has the origin of that document: the
 //     URL may have changed since the document was created, but its origin did not.
@@ -366,6 +375,10 @@ struct ResponseFilterPeer {
     // The ID that the document gave the filter.
     u64 filter_id { 0 };
     NonnullRefPtr<Extension> extension;
+    // The request, which the extension must keep the access to.
+    URL::URL url;
+    ByteString resource_type;
+    Optional<URL::URL> document_url;
     // Ends the filter if the process of the page stops responding.
     NonnullRefPtr<ResponsivenessWatch> responsiveness_watch;
 };
@@ -374,11 +387,6 @@ static HashMap<u64, ResponseFilterPeer>& response_filter_peers()
 {
     static NeverDestroyed<HashMap<u64, ResponseFilterPeer>> peers;
     return *peers;
-}
-
-static bool has_response_filters()
-{
-    return !response_filter_peers().is_empty();
 }
 
 static HashMap<u64, WeakPtr<Requests::RequestControlClient>>& request_server_control_clients()
@@ -452,14 +460,16 @@ static FFI::FfiResponseFilterSink const& response_filter_sink()
     return sink;
 }
 
-enum class ResponseFilterDrop {
+// NB: As response_filters.rs numbers them.
+enum class ResponseFilterDrop : u8 {
     WentAway,
     // NB: The process is still there, so its filters learn that they failed.
     NotResponding,
+    PermissionRemoved,
 };
 
-// The filters end as if they disconnected, as their document, process or extension went away, or their process stopped
-// responding.
+// The filters end as if they disconnected, as their document, process or extension went away, their process stopped
+// responding, or their extension may no longer filter the response.
 static void drop_response_filters(Function<bool(ResponseFilterPeer const&)> const& went_away, ResponseFilterDrop drop = ResponseFilterDrop::WentAway)
 {
     Vector<u64> links;
@@ -467,8 +477,10 @@ static void drop_response_filters(Function<bool(ResponseFilterPeer const&)> cons
         if (went_away(peer))
             links.append(link);
     }
-    for (auto link : links)
-        FFI::web_extensions_response_filters_drop_link(link, drop == ResponseFilterDrop::NotResponding, &response_filter_sink());
+    // NB: Pages close as the Hub exits too, when the filter state may already be gone.
+    if (links.is_empty())
+        return;
+    FFI::web_extensions_response_filters_drop_links(links.data(), links.size(), to_underlying(drop), &response_filter_sink());
 }
 
 // NB: As in other browsers, a request waits for as long as a blocking listener takes, but no longer than its process
@@ -523,9 +535,9 @@ static void decide(u64 token)
     auto& pending = **pending_event;
     // NB: A cancel overrides the rest.
     if (pending.decision.cancel)
-        pending.decision = Decision { .cancel = true, .redirect_url = {}, .response_body = {}, .response_content_type = {}, .headers = {}, .extension_request_id = 0, .response_body_filter_id = {} };
-    // NB: RequestServer learns of the filter whatever the decision, so that it ends the filter of a request that does not
-    //     get a response, which frees the filters of the extensions.
+        pending.decision = Decision { .cancel = true, .redirect_url = {}, .response_body = {}, .response_content_type = {}, .headers = {}, .extension_request_id = 0, .response_body_filter_id = {}, .supplied_username = {}, .supplied_password = {} };
+    // NB: RequestServer learns of the filter whatever the decision, so that it ends the filter of a request that does
+    //     not get a response, which frees the filters of the extensions.
     pending.decision.response_body_filter_id = pending.response_body_filter_id;
     pending.on_decided(move(pending.decision));
 }
@@ -693,6 +705,8 @@ static StringView error_name(Requests::NetworkError network_error)
         return "net::ERR_CONTENT_DECODING_FAILED"sv;
     case Requests::NetworkError::CacheReadFailed:
         return "net::ERR_CACHE_READ_FAILURE"sv;
+    case Requests::NetworkError::CanceledByEmbedder:
+        return "net::ERR_BLOCKED_BY_CLIENT"sv;
     case Requests::NetworkError::RequestServerDied:
     case Requests::NetworkError::Unknown:
         return "net::ERR_FAILED"sv;
@@ -704,7 +718,7 @@ static StringView error_name(Requests::NetworkError network_error)
 // NB: RequestServer does not report a request that a listener canceled, which fails here instead.
 static void did_cancel(ExtensionWebRequest request)
 {
-    request.error = "net::ERR_BLOCKED_BY_CLIENT"sv;
+    request.error = error_name(Requests::NetworkError::CanceledByEmbedder);
     notify("onErrorOccurred"sv, request);
 }
 
@@ -738,12 +752,15 @@ static HashMap<DecisionID, RequestAwaitingDecision>& requests_awaiting_decision(
     return *requests;
 }
 
-static void dispatch_for_request_server(StringView event_name, DecisionID web_request_id, ExtensionWebRequest request, Requests::RequestControlClient::DecideWebRequest decide_request, Function<void(ExtensionWebRequest&, Decision const&)> notify_after_decision = {})
+// continue_after_decision: what follows a decision that lets the request go on, which then gives RequestServer the
+// decision itself.
+using ContinueAfterDecision = Function<void(ExtensionWebRequest, Decision, Requests::RequestControlClient::DecideWebRequest)>;
+static void dispatch_for_request_server(StringView event_name, DecisionID web_request_id, ExtensionWebRequest request, Requests::RequestControlClient::DecideWebRequest decide_request, ContinueAfterDecision continue_after_decision = {})
 {
     if (request.id == 0)
         request.id = Extension::allocate_event_token();
     requests_awaiting_decision().set(web_request_id, { request.id, false });
-    dispatch(event_name, request, web_request_id, {}, [web_request_id, request, decide_request = move(decide_request), notify_after_decision = move(notify_after_decision)](Decision decision) mutable {
+    dispatch(event_name, request, web_request_id, {}, [web_request_id, request, decide_request = move(decide_request), continue_after_decision = move(continue_after_decision)](Decision decision) mutable {
         decision.extension_request_id = request.id;
         // NB: A request that failed or was stopped while the listeners decided had its last event already, so what they
         //     decided leads to no other event.
@@ -758,8 +775,9 @@ static void dispatch_for_request_server(StringView event_name, DecisionID web_re
                 request.response_headers = { { "Location"sv, decision.redirect_url->serialize().to_byte_string() } };
                 request.redirect_url = decision.redirect_url;
                 notify("onBeforeRedirect"sv, request);
-            } else if (notify_after_decision) {
-                notify_after_decision(request, decision);
+            } else if (continue_after_decision) {
+                continue_after_decision(move(request), move(decision), move(decide_request));
+                return;
             }
         }
         decide_request(move(decision));
@@ -889,34 +907,65 @@ void will_send_headers(RefPtr<BrowsingSession> const& session, DecisionID web_re
         decide_request({});
         return;
     }
-    dispatch_for_request_server("onBeforeSendHeaders"sv, web_request_id, move(request), move(decide_request), [](ExtensionWebRequest& request, Decision const& decision) {
+    dispatch_for_request_server("onBeforeSendHeaders"sv, web_request_id, move(request), move(decide_request), [](ExtensionWebRequest request, Decision decision, auto decide_request) {
         if (decision.headers.has_value())
             request.request_headers = *decision.headers;
         notify("onSendHeaders"sv, request);
+        decide_request(move(decision));
     });
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onHeadersReceived
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onAuthRequired
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onResponseStarted
-void headers_received(RefPtr<BrowsingSession> const& session, DecisionID web_request_id, ExtensionWebRequest request, Requests::RequestControlClient::DecideWebRequest decide_request)
+void headers_received(RefPtr<BrowsingSession> const& session, DecisionID web_request_id, ExtensionWebRequest request, bool takes_supplied_credentials, Requests::RequestControlClient::DecideWebRequest decide_request)
 {
     if (!session || !observed_events(session->is_private()).headers_received) {
         decide_request({});
         return;
     }
-    dispatch_for_request_server("onHeadersReceived"sv, web_request_id, move(request), move(decide_request), [](ExtensionWebRequest& request, Decision const& decision) {
+    dispatch_for_request_server("onHeadersReceived"sv, web_request_id, move(request), move(decide_request), [web_request_id, takes_supplied_credentials](ExtensionWebRequest request, Decision decision, auto decide_request) {
         if (decision.redirect_url.has_value())
-            return;
+            return decide_request(move(decision));
         if (decision.headers.has_value())
             request.response_headers = *decision.headers;
-        // FIXME: Let a blocking listener of onAuthRequired answer the authentication, with its own design: which requests,
-        //        which permission, and the credentials never visible to the process of the page. Until then the response
-        //        goes on to the page as it is.
-        if (request.status_code == 401u || request.status_code == 407u)
+        auto response_started = [](ExtensionWebRequest const& request) {
+            if (!redirect_url_of(request).has_value())
+                notify("onResponseStarted"sv, request);
+        };
+        // NB: Only a 401 that RequestServer may send the request again for waits for the answers of the listeners. As
+        //     other browsers do, no credentials answer a request that does not include credentials, such as a
+        //     cross-origin fetch whose credentials mode is not "include", and the event is only told of.
+        // FIXME: Let a blocking listener answer the authentication of a proxy too.
+        if ((request.status_code == 401u && !takes_supplied_credentials) || request.status_code == 407u)
             notify("onAuthRequired"sv, request);
-        if (!redirect_url_of(request).has_value())
-            notify("onResponseStarted"sv, request);
+        if (request.status_code != 401u || !takes_supplied_credentials) {
+            response_started(request);
+            return decide_request(move(decision));
+        }
+        // NB: The blocking listeners of onAuthRequired answer while the response waits. RequestServer sends the request
+        //     once more with the credentials that they supply, as other browsers do, and the process of the page never
+        //     sees them, nor the 401.
+        requests_awaiting_decision().set(web_request_id, { request.id, false });
+        dispatch("onAuthRequired"sv, request, web_request_id, {}, [web_request_id, request, decision = move(decision), decide_request = move(decide_request), response_started](Decision auth_decision) mutable {
+            if (!decision.response_body_filter_id.has_value())
+                decision.response_body_filter_id = auth_decision.response_body_filter_id;
+            auto awaiting = requests_awaiting_decision().take(web_request_id);
+            if (awaiting.has_value() && awaiting->has_finished)
+                return decide_request(move(decision));
+            if (auth_decision.cancel) {
+                did_cancel(request);
+                decision.cancel = true;
+                return decide_request(move(decision));
+            }
+            if (auth_decision.supplied_username.has_value()) {
+                decision.supplied_username = move(auth_decision.supplied_username);
+                decision.supplied_password = move(auth_decision.supplied_password);
+            } else {
+                response_started(request);
+            }
+            decide_request(move(decision));
+        });
     });
 }
 
@@ -994,7 +1043,7 @@ static void stop_awaiting(Function<bool(Web::HTML::CrossProcessId, AwaitedDocume
 void documents_may_have_gone_away()
 {
     // NB: A document whose listener got an event may have removed its listeners since, so the event still waits for it.
-    if (!s_extensions_keep_state_of_documents && pending_events().is_empty() && !has_response_filters())
+    if (!s_extensions_keep_state_of_documents && pending_events().is_empty() && response_filter_peers().is_empty())
         return;
     static bool s_is_scheduled = false;
     if (exchange(s_is_scheduled, true))
@@ -1027,6 +1076,32 @@ void extension_did_unload(Extension const& extension)
     stop_awaiting([&](auto, auto const& awaited) { return awaited.extension.ptr() == &extension; }, &extension);
 }
 
+void extension_permissions_did_change(Extension const& extension)
+{
+    Vector<u64> decided_tokens;
+    for (auto& [token, pending] : pending_events()) {
+        if (extension.web_request_may_block(pending->event_name, pending->url, pending->resource_type, pending->document_url))
+            continue;
+        pending->awaited_documents.remove_all_matching([&](auto document_id, auto const& awaited) {
+            if (awaited.extension.ptr() != &extension)
+                return false;
+            retire_deliveries(document_id, awaited);
+            return true;
+        });
+        if (pending->answers.remove_all_matching([&](auto const& answer) { return answer.extension.ptr() == &extension; }))
+            pending->decide_from_answers();
+        if (pending->awaited_documents.is_empty())
+            decided_tokens.append(token);
+    }
+    for (auto token : decided_tokens)
+        decide(token);
+    // NB: The rest of the body goes on unfiltered.
+    drop_response_filters([&](auto const& peer) { return peer.extension.ptr() == &extension && !extension.may_filter_response(peer.url, peer.resource_type, peer.document_url); }, ResponseFilterDrop::PermissionRemoved);
+    // NB: A request that the extension held at start, which it may no longer do, goes on.
+    start_hold_may_have_ended();
+    listeners_may_have_changed();
+}
+
 // The commands of did_control_response_filter() that the Hub handles itself. See response_filters.rs for the others.
 static constexpr u8 attach_response_filter_command = 0;
 
@@ -1054,7 +1129,7 @@ static void attach_response_filter(WebContentPage& page, Web::HTML::CrossProcess
         extension = awaited->extension;
         break;
     }
-    if (!event || event->resource_type == "websocket"sv || !extension->may_filter_response(event->url))
+    if (!event || event->resource_type == "websocket"sv || !extension->may_filter_response(event->url, event->resource_type, event->document_url))
         return refuse();
     // NB: The filter of a request whose RequestServer went away would never end.
     auto control_client = request_server_control_clients().get(event->web_request_id.server_id);
@@ -1067,7 +1142,7 @@ static void attach_response_filter(WebContentPage& page, Web::HTML::CrossProcess
     if (new_server_filter != 0)
         event->response_body_filter_id = new_server_filter;
     auto watch = ResponsivenessWatch::create(page, [process = NonnullRefPtr { page.client() }] { process_stopped_responding(process); });
-    response_filter_peers().set(link, { page, document_id, filter_id, extension.release_nonnull(), move(watch) });
+    response_filter_peers().set(link, { page, document_id, filter_id, extension.release_nonnull(), event->url, event->resource_type, event->document_url, move(watch) });
 }
 
 void did_control_response_filter(WebContentPage& page, Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ReadonlyBytes data)
@@ -1128,7 +1203,7 @@ bool did_reply_to_event(WebContentPage& page, Web::HTML::CrossProcessId document
         // NB: The document whose listener gave a data: URL that the Hub passes over is told why, and the request goes on.
         for (auto& refusal : response.refused_data_redirects)
             page.async_deliver_extension_event(document_id, {}, 0, "webRequest.dataRedirectRefused"_string, move(refusal));
-        pending.answers.append({ extension, Decision { .cancel = response.cancel, .redirect_url = move(response.redirect_url), .response_body = move(response.response_body), .response_content_type = move(response.response_content_type), .headers = move(response.headers), .extension_request_id = 0, .response_body_filter_id = {} } });
+        pending.answers.append({ extension, Decision { .cancel = response.cancel, .redirect_url = move(response.redirect_url), .response_body = move(response.response_body), .response_content_type = move(response.response_content_type), .headers = move(response.headers), .extension_request_id = 0, .response_body_filter_id = {}, .supplied_username = move(response.username), .supplied_password = move(response.password).value_or({}) } });
         pending.decide_from_answers();
     }
     if (pending.decision.cancel || pending.awaited_documents.is_empty())
