@@ -21,13 +21,13 @@ use crate::dom::attributes::RepeatedAttributes;
 use crate::dom::attributes::append_attributes_to_new_element;
 use crate::dom::attributes::release_qualified_name;
 use crate::dom::element_factory::ElementRegistry;
-use crate::dom::element_factory::create_an_element;
 use crate::dom::element_factory::create_an_uncustomized_html_element;
 use crate::dom::element_factory::create_element_in_html_namespace;
 use crate::dom::element_interface::html_element_interface;
 use crate::dom::insert::parser_insert;
 use crate::dom::links::append_new_child_for_parser;
 use crate::dom::links::append_new_text_for_parser;
+use crate::dom::links::finish_element_for_parser;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_IS_HTML_DOCUMENT;
@@ -41,11 +41,12 @@ use crate::dom::rooted_nodes::RootedNodes;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::FlyStringField;
 use crate::dom::strings::units_contain_ascii;
-use crate::html::form_controls::is_resettable;
+use crate::html::form_controls::is_resettable_html_element_class;
 use crate::html::form_controls::run_reset_algorithm_of_new_element;
-use crate::html::form_owner::is_form_associated_element;
 use crate::html::parser::insert_node_for_parser;
 use crate::html::parser::utf16_view_from_ffi;
+use crate::html::text_control::INPUT_PARSER_IS_APPENDING_ATTRIBUTES;
+use crate::html::text_control::text_control_core;
 use crate::html::the_end::run_the_end_without_an_html_parser;
 use crate::namespace;
 use crate::stage::MainThread;
@@ -57,7 +58,6 @@ unsafe extern "C" {
     fn web_html_fragment_fast_path_shared_element_data_cache(document: &NodeCell) -> *mut c_void;
     /// Sets the encoding of `document` to UTF-8, its source to `source`, and its mode to "quirks".
     fn web_html_fragment_fast_path_begin_document(document: &NodeCell, source: RustFfiHtmlUtf16View);
-    fn web_html_fragment_fast_path_set_parser_is_appending_attributes(input: &NodeCell, is_appending: bool);
 }
 
 /// The interned string with the code units of `input` in `start..start + length`, which are lowercase ASCII letters,
@@ -199,8 +199,8 @@ fn make_string(input: Utf16View<'_>, start: u32, length: u32, is_ascii: bool) ->
 /// What making the elements of a tag name of the fragment takes.
 struct TagInterface {
     qualified_name: NonNull<QualifiedNameImpl>,
-    /// The element interface for the name, or none for a name that can have a custom element definition.
-    interface: Option<NodeClassId>,
+    interface: NodeClassId,
+    resettable: bool,
     repeated_attributes: Option<RepeatedAttributes>,
 }
 
@@ -264,37 +264,33 @@ fn build(
             unsafe { qualified_name::ensure(main_thread, tag_name, 0, namespace::HTML.raw_identity()) };
         // SAFETY: The name is held.
         let local_name = unsafe { qualified_name.as_ref() }.local_name();
-        // NB: The scanner takes no custom element names, which all hold a hyphen. One that it took
-        //     regardless would get its definition looked up.
-        let interface = (!units_contain_ascii(local_name.units(), b'-')).then(|| html_element_interface(local_name));
+        // The scanner only accepts built-in tags without an is attribute. No custom element
+        // definition can apply, so the interface alone tells whether to run the reset algorithm.
+        assert!(!units_contain_ascii(local_name.units(), b'-'));
+        let interface = html_element_interface(local_name);
         tag_interfaces.push(TagInterface {
             qualified_name,
             interface,
+            resettable: is_resettable_html_element_class(interface),
             repeated_attributes: None,
         });
     }
     let attributes = fragment.attributes();
     for operation in fragment.operations() {
+        let mut close_count = usize::from(operation.close_count);
         match operation.kind {
             RustFfiHtmlFragmentOperationKind::AppendElement { tag_slot, is_void } => {
                 let tag_interface = &mut tag_interfaces[usize::from(tag_slot)];
                 // SAFETY: The name is held.
                 let name = unsafe { tag_interface.qualified_name.as_ref() };
-                let element = match tag_interface.interface {
-                    Some(interface) => {
-                        create_an_uncustomized_html_element(main_thread, document, interface, name, registry)
-                    }
-                    None => create_an_element(main_thread, document, name, None, false, registry),
-                };
+                let element =
+                    create_an_uncustomized_html_element(main_thread, document, tag_interface.interface, name, registry);
                 if operation.length > 0 {
                     // OPTIMIZATION: An input element leaves the steps for its checked and value attributes to the reset
                     //               algorithm, which runs below. The scanner only takes the Text and Checkbox states.
-                    let is_input = element.class_id() == NodeClassId::HTMLInputElement;
+                    let is_input = tag_interface.interface == NodeClassId::HTMLInputElement;
                     if is_input {
-                        // SAFETY: The element is live.
-                        unsafe {
-                            web_html_fragment_fast_path_set_parser_is_appending_attributes(element.cell(), true);
-                        }
+                        text_control_core(&element).set(INPUT_PARSER_IS_APPENDING_ATTRIBUTES, true);
                     }
                     // OPTIMIZATION: The scanner only reuses a nonempty run on the tape for identical attributes.
                     //               If we kept the shared list for that run, skip making the names and values again.
@@ -369,24 +365,20 @@ fn build(
                         }
                     }
                     if is_input {
-                        // SAFETY: The element is live.
-                        unsafe {
-                            web_html_fragment_fast_path_set_parser_is_appending_attributes(element.cell(), false);
-                        }
+                        text_control_core(&element).set(INPUT_PARSER_IS_APPENDING_ATTRIBUTES, false);
                     }
                 }
                 // OPTIMIZATION: The element is new, not connected and not styled, so the reset skips the steps that can
                 //               do nothing for it.
-                if is_form_associated_element(element) && is_resettable(element) {
+                if tag_interface.resettable {
                     run_reset_algorithm_of_new_element(main_thread, element);
                 }
                 match parent {
                     None => top_level_nodes.push(element),
                     Some(parent) => append_new_child_for_parser(parent, element),
                 }
-                if !is_void {
-                    parent = Some(element);
-                }
+                parent = Some(element);
+                close_count += usize::from(is_void);
             }
             RustFfiHtmlFragmentOperationKind::AppendText {
                 is_ascii,
@@ -408,10 +400,11 @@ fn build(
                 }
             }
         }
-        for _ in 0..operation.close_count {
-            parent = parent.expect("the scanner matched every end tag").parent();
+        for _ in 0..close_count {
+            parent = finish_element_for_parser(parent.expect("the scanner matched every end tag"));
         }
     }
+    debug_assert!(parent.is_none());
     for tag_interface in tag_interfaces {
         release_qualified_name(main_thread, tag_interface.qualified_name);
         if let Some(run) = tag_interface.repeated_attributes {

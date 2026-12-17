@@ -23,6 +23,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Forward.h>
 #include <LibCore/GeolocationProvider.h>
+#include <LibCore/Handle.h>
 #include <LibCore/Timer.h>
 #include <LibDatabase/Forward.h>
 #include <LibDevTools/DevToolsDelegate.h>
@@ -111,6 +112,15 @@ public:
     static RequestServerOptions const& request_server_options() { return the().m_request_server_options; }
     static WebContentOptions& web_content_options() { return the().m_web_content_options; }
 
+    struct HelperProcessPaths {
+        Vector<ByteString> paths;
+        Optional<int> first_path_fd;
+
+        Optional<int> executable_fd_for(size_t index) const { return index == 0 ? first_path_fd : Optional<int> {}; }
+    };
+    ErrorOr<HelperProcessPaths> helper_process_paths(StringView name) const;
+    void clear_helper_executables_for_testing();
+
     SpellChecker* spell_checker() { return m_spell_checker.ptr(); }
 
     // Going through history, the application can have a reason to keep what was typed to reach a page.
@@ -151,7 +161,11 @@ public:
 
     // Installs the extension in the packed file at the path, which the user picked, once the user accepts the prompt
     // that this has the UI show. Nothing is copied into the profile for good or loaded before then.
-    void begin_extension_install(StringView path);
+    enum class ExtensionInstallSource {
+        File,
+        Installed,
+    };
+    void begin_extension_install(StringView source, ExtensionInstallSource = ExtensionInstallSource::File);
     void answer_extension_install(u64 request_id, bool accepted);
     // Enables, disables or removes an extension that the user installed, which loads or unloads it at once. What cannot
     // take effect at once, as in a browser that does not own the profile, does at the next start, which the UI tells.
@@ -757,6 +771,13 @@ private:
 
     Main::Arguments m_arguments;
     OwnPtr<Core::StatsLog> m_stats_log;
+#if defined(AK_OS_LINUX)
+    struct HelperExecutable {
+        Vector<ByteString> paths;
+        Core::Handle handle;
+    };
+    HashMap<StringView, HelperExecutable> m_helper_executables;
+#endif
     BrowserOptions m_browser_options;
     Optional<Core::Process> m_cpu_profiler_process;
     OwnPtr<Core::File> m_cpu_profiler_control_socket;

@@ -511,8 +511,8 @@ impl RetainedState {
                 || !winners.iter().any(|winner| {
                     winner.property == prop::APPEARANCE
                         && matches!(
-                            self.declaration_of(&element_declarations, winner.source, winner.index)
-                                .1
+                            self.declarations_of(&element_declarations, winner.source)
+                                .written(winner.index)
                                 .data(),
                             StyleValueData::Keyword {
                                 keyword: crate::css::style_compute::keyword::AUTO
@@ -532,19 +532,7 @@ impl RetainedState {
         {
             // NB: A block's winners come one after another.
             if plain_block.is_none_or(|(held, _)| held != source) {
-                plain_block = Some((
-                    source,
-                    match source {
-                        WinnerSource::Rule(rule) => ElementDeclarations::of_parts(
-                            self.rules.declared_properties_of(rule),
-                            self.rules.written_values_of(rule),
-                            self.rules.written_value_checks_of(rule),
-                        ),
-                        WinnerSource::Element(kind) => {
-                            element_declarations[kind.index()].expect("a winner has a declaration")
-                        }
-                    },
-                ));
+                plain_block = Some((source, self.declarations_of(&element_declarations, source)));
             }
             let (_, block) = plain_block.expect("the block was just taken");
             let checks = block.checks(index);
@@ -585,7 +573,6 @@ impl RetainedState {
                 // Keep the winners we already classified. None substituted or rolled back, so
                 // only the remaining winners can change the cascade. A later zoom can make the
                 // unzoomed computation inapplicable even for a value in this prefix.
-                decided.deciding.extend_from_slice(&winners[..plain_count]);
                 decided.substituted.resize_with(plain_count, || None);
                 for (_, _, _, known) in decided.easy.iter_mut() {
                     *known = Default::default();
@@ -648,10 +635,8 @@ impl RetainedState {
             }
             alike
         });
-        let winners = match is_plain {
-            true => winners,
-            false => &deciding[..],
-        };
+        // Only a rollback can drop or reorder winners or replace one with a lower declaration.
+        let winners = if rolls_back { &deciding[..] } else { winners };
         // A drive evaluates the box inputs itself, so with a drive they are the drive's.
         // A zoom scales the computed values of longhands the element does not declare, such as the
         // font size it inherits or the initial widths of its borders, so an element declaring one
@@ -1400,41 +1385,14 @@ impl RetainedState {
 
     /// The declaration at `index` of the block `source` names, with its written value and checks.
     #[inline]
-    fn declaration_of<'a>(
+    fn declarations_of<'a>(
         &'a self,
         element_declarations: &ElementDeclarationBlocks<'a>,
         source: WinnerSource,
-        index: usize,
-    ) -> (
-        crate::css::declaration_block::DeclarationEntry,
-        &'a RetainedStyleValueData,
-        WrittenValueChecks,
-    ) {
+    ) -> ElementDeclarations<'a> {
         match source {
-            WinnerSource::Rule(rule) => (
-                *self
-                    .rules
-                    .declared_properties_of(rule)
-                    .get(index)
-                    .expect("the style engine answers every row"),
-                self.rules
-                    .written_values_of(rule)
-                    .get(index)
-                    .expect("the style engine answers every row"),
-                self.rules.written_value_checks(rule, index),
-            ),
-            WinnerSource::Element(kind) => {
-                let declarations = element_declarations[kind.index()]
-                    .as_ref()
-                    .expect("a winner has a declaration");
-                (
-                    *declarations
-                        .declared_property(index)
-                        .expect("the style engine answers every row"),
-                    declarations.written(index),
-                    declarations.checks(index),
-                )
-            }
+            WinnerSource::Rule(rule) => self.rules.declarations_of(rule),
+            WinnerSource::Element(kind) => element_declarations[kind.index()].expect("a winner has a declaration"),
         }
     }
 
@@ -1462,7 +1420,6 @@ impl RetainedState {
         decided.native_font.clear();
         decided.direct_inheritance.clear();
         decided.substituted.clear();
-        decided.deciding.clear();
         decided.keyword_aliases.clear();
         *decided.reads = ElementWinnerReads::default();
         // Each winner's classification, with the declaration it decides with and, where it rolled
@@ -1705,6 +1662,7 @@ impl RetainedState {
         }
         for (winner, classified, _) in resolved {
             if let Some(classified) = classified {
+                decided.deciding.push(winner);
                 decided.take(winner, classified, defaulting);
             }
         }
@@ -1722,7 +1680,12 @@ impl RetainedState {
         index: usize,
         quirks_color: Option<&RetainedStyleValueData>,
     ) -> ClassifiedWinner<'a> {
-        let (declaration, written, checks) = self.declaration_of(element_declarations, source, index);
+        let block = self.declarations_of(element_declarations, source);
+        let declaration = *block
+            .declared_property(index)
+            .expect("the style engine answers every row");
+        let written = block.written(index);
+        let checks = block.checks(index);
         // https://quirks.spec.whatwg.org/#the-tables-inherit-color-from-body-quirk
         // Resolve the UA marker before computation, including when a revert exposes it.
         if is_quirk_inherit(property, written) {
@@ -2455,8 +2418,7 @@ struct DecidedWinners<'l, 'a> {
     direct_inheritance: &'l mut smallvec::SmallVec<[(u16, bool); 24]>,
     /// What each winner substituted to, where its value waited on substitution.
     substituted: &'l mut smallvec::SmallVec<[Option<RetainedStyleValueData>; 24]>,
-    /// The winners that decide anything, with what each substituted to where its value waited
-    /// on substitution.
+    /// The declarations deciding the cascade after a rollback. Empty for an unchanged cascade.
     deciding: &'l mut smallvec::SmallVec<[Winner; 24]>,
     /// The logical aliases declared with a CSS-wide keyword that compute directly, with the
     /// physical longhand each computes as and whether it takes the parent's value.
@@ -2687,7 +2649,6 @@ impl<'a> DecidedWinners<'_, 'a> {
             )),
             (WinnerComputation::Full, None) => self.hard.push(property),
         }
-        self.deciding.push(winner);
         self.substituted.push(value.into_substituted());
     }
 }

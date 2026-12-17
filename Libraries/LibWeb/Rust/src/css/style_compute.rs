@@ -5437,14 +5437,17 @@ pub(crate) fn transition_entries(
             continue;
         };
         properties.clear();
-        append_transition_longhands(&mut properties, transition_property, &mut || (writing_mode, direction));
         if transition_property == prop::ALL
             && let Some(mask) = for_all()
         {
-            properties.retain(|&property| {
-                let index = usize::from(property - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID);
-                mask[index / 64] & (1 << (index % 64)) != 0
-            });
+            crate::css::computed_values::append_masked_transition_longhands(
+                &mut properties,
+                writing_mode,
+                direction,
+                mask,
+            );
+        } else {
+            append_transition_longhands(&mut properties, transition_property, &mut || (writing_mode, direction));
         }
         // A `transition: all` entry names every longhand, and each takes the same attributes.
         let delay = time_value_to_milliseconds(delay_values[index % delay_values.len()].data());
@@ -6772,6 +6775,7 @@ pub(crate) fn animation_length_resolution_context(
 pub(crate) struct HostSampledEffect {
     pub(crate) description: std::sync::Arc<crate::css::style::effect_descriptions::EffectDescription>,
     pub(crate) timing: crate::animations::snapshot::CompactEffectTiming,
+    pub(crate) is_smil: bool,
 }
 
 /// The effects a host samples on an element, in composite order.
@@ -7149,8 +7153,7 @@ pub unsafe extern "C" fn rust_sample_animation_effects(
 }
 
 /// https://drafts.csswg.org/web-animations-1/#commit-computed-styles
-/// Sample the effects `input` names onto its working set's overlay as committing computed styles does: each at the key
-/// its timing gives with the endpoint-inclusive active interval flag set, from descriptions the sample makes of its own,
+/// Sample the effects `input` names onto its working set's overlay as committing computed styles does,
 /// publishing nothing to the style engine and recording nothing the element's style depends on.
 ///
 /// # Safety
@@ -7184,11 +7187,18 @@ pub unsafe extern "C" fn rust_sample_animation_effects_for_commit_styles(
         .iter()
         .filter(|effect| effect.description.keyframes().len() >= 2)
         .filter_map(|effect| {
+            let easing = effect.description.timing_function.as_easing();
+            let current_key = if effect.is_smil {
+                effect.timing.key(easing)
+            } else {
+                effect.timing.endpoint_inclusive_key(easing)
+            }?;
             Some(crate::css::animation::SampledAnimationEffect {
-                description: effect.description.clone(),
-                current_key: effect
+                accumulated_iterations: effect
                     .timing
-                    .endpoint_inclusive_key(effect.description.timing_function.as_easing())?,
+                    .accumulated_iterations(effect.description.keyframe_set.as_deref(), Default::default()),
+                description: effect.description.clone(),
+                current_key,
             })
         })
         .collect();
@@ -7377,6 +7387,9 @@ fn host_sampled_effects(input: &AnimationSampleInput, engine: &mut crate::css::s
             debug_assert!(described, "the host describes every effect it samples");
             (described && effect.description.keyframes().len() >= 2).then_some(
                 crate::css::animation::SampledAnimationEffect {
+                    accumulated_iterations: effect
+                        .timing
+                        .accumulated_iterations(effect.description.keyframe_set.as_deref(), Default::default()),
                     description: effect.description.clone(),
                     current_key: key?,
                 },
@@ -7467,6 +7480,20 @@ fn begin_animation_sample(
             .clone_into(old_implicit_will_change_entries);
     }
     if composed.is_empty() {
+        return finished(Evaluated);
+    }
+
+    // A single transition between computed values can often be sampled without resolving
+    // declarations or preparing keyframes. Leave clearing any former inheritance dependency
+    // to the full sample.
+    if let [effect] = composed.as_slice()
+        && description(effect).is_some()
+        && !engine.keyframes_read_parent_reset_values(node)
+        && let Some((property, value)) = effect.simple_transition_value()
+    {
+        mutated_overlay.animation_preparation = None;
+        mutated_overlay.keyframe_conversions = None;
+        mutated_overlay.set_owned(property, value, false, true);
         return finished(Evaluated);
     }
 

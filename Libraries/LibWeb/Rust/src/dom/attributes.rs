@@ -81,6 +81,7 @@ use crate::css::style::dom_inputs;
 use crate::dom::element::as_element;
 use crate::editing::history;
 use crate::html::custom_element_reactions::enqueue_an_attribute_changed_callback_reaction;
+use crate::html::input_attributes;
 use crate::html::reflected_token_lists;
 use crate::stage::MainThread;
 use crate::svg::reflected_objects;
@@ -637,7 +638,11 @@ fn handle_attribute_changes_of(
     };
     let class_has_steps = element.class_id().steps() & class_step != 0;
     let has_own_steps = class_has_steps && has_own_cxx_attribute_change_steps(element, parts);
-    if !style_engine_hears && !has_own_steps && run_core_attribute_change_steps(element, name_facts) {
+    if !style_engine_hears
+        && !has_own_steps
+        && (run_core_attribute_change_steps(element, name_facts)
+            || (changed_element != ChangedElement::Any && base_steps_need_existing_element(parts)))
+    {
         // NB: These were all the attribute change steps for the change.
     } else if has_attribute_change_steps(
         has_own_steps,
@@ -739,6 +744,18 @@ fn handle_attribute_changes_of(
             bump_dom_tree_version_for_attribute_change(main_thread, element);
         }
     }
+}
+
+/// Element::run_attribute_change_steps() updates spell checking for these names and the
+/// input method for a focused readonly control. An element the fragment parser just made
+/// has no text to check, no focus and no style node. Its class still runs its own steps.
+fn base_steps_need_existing_element(name: &QualifiedNameImpl) -> bool {
+    name.local_name_facts() & LOCAL_NAME_HAS_BASE_STEPS_FOR_NEW_VALUE != 0
+        && name.namespace().is_none()
+        && matches!(
+            name.local_name().units(),
+            Utf16StringUnits::Ascii(b"spellcheck" | b"readonly" | b"disabled" | b"type")
+        )
 }
 
 /// Answers whether the attribute change steps of every element for a change to its attribute without a namespace whose
@@ -1302,7 +1319,8 @@ impl RepeatedAttributes {
         }
         let core = element.element_core().expect("only an element has attributes");
         core.data().adopt(&self.list);
-        add_to_subtree_name_filter(element, self.filter_bits);
+        // The parser adopts the list before linking the element or adding any children.
+        core.subtree_name_filter_cell().set(self.filter_bits);
         if self.run_last_steps {
             // The reference we hold to the list keeps both the name and the value alive,
             // even if the steps change the element's attributes.
@@ -1384,7 +1402,7 @@ pub(crate) unsafe fn append_attributes_to_new_element(
         })
         .flatten();
     if let Some((filter_bits, names_need_no_changes)) = adopted {
-        add_to_subtree_name_filter(element, filter_bits);
+        core.subtree_name_filter_cell().set(filter_bits);
         let no_steps = skip == count || (!class_has_steps && names_need_no_changes && adoption_is_unobserved(element));
         // OPTIMIZATION: The same run on the tape can skip building and looking up the list
         //               altogether. If just the last attribute has steps, get its name and
@@ -1479,6 +1497,8 @@ pub(crate) unsafe fn append_attributes_to_new_element(
 /// The attribute change steps of a class can read the other attributes, as an input's type
 /// change steps read its value. Such an element can still adopt a complete list if only
 /// the last attribute has steps to run. The list already supplies the ID and classes.
+/// The fragment parser leaves an input's value and checked attributes to its reset algorithm.
+/// A type attribute after them still sees them when it runs its steps.
 ///
 /// # Safety
 ///
@@ -1493,7 +1513,16 @@ unsafe fn leading_attributes_without_steps(element: NodeRef, names: &[*mut Quali
         .take_while(|&&name| {
             // SAFETY: Guaranteed by the caller.
             let name = unsafe { &*name };
-            name.namespace().is_none() && name.local_name_facts() & (LOCAL_NAME_IS_ID | LOCAL_NAME_IS_CLASS) != 0
+            if name.namespace().is_some() {
+                return false;
+            }
+            if name.local_name_facts() & (LOCAL_NAME_IS_ID | LOCAL_NAME_IS_CLASS) != 0 {
+                return true;
+            }
+            element.class_id() == NodeClassId::HTMLInputElement
+                && matches!(name.local_name().units(), Utf16StringUnits::Ascii(local) if input_attributes::waits_for_parser_reset(element, local))
+                && name_needs_no_attribute_changes_on_adoption(name)
+                && !has_own_cxx_attribute_change_steps(element, name)
         })
         .count()
 }

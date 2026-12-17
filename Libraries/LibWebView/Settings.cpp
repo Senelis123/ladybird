@@ -221,6 +221,14 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .array_element_type = {},
     },
     {
+        .id = ConfigVariableID::AllowUnsignedExtensions,
+        .name = "extensions.allow_unsigned"sv,
+        .title = "Allow unsigned extensions"sv,
+        .description = "You’ll need to confirm each installation. Turn this off and restart Ladybird to block unsigned extensions."sv,
+        .default_value = false,
+        .array_element_type = {},
+    },
+    {
         .id = ConfigVariableID::OfferToTrustSelfSignedCertificates,
         .name = "security.certificates.offer_to_trust_self_signed"sv,
         .title = "Offer to trust self-signed certificates"sv,
@@ -237,6 +245,16 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .array_element_type = {},
         .depends_on = ConfigVariableID::OfferToTrustSelfSignedCertificates,
     },
+#if defined(AK_OS_MACOS)
+    {
+        .id = ConfigVariableID::IgnorePointerInBackgroundWindows,
+        .name = "ui.window.ignore_pointer_in_background_windows"sv,
+        .title = "Ignore the pointer in background windows"sv,
+        .description = "Stops background windows showing changes to hovered elements when the cursor moves, and prevents clicks that bring the window forward from activating anything. Disable this to allow interaction with windows in the background."sv,
+        .default_value = true,
+        .array_element_type = {},
+    },
+#endif
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     {
         .id = ConfigVariableID::UpdateCheckInterval,

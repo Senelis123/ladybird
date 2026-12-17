@@ -1044,6 +1044,11 @@ impl RowTransitions {
         if after_view.animated_overlay.is_some() {
             return Err("an animated record");
         }
+        // The host holds the custom property values a transition runs over.
+        let custom_entries = crate::css::style_compute::custom_property_transition_entries(after_longhands);
+        if !custom_entries.is_empty() && !same_custom_properties(&before, &after) {
+            return Err("a transition of a custom property");
+        }
         // A declaration whose delay and duration are each the single value 0s starts nothing, so it matters only to an
         // element running transitions it could cancel, as `TransitionDecision::decide` has it.
         let entries = if running.is_empty()
@@ -1051,14 +1056,13 @@ impl RowTransitions {
         {
             Vec::new()
         } else {
+            // OPTIMIZATION: `all` names transform. Without its reference box we will leave the step to
+            //               the host, so avoid expanding `all` into hundreds of longhands just to find it.
+            if reference_box.is_none() && custom_entries.names_all_properties() {
+                return Err("a transition of transform");
+            }
             crate::css::style_compute::transition_entries(after_longhands, || None)
         };
-        // The host holds the custom property values a transition runs over.
-        if !crate::css::style_compute::custom_property_transition_entries(after_longhands).is_empty()
-            && !same_custom_properties(&before, &after)
-        {
-            return Err("a transition of a custom property");
-        }
         // A transform interpolates against the box it transforms.
         if reference_box.is_none() && entries.iter().any(|entry| entry.property_id == prop::TRANSFORM) {
             return Err("a transition of transform");
@@ -1096,6 +1100,7 @@ impl RowTransitions {
                 for transition in &running {
                     if let Some(current_key) = transition.key {
                         composed.push(crate::css::animation::SampledAnimationEffect {
+                            accumulated_iterations: 0.0,
                             description: transition.description.clone(),
                             current_key,
                         });
@@ -1250,6 +1255,7 @@ impl FreshTransitionSample {
         let mut composed = crate::css::style_compute::SampledEffects::new();
         for effect in &fresh {
             composed.push(crate::css::animation::SampledAnimationEffect {
+                accumulated_iterations: 0.0,
                 description: effect.description().clone(),
                 current_key: effect.key()?,
             });
@@ -1760,6 +1766,7 @@ impl HoverTransitions {
                 continue;
             };
             composed.push(crate::css::animation::SampledAnimationEffect {
+                accumulated_iterations: 0.0,
                 description: effect.description().clone(),
                 current_key,
             });

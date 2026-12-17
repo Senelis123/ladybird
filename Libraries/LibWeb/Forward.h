@@ -576,7 +576,6 @@ class DocumentState;
 class DOMStringList;
 class DOMStringMap;
 class DragDataStore;
-class ElementInternals;
 class EventLoop;
 class External;
 class FormAssociatedElement;
@@ -913,6 +912,7 @@ namespace Web::SVG {
 
 class SVGAnimateElement;
 class SVGAnimateMotionElement;
+class SVGAnimateTransformElement;
 class SVGAnimationElement;
 class SVGCircleElement;
 class SVGClipPathElement;
@@ -968,12 +968,6 @@ namespace Web::UIEvents {
 struct MouseEventData;
 class Touch;
 class UIEvent;
-
-}
-
-namespace Web::ViewTransition {
-
-class ViewTransition;
 
 }
 

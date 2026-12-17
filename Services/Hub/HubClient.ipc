@@ -157,7 +157,6 @@ struct Hub::DownloadState {
     Optional<String> error;
     bool can_resume;
     bool can_retry;
-    u32 connection_count;
     Optional<u64> bytes_per_second;
     bool is_waiting_to_retry;
     UnixDateTime created_time;
@@ -218,6 +217,8 @@ struct Hub::ExtensionInstallPrompt {
     Optional<String> kept_intro;
     Vector<Hub::ExtensionPermissionGroup> kept_groups;
     String notice;
+    bool is_signed;
+    bool is_reapproval;
     bool replaces_folder_copy;
 }
 

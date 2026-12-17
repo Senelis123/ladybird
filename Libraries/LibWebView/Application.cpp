@@ -88,6 +88,7 @@
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/PictureInPictureWindow.h>
 #include <LibWebView/ProcessType.h>
+#include <LibWebView/ReportSubmission.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ServiceWorkerCacheStore.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
@@ -201,7 +202,10 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     {
         if (id == ConfigVariableID::MaximumDiskCacheSize)
             Application::request_server_manager().disk_cache_settings_changed();
-        else if (id == ConfigVariableID::DisableHighDynamicRangeSurfaces)
+        else if (id == ConfigVariableID::AllowUnsignedExtensions) {
+            Application::extension_registry().set_allow_unsigned(Application::settings().config_variable_as_bool(id));
+            ExtensionsUI::installed_extensions_changed();
+        } else if (id == ConfigVariableID::DisableHighDynamicRangeSurfaces)
             Application::the().update_compositor_high_dynamic_range_surfaces();
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
         else if (id == ConfigVariableID::UpdateCheckInterval && Application::the().update_checker())
@@ -240,6 +244,58 @@ Application::Application(Optional<ByteString> ladybird_binary_path)
     };
 
     platform_init(move(ladybird_binary_path));
+
+#if defined(AK_OS_LINUX)
+    // A package update can replace even a helper that the Hub hasn't launched yet. Keep its executable until restart.
+    auto keep_executable = [&](StringView name) {
+        auto result = get_paths_for_helper_process(name);
+        if (result.is_error())
+            return;
+        auto paths = result.release_value();
+        for (size_t i = 0; i < paths.size(); ++i) {
+            auto const& path = paths[i];
+            if (!FileSystem::is_regular_file(path) || Core::System::access(path, X_OK).is_error())
+                continue;
+            auto handle = open_helper_executable(path);
+            if (!handle.is_valid())
+                return;
+            if (i != 0)
+                paths.prepend(paths.take(i));
+            m_helper_executables.set(name, HelperExecutable { move(paths), move(handle) });
+            return;
+        }
+    };
+    static constexpr ProcessType helper_types[] {
+        ProcessType::Compositor,
+        ProcessType::WebContent,
+        ProcessType::RequestServer,
+        ProcessType::ImageDecoder,
+        ProcessType::MediaServer,
+        ProcessType::AudioServer,
+        ProcessType::CameraServer,
+        ProcessType::VideoDecoderServer,
+        ProcessType::WebRTCClient,
+    };
+    for (auto type : helper_types)
+        keep_executable(process_name_from_type(type));
+    keep_executable("ladybird-probe"sv);
+#endif
+}
+
+ErrorOr<Application::HelperProcessPaths> Application::helper_process_paths(StringView name) const
+{
+#if defined(AK_OS_LINUX)
+    if (auto it = m_helper_executables.find(name); it != m_helper_executables.end())
+        return HelperProcessPaths { it->value.paths, it->value.handle.fd() };
+#endif
+    return HelperProcessPaths { TRY(get_paths_for_helper_process(name)), {} };
+}
+
+void Application::clear_helper_executables_for_testing()
+{
+#if defined(AK_OS_LINUX)
+    m_helper_executables.clear();
+#endif
 }
 
 void Application::set_media_session_platform_backend(OwnPtr<MediaSessionPlatformBackend> backend)
@@ -531,7 +587,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     });
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
-        .help_string = "Load the WebExtension in the given unpacked directory, or in the given packed file such as an .xpi file. May be specified multiple times.",
+        .help_string = "Load an unpacked WebExtension directory or a Mozilla-signed XPI. May be specified multiple times.",
         .long_name = "load-extension",
         .value_name = "path",
         .accept_value = [&](ByteString value) {
@@ -868,6 +924,7 @@ void Application::initialize_extensions(ProfileOwnership ownership)
     auto ui_locale = m_settings->languages().is_empty() ? "en-US"_string : m_settings->languages().first();
     auto uuids_path = LexicalPath::join(profile().paths().data, "Extensions"sv, "ExtensionUUIDs.json"sv).string();
     m_extension_registry = make<ExtensionRegistry>(move(uuids_path), ui_locale);
+    m_extension_registry->set_allow_unsigned(settings().config_variable_as_bool(ConfigVariableID::AllowUnsignedExtensions));
 
     // NB: An installed extension never stops the browser from starting. One that cannot load is skipped. The ones that
     //     the user removed are deleted here, before any extension loads.
@@ -1087,10 +1144,12 @@ static void show_extension_error(Application& application, String const& title, 
     application.show_extension_notice(title, error.message);
 }
 
-void Application::begin_extension_install(StringView path)
+void Application::begin_extension_install(StringView source, ExtensionInstallSource type)
 {
-    auto prompt = m_extension_registry->begin_install(path);
+    auto prompt = m_extension_registry->begin_install(source, type == ExtensionInstallSource::Installed);
     if (prompt.is_error()) {
+        if (type == ExtensionInstallSource::Installed)
+            ExtensionsUI::installed_extensions_changed();
         show_extension_error(*this, "Couldn’t install extension"_string, prompt.error());
         return;
     }
@@ -1256,6 +1315,20 @@ void Application::answer_extension_install(u64 request_id, bool accepted)
 {
     auto answer = m_extension_registry->answer_install(request_id, accepted);
     ScopeGuard update_pages = [] { ExtensionsUI::installed_extensions_changed(); };
+    if (!answer.is_error() && answer.value().change == InstalledExtensionChange::UnloadNow) {
+        auto id = answer.value().id;
+        // NB: The extension that the install replaces stops first, and then the install goes on.
+        if (auto result = unload_extension(id); result.is_error()) {
+            show_extension_error(*this, "Couldn’t install extension"_string, { "The existing copy couldn’t be replaced."_string, result.release_error() });
+            return;
+        }
+        answer = m_extension_registry->answer_install(request_id, accepted);
+        if (answer.is_error()) {
+            // The registry retains the development source only until the replacement commits.
+            if (auto previous = m_extension_registry->load_again(id); !previous.is_error())
+                did_load_extension(previous.value());
+        }
+    }
     clear_site_data_of_forgotten_extensions();
     if (answer.is_error()) {
         show_extension_error(*this, "Couldn’t install extension"_string, answer.error());
@@ -1266,12 +1339,9 @@ void Application::answer_extension_install(u64 request_id, bool accepted)
     case InstalledExtensionChange::Done:
         return;
     case InstalledExtensionChange::UnloadNow:
-        // NB: The extension that the install replaces stops first, and then the install goes on.
-        if (auto result = unload_extension(answer.value().id); result.is_error()) {
-            show_extension_error(*this, "Couldn’t install extension"_string, { "The existing copy couldn’t be replaced."_string, result.release_error() });
-            return;
-        }
-        answer_extension_install(request_id, accepted);
+        VERIFY_NOT_REACHED();
+    case InstalledExtensionChange::ReplacementBlocked:
+        show_extension_notice("Extension installed"_string, "The folder copy couldn’t be replaced. The extension may run after a restart. To retry now, open about:extensions."_string);
         return;
     case InstalledExtensionChange::AtNextStart:
         show_extension_notice("Extension updated"_string, "The new version starts when Ladybird restarts."_string);
@@ -2707,10 +2777,22 @@ ErrorOr<void> Application::launch_services()
             service_workers_outcome = Database::MigrationOutcome::DatabaseTooNew;
         }
 
-        if (cookies_outcome == Database::MigrationOutcome::Success)
-            m_default_session->cookie_jar = TRY(CookieJar::create(database));
-        else
+        // A headless run, a browser that WebDriver drives, and one that logs process statistics never join a browser
+        // already running on their profile.
+        auto might_share_profile = m_browser_options.headless_mode.has_value() || m_browser_options.webdriver_browser_endpoint.has_value() || m_stats_log;
+
+        if (cookies_outcome == Database::MigrationOutcome::Success) {
+            // FIXME: The UI decides which windows to restore after the Hub opens the jar. Account for an explicit
+            //        restart and for recovery stopping after repeated crashes.
+            auto previous_session_cookies = CookieJar::PreviousSessionCookies::Discard;
+            if (might_share_profile)
+                previous_session_cookies = CookieJar::PreviousSessionCookies::Ignore;
+            else if (m_settings->restore_previous_session())
+                previous_session_cookies = CookieJar::PreviousSessionCookies::Restore;
+            m_default_session->cookie_jar = TRY(CookieJar::create(database, previous_session_cookies));
+        } else {
             m_default_session->cookie_jar = CookieJar::create();
+        }
 
         if (hsts_outcome == Database::MigrationOutcome::Success)
             m_default_session->hsts_store = TRY(HSTSStore::create(database));
@@ -2721,10 +2803,6 @@ ErrorOr<void> Application::launch_services()
             m_default_session->storage_jar = TRY(StorageJar::create(database));
         else
             m_default_session->storage_jar = StorageJar::create();
-
-        // A headless run, a browser that WebDriver drives, and one that logs process statistics never join a browser
-        // already running on their profile.
-        auto might_share_profile = m_browser_options.headless_mode.has_value() || m_browser_options.webdriver_browser_endpoint.has_value() || m_stats_log;
 
         // Backends sharing a profile would overwrite each other's records; potentially shared profiles use memory only.
         if (indexed_db_outcome == Database::MigrationOutcome::Success && !might_share_profile)
@@ -3275,10 +3353,33 @@ void Application::bring_up_compositor_process()
     WorkerAgentManager::the().notify_compositor_process_reconnected(m_compositor_generation);
 }
 
+static Function<void()> post_report_through_request_server(URL::URL const& url, Vector<HTTP::Header> headers, ByteString body, Function<void(ReportSubmission::PostResponse)> on_response)
+{
+    RefPtr<Requests::Request> request;
+    if (auto client = Application::request_server_client(IsPrivate::No); !client.is_error())
+        request = client.value()->start_request("POST"sv, url, {}, *HTTP::HeaderList::create(move(headers)), body.bytes(), HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::No);
+    if (!request) {
+        on_response({ .had_network_error = true, .response_code = {}, .headers = {}, .body = {} });
+        return {};
+    }
+
+    request->set_buffered_request_finished_callback(
+        [request = request.ptr(), on_response = move(on_response)](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error,
+            HTTP::HeaderList const& response_headers, Optional<u32> response_code, Optional<String> const&,
+            Requests::CacheState, Core::ImmutableBytes payload) {
+            // A request cannot be destroyed from inside its own callback.
+            Core::deferred_invoke([protector = NonnullRefPtr { *request }] { });
+
+            on_response({ .had_network_error = network_error.has_value(), .response_code = response_code, .headers = response_headers.headers(), .body = ByteString::copy(payload.bytes()) });
+        });
+    return [request = request.release_nonnull()] { request->stop(); };
+}
+
 ErrorOr<void> Application::launch_request_server()
 {
     m_request_server_manager = make<RequestServerManager>();
     (void)TRY(m_request_server_manager->browser_instance(*m_default_session));
+    ReportSubmission::set_post_function(post_report_through_request_server);
 
     if (m_browser_options.dns_settings.has_value())
         m_settings->set_dns_settings(m_browser_options.dns_settings.value(), true);
