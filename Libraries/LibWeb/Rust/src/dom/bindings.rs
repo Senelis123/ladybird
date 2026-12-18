@@ -47,8 +47,13 @@ use super::character_data::whole_text as text_whole_text;
 use super::clone::{CloneError, Cloning, clone_a_node};
 use super::collection;
 use super::collection::COLLECTION_LENGTH_UNKNOWN;
-use super::collection::CollectionCell;
+pub use super::collection::COLLECTION_OF_NODES;
+pub use super::collection::COLLECTION_OFFSET;
+pub use super::collection::Collection;
+pub use super::collection::CollectionCore;
 pub use super::collection::CollectionFilter;
+pub use super::collection::CollectionNames;
+pub use super::collection::CollectionScope;
 use super::collection::cached_collection;
 pub use super::dispatch::EVENT_TYPES_CONSIDERED_FOR_EVENT_TIMING;
 pub use super::dispatch::PlatformInputEvent;
@@ -61,8 +66,10 @@ pub use super::document::CreateElementError;
 pub use super::document::ImportNodeError;
 use super::element;
 pub use super::element::CustomElementState;
+use super::element_factory::create_element_in_html_namespace;
 pub use super::event::EventCell;
 use super::event::EventRef;
+use super::event_handlers::erase_all_event_listeners_and_handlers;
 use super::event_listeners::callback_object_identity;
 use super::event_listeners::contains_matching_event_listener;
 use super::event_listeners::default_passive_value_of_type;
@@ -70,15 +77,21 @@ use super::event_listeners::remove_matching_event_listener;
 use super::event_target::EVENT_TARGET_IS_WINDOW;
 pub use super::event_target::EventTargetCell;
 use super::event_target::EventTargetRef;
+use super::fullscreen;
 use super::hooks;
 pub use super::hooks::HookException;
 pub use super::hooks::TokenListAttribute;
 use super::id_map::get_an_element_by_id;
+use super::insert::parser_insert;
 use super::insert::with_nodes_to_insert;
 use super::node::NodeCell;
 use super::node::decompress;
 use super::node_class::NodeClassId;
+use super::node_core::DOCUMENT_EDITING_CSS_STYLING_FLAG;
+use super::node_core::DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P;
+use super::node_core::DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
+use super::node_core::DOCUMENT_OPEN_WRITE_LIMIT_REACHED;
 use super::node_core::DocumentLoadingFlag;
 use super::node_core::DocumentReadyState;
 use super::node_core::NodeType;
@@ -152,6 +165,7 @@ use super::remove::remove;
 use super::replace::replace;
 use super::replace::replace_all_collecting;
 use super::rooted_nodes::with_rooted_node_list;
+use super::rooted_nodes::with_rooted_nodes;
 use super::slots;
 use super::slots::SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS;
 use super::slots::SHADOW_ROOT_CLONABLE;
@@ -162,11 +176,11 @@ use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::strings::units_contain_ascii_string;
 use super::strings::units_equal_ascii;
+use super::tree::for_each_shadow_including_inclusive_descendant;
+use super::tree::shadow_including_inclusive_descendants;
 pub use super::xml_serialization::XmlSerializationException;
 use super::xml_serialization::serialize_to_string as xml_serialization_serialize_to_string;
 use crate::html::all_collection;
-use crate::html::all_collection::AllNamedElements;
-use crate::html::all_collection::HTML_ALL_COLLECTION_ROOT_OFFSET;
 use crate::html::attr_associated;
 pub use crate::html::attr_associated::ReflectedElementAttribute;
 use crate::html::autocomplete as html_autocomplete;
@@ -883,6 +897,25 @@ pub fn is_shadow_including_inclusive_ancestor_of(cx: impl OnMainThread, this: &N
     is_shadow_including_inclusive_descendant_of(other, this)
 }
 
+/// The first shadow-including descendant of the node, in shadow-including tree order, for which the predicate, which
+/// must not change the tree, holds.
+/// https://dom.spec.whatwg.org/#concept-shadow-including-descendant
+///
+/// # Safety
+///
+/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
+/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
+pub unsafe fn find_shadow_including_descendant(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    mut predicate: impl FnMut(&NodeCell) -> bool,
+) -> Option<&NodeCell> {
+    let descendant = shadow_including_inclusive_descendants(node(cx, this))
+        .skip(1)
+        .find(|descendant| predicate(cell_of(this, *descendant)))?;
+    Some(cell_of(this, descendant))
+}
+
 /// The behavior of the direct getter of a tree link of the node, which the engine calls only when it does not follow
 /// the link itself, see direct_getters::NODE_PARENT_NODE and the other tree links.
 ///
@@ -1125,65 +1158,13 @@ pub fn constraint_validation_report_validity(cx: impl OnMainThread, this: &NodeC
     constraint_validation::report_validity_steps(&mut main_thread, element)
 }
 
-/// The root of the HTMLAllCollection whose cell starts at `collection`.
-///
-/// # Safety
-///
-/// `collection` must be the start of the cell of a live HTMLAllCollection.
-#[inline(always)]
-pub unsafe fn html_all_collection_root<'a>(collection: NonNull<c_void>) -> &'a NodeCell {
-    // SAFETY: An HTMLAllCollection holds a pointer to its root HTML_ALL_COLLECTION_ROOT_OFFSET bytes into its cell, which
-    //         keeps the root alive, and the caller passes a live one.
-    unsafe {
-        &**collection
-            .as_ptr()
-            .cast_const()
-            .byte_add(HTML_ALL_COLLECTION_ROOT_OFFSET)
-            .cast::<*const NodeCell>()
-    }
-}
-
-/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmlallcollection-length
-#[inline(always)]
-pub fn html_all_collection_length(cx: impl OnMainThread, root: &NodeCell) -> u32 {
-    all_collection::length(node(cx, root))
-}
-
-/// What getting the "all"-indexed or named element(s) of an HTMLAllCollection finds.
-pub enum AllIndexedOrNamed<'a> {
-    /// Null.
-    None,
-    /// The element to return.
-    One(&'a NodeCell),
-    /// More than one element, whose HTMLCollection is to be returned.
-    Many,
-}
-
-/// The result of getting the "all"-indexed or named element(s) of the HTMLAllCollection rooted at `root` given
-/// `name_or_index` where `allow_index` is true, or of getting the "all"-named element(s) given it where it is false.
-/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#concept-get-all-indexed-or-named
-///
-/// # Safety
-///
-/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
-/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
-pub unsafe fn html_all_collection_indexed_or_named<'a>(
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#the-htmlallcollection-interface:supported-property-names
+pub fn html_all_collection_supported_property_names(
     cx: impl OnMainThread,
-    root: &'a NodeCell,
-    name_or_index: &ak::Utf16String,
-    allow_index: bool,
-) -> AllIndexedOrNamed<'a> {
-    let (main_thread, root_ref) = main_thread_and_node(cx, root);
-    match all_collection::get_the_all_indexed_or_named_elements(
-        &main_thread,
-        root_ref,
-        name_or_index.as_units(),
-        allow_index,
-    ) {
-        AllNamedElements::None => AllIndexedOrNamed::None,
-        AllNamedElements::One(element) => AllIndexedOrNamed::One(cell_of(root, element)),
-        AllNamedElements::Many => AllIndexedOrNamed::Many,
-    }
+    collection: &Collection,
+) -> Vec<Utf16FlyString> {
+    let mut main_thread = main_thread(cx);
+    all_collection::supported_property_names(&mut main_thread, collection)
 }
 
 /// https://dom.spec.whatwg.org/#valid-doctype-name
@@ -1930,35 +1911,30 @@ pub fn set_select_size(cx: impl OnMainThread, this: &NodeCell, size: u32) {
     select::set_size(&mut main_thread, select, size);
 }
 
-/// The HTMLCollection whose cell starts at `collection`, if C++ keeps no state of its own for it, which C++ otherwise
-/// needs to find the elements it represents.
-///
-/// # Safety
-///
-/// The collection must be a live HTMLCollection, which the caller holds for as long as it holds the reference, and the
-/// call must be made on the main thread.
+/// https://dom.spec.whatwg.org/#concept-collection
 #[inline(always)]
-pub unsafe fn html_collection_without_cpp_state<'a>(collection: NonNull<c_void>) -> Option<&'a CollectionCell> {
-    // SAFETY: Guaranteed by the caller.
-    let collection = unsafe { collection.cast::<CollectionCell>().as_ref() };
-    (!collection.has_cpp_state()).then_some(collection)
+pub fn collection_root(collection: &Collection) -> &NodeCell {
+    // SAFETY: The collection keeps its root alive.
+    unsafe { &*core::ptr::from_ref(collection.root().cell()) }
 }
 
 /// https://dom.spec.whatwg.org/#dom-htmlcollection-length
+/// https://dom.spec.whatwg.org/#dom-nodelist-length
 #[inline(always)]
-pub fn collection_length(cx: impl OnMainThread, collection: &CollectionCell) -> u32 {
+pub fn collection_length(cx: impl OnMainThread, collection: &Collection) -> u32 {
     let mut main_thread = main_thread(cx);
     collection::length(&mut main_thread, collection)
 }
 
 /// https://dom.spec.whatwg.org/#dom-htmlcollection-item
+/// https://dom.spec.whatwg.org/#dom-nodelist-item
 ///
 /// # Safety
 ///
 /// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
 /// takes a call context may do, so the caller must root it, as wrapping it does, before then.
 #[inline(always)]
-pub unsafe fn collection_item(cx: impl OnMainThread, collection: &CollectionCell, index: u32) -> Option<&NodeCell> {
+pub unsafe fn collection_item(cx: impl OnMainThread, collection: &Collection, index: u32) -> Option<&NodeCell> {
     // NB: A collection never represents as many nodes as its length then tells it does not know.
     if index == COLLECTION_LENGTH_UNKNOWN {
         return None;
@@ -1969,31 +1945,38 @@ pub unsafe fn collection_item(cx: impl OnMainThread, collection: &CollectionCell
     Some(unsafe { &*core::ptr::from_ref(node.cell()) })
 }
 
-/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-radionodelist-value
+/// https://dom.spec.whatwg.org/#dom-htmlcollection-nameditem-key
 ///
 /// # Safety
 ///
-/// The list must be a live RadioNodeList whose nodes C++ brought up to date.
-#[inline(always)]
-pub unsafe fn radio_node_list_value(cx: impl OnMainThread, list: NonNull<c_void>) -> ak::Utf16String {
+/// As for collection_item().
+pub unsafe fn collection_named_item<'a>(
+    cx: impl OnMainThread,
+    collection: &'a Collection,
+    key: &ak::Utf16String,
+) -> Option<&'a NodeCell> {
     let mut main_thread = main_thread(cx);
-    // SAFETY: A RadioNodeList is a collection, see DOM::LiveNodeList.
-    radio_node_list::value(&mut main_thread, unsafe { list.cast::<CollectionCell>().as_ref() })
+    let node = collection::named_item(&mut main_thread, collection, key)?;
+    // SAFETY: The collection keeps the nodes it represents alive for as long as the caller holds the collection.
+    Some(unsafe { &*core::ptr::from_ref(node.cell()) })
+}
+
+/// https://dom.spec.whatwg.org/#ref-for-dfn-supported-property-names
+pub fn collection_supported_property_names(cx: impl OnMainThread, collection: &Collection) -> Vec<ak::Utf16FlyString> {
+    let mut main_thread = main_thread(cx);
+    collection::supported_property_names(&mut main_thread, collection)
 }
 
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-radionodelist-value
-///
-/// # Safety
-///
-/// The list must be a live RadioNodeList whose nodes C++ brought up to date.
-#[inline(always)]
-pub unsafe fn set_radio_node_list_value(cx: impl OnMainThread, list: NonNull<c_void>, value: &ak::Utf16String) {
+pub fn radio_node_list_value(cx: impl OnMainThread, list: &Collection) -> ak::Utf16String {
     let mut main_thread = main_thread(cx);
-    radio_node_list::set_value(
-        &mut main_thread,
-        unsafe { list.cast::<CollectionCell>().as_ref() },
-        value.as_units(),
-    );
+    radio_node_list::value(&mut main_thread, list)
+}
+
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-radionodelist-value
+pub fn set_radio_node_list_value(cx: impl OnMainThread, list: &Collection, value: &ak::Utf16String) {
+    let mut main_thread = main_thread(cx);
+    radio_node_list::set_value(&mut main_thread, list, value.as_units());
 }
 
 /// https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
@@ -2292,6 +2275,79 @@ pub fn document_set_is_initial_about_blank(cx: impl OnMainThread, this: &NodeCel
         .set_loading_flag(DocumentLoadingFlag::IsInitialAboutBlank, value);
 }
 
+/// Whether the visibility state of `this`, a document, is "hidden".
+/// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
+#[inline(always)]
+pub fn document_is_hidden(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this).document_core().is_hidden()
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload-counter
+#[inline(always)]
+pub fn document_unload_counter(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    node(cx, this).document_core().unload_counter()
+}
+
+/// How deeply calls of document.write() on `this`, a document, nest, and whether a nested call went past the limit.
+#[inline(always)]
+pub fn document_write_depth(cx: impl OnMainThread, this: &NodeCell) -> (u8, bool) {
+    let document = node(cx, this);
+    let core = document.document_core();
+    (
+        core.document_write_depth().get(),
+        core.has_open_flag(DOCUMENT_OPEN_WRITE_LIMIT_REACHED),
+    )
+}
+
+/// Sets how deeply calls of document.write() on `this`, a document, nest, and whether a nested call went past the
+/// limit.
+#[inline(always)]
+pub fn set_document_write_depth(cx: impl OnMainThread, this: &NodeCell, depth: u8, limit_reached: bool) {
+    let document = node(cx, this);
+    let core = document.document_core();
+    core.document_write_depth().set(depth);
+    core.set_open_flag(DOCUMENT_OPEN_WRITE_LIMIT_REACHED, limit_reached);
+}
+
+/// Whether the DOCUMENT_OPEN_* flag `flag` of `this`, a document, is set.
+#[inline(always)]
+pub fn document_has_open_flag(cx: impl OnMainThread, this: &NodeCell, flag: u8) -> bool {
+    node(cx, this).document_core().has_open_flag(flag)
+}
+
+/// Sets the DOCUMENT_OPEN_* flag `flag` of `this`, a document, where `value` holds, and clears it otherwise.
+#[inline(always)]
+pub fn set_document_open_flag(cx: impl OnMainThread, this: &NodeCell, flag: u8, value: bool) {
+    node(cx, this).document_core().set_open_flag(flag, value);
+}
+
+/// Erases all event listeners and handlers given each shadow-including inclusive descendant of `this`, as step 9 of the
+/// document open steps does.
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+pub fn erase_all_event_listeners_and_handlers_of_shadow_including_inclusive_descendants(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+) {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    for_each_shadow_including_inclusive_descendant(document, &mut |node| {
+        erase_all_event_listeners_and_handlers(&mut main_thread, node.into());
+    });
+}
+
+/// https://w3c.github.io/editing/docs/execCommand/#state-override
+/// When document.open() is called and a document's singleton objects are all replaced by new instances of those
+/// objects, editing state associated with that document (including the CSS styling flag, default single-line container
+/// name, and any state overrides or value overrides) must be reset.
+pub fn document_reset_editing_state_for_open(cx: impl OnMainThread, this: &NodeCell) {
+    let document = node(cx, this);
+    let core = document.document_core();
+    core.set_editing_flag(DOCUMENT_EDITING_CSS_STYLING_FLAG, false);
+    core.set_editing_flag(DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P, false);
+    if core.has_editing_flag(DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES) {
+        crate::editing::history::reset_overrides(document);
+    }
+}
+
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-readystate
 #[inline(always)]
 pub fn document_ready_state(cx: impl OnMainThread, this: &NodeCell) -> DocumentReadyState {
@@ -2305,25 +2361,25 @@ pub fn child_text_content(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16St
     queries::child_text_content(&main_thread, node)
 }
 
-/// The select element on which the options collection whose cell starts at `collection` is rooted.
-///
-/// # Safety
-///
-/// The collection must be a live HTMLOptionsCollection, and the call must be made on the main thread.
-#[inline(always)]
-pub unsafe fn options_collection_select<'a>(collection: NonNull<c_void>) -> &'a NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let select = unsafe { collection.cast::<CollectionCell>().as_ref() }.root();
-    // SAFETY: The collection keeps its root alive for as long as the caller holds the collection.
-    unsafe { &*core::ptr::from_ref(select.cell()) }
-}
-
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-length
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmloptionscollection-length
 #[inline(always)]
 pub fn select_length(cx: impl OnMainThread, this: &NodeCell) -> u32 {
     let (mut main_thread, select) = main_thread_and_node(cx, this);
     options_collection::length(&mut main_thread, select)
+}
+
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmloptionscollection-setter
+pub fn set_value_of_indexed_property_of_options(
+    cx: impl OnMainThread,
+    select: &NodeCell,
+    index: u32,
+    option: Option<&NodeCell>,
+) -> Result<(), OptionsException> {
+    let (mut main_thread, select) = main_thread_and_node(cx, select);
+    // SAFETY: The caller holds the option.
+    let option = option.map(|option| unsafe { NodeRef::from_cell(option, &main_thread) });
+    options_collection::set_value_of_indexed_property(&mut main_thread, select, index, option)
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-length
@@ -2446,8 +2502,8 @@ pub unsafe fn label_element_form(cx: impl OnMainThread, this: &NodeCell) -> Opti
     Some(cell_of(this, form))
 }
 
-/// The collection rooted at `this` with the filter `filter`, which `this` keeps and returns each time, as the start of
-/// its cell, a Bindings::GCAllocatedWrappable.
+/// The start of the cell of the collection rooted at `this` with the filter `filter`, which `this` keeps and returns each
+/// time.
 #[inline(always)]
 pub fn kept_collection(cx: impl OnMainThread, this: &NodeCell, filter: CollectionFilter) -> NonNull<c_void> {
     let (mut main_thread, root) = main_thread_and_node(cx, this);
@@ -2897,6 +2953,44 @@ pub unsafe fn svg_reflected_object(
 ) -> NonNull<c_void> {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
     reflected_objects::reflected_object(&mut main_thread, element, attribute, slot, synchronize, create)
+}
+
+/// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement
+///
+/// # Safety
+///
+/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
+/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
+#[inline(always)]
+pub unsafe fn svg_owner_svg_element(cx: impl OnMainThread, this: &NodeCell) -> Option<&NodeCell> {
+    let element = node(cx, this);
+    crate::dom::svg_graphics_element::owner_svg_element(element).map(|owner| cell_of(this, owner))
+}
+
+/// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__viewportElement
+///
+/// # Safety
+///
+/// As for svg_owner_svg_element().
+#[inline(always)]
+pub unsafe fn svg_viewport_element(cx: impl OnMainThread, this: &NodeCell) -> Option<&NodeCell> {
+    let element = node(cx, this);
+    crate::dom::svg_graphics_element::viewport_element(element).map(|viewport| cell_of(this, viewport))
+}
+
+/// The width and height of the ‘viewBox’ of the SVG element `svg`, where it is present and valid.
+#[inline(always)]
+pub fn svg_element_view_box_size(cx: impl OnMainThread, svg: &NodeCell) -> Option<(f64, f64)> {
+    let (main_thread, svg) = main_thread_and_node(cx, svg);
+    crate::svg::view_box::view_box_attribute(crate::dom::element::as_element(&main_thread, svg))
+        .map(|view_box| (view_box.width, view_box.height))
+}
+
+/// Whether the svg element `svg` has a view box that its active SVG view, or else its ‘viewBox’, gives.
+#[inline(always)]
+pub fn svg_element_has_active_view_box(cx: impl OnMainThread, svg: &NodeCell) -> bool {
+    let (main_thread, svg) = main_thread_and_node(cx, svg);
+    crate::svg::svg_svg_element::active_view_box(&main_thread, svg).is_some()
 }
 
 /// https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-text
@@ -3733,6 +3827,28 @@ pub fn get_attribute_names(cx: impl OnMainThread, this: &NodeCell) -> Vec<ak::Ut
         .collect()
 }
 
+/// The qualified names and the values of the attributes in the element's attribute list, in order.
+pub fn attribute_names_and_values(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+) -> Vec<(ak::Utf16FlyString, ak::Utf16String)> {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    // NB: See has_attributes().
+    synchronize_attribute(&mut main_thread, element, || true);
+    let attributes = element
+        .element_core()
+        .expect("only an element has attributes")
+        .attributes();
+    (0..attributes.len())
+        .map(|index| {
+            (
+                attributes[index].name().as_string().to_fly_string(),
+                attribute_value_at(element, index),
+            )
+        })
+        .collect()
+}
+
 /// https://dom.spec.whatwg.org/#dom-element-removeattribute
 #[inline(always)]
 pub fn remove_attribute(cx: impl OnMainThread, this: &NodeCell, qualified_name: &ak::Utf16String) {
@@ -4229,6 +4345,111 @@ pub unsafe fn document_element(cx: impl OnMainThread, this: &NodeCell) -> Option
     node.children()
         .find(|child| child.is_element())
         .map(|child| cell_of(this, child))
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-document-head
+///
+/// # Safety
+///
+/// The returned cell must be held for as long as it is used.
+pub unsafe fn document_head(cx: impl OnMainThread, this: &NodeCell) -> Option<&NodeCell> {
+    // The head attribute, on getting, must return the head element of the document (a head element or null).
+    crate::html::title::head_element(node(cx, this)).map(|head| cell_of(this, head))
+}
+
+/// https://svgwg.org/svg2-draft/struct.html#__svg__SVGDocument__rootElement
+///
+/// # Safety
+///
+/// The returned cell must be held for as long as it is used.
+pub unsafe fn document_root_element(cx: impl OnMainThread, this: &NodeCell) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { document_element(cx, this) }
+        .filter(|element| node(cx, element).class_id().is_a(NodeClassId::SVGSVGElement))
+}
+
+/// https://fullscreen.spec.whatwg.org/#dom-document-fullscreen
+pub fn document_fullscreen(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    // The fullscreen getter steps are to return false if this's fullscreen element is null, and true otherwise.
+    fullscreen::fullscreen_element(node(cx, this)).is_some()
+}
+
+/// The document of `node`, a document or a shadow root, and whether `node` is a shadow root whose host is not
+/// connected.
+fn document_of_document_or_shadow_root(node: NodeRef) -> (NodeRef, bool) {
+    if node.is_document() {
+        return (node, false);
+    }
+    (node.document(), !node.host().is_some_and(NodeRef::is_connected))
+}
+
+/// https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement
+///
+/// # Safety
+///
+/// The returned cell must be held for as long as it is used.
+pub unsafe fn fullscreen_element(cx: impl OnMainThread, this: &NodeCell) -> Option<&NodeCell> {
+    let this_node = node(cx, this);
+    let (document, is_shadow_root_of_disconnected_host) = document_of_document_or_shadow_root(this_node);
+
+    // 1. If this is a shadow root and its host is not connected, then return null.
+    if is_shadow_root_of_disconnected_host {
+        return None;
+    }
+
+    // 2. Let candidate be the result of retargeting fullscreen element against this.
+    // NB: ShadowRoot does not have its own top layer. But the algorithm says to get the fullscreen element from the
+    //     top layer, so it's grabbed from this' document.
+    let candidate = retarget_node(fullscreen::fullscreen_element(document)?, this_node);
+
+    // 3. If candidate and this are in the same tree, then return candidate.
+    // 4. Return null.
+    (candidate.root() == this_node.root()).then(|| cell_of(this, candidate))
+}
+
+/// https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement
+///
+/// # Safety
+///
+/// The returned cell must be held for as long as it is used.
+pub unsafe fn picture_in_picture_element(cx: impl OnMainThread, this: &NodeCell) -> Option<&NodeCell> {
+    let this_node = node(cx, this);
+    let (document, is_shadow_root_of_disconnected_host) = document_of_document_or_shadow_root(this_node);
+
+    // 1. If this is a shadow root and its host is not connected, return null and abort these steps.
+    if is_shadow_root_of_disconnected_host {
+        return None;
+    }
+
+    // 2. Let candidate be the result of retargeting Picture-in-Picture element against this.
+    // NB: Only a document has its Picture-in-Picture element set, so this retargets the one of this' document.
+    let candidate = retarget_node(document.document_core().picture_in_picture_element()?, this_node);
+
+    // 3. If candidate and this are in the same tree, return candidate and abort these steps.
+    if candidate.root() == this_node.root() {
+        return Some(cell_of(this, candidate));
+    }
+
+    // AD-HOC: An element that was never inserted into this document is not in its tree, but the spec intends to
+    //         return it all the same. This adds the step proposed in
+    //         https://github.com/w3c/picture-in-picture/pull/253.
+    // If this is a Document and candidate's node document is this, return candidate.
+    if this_node.is_document() && candidate.document() == this_node {
+        return Some(cell_of(this, candidate));
+    }
+
+    // 4. Return null.
+    None
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-compatmode
+pub fn document_compat_mode(cx: impl OnMainThread, this: &NodeCell) -> &'static str {
+    // The compatMode getter steps are to return "BackCompat" if this's mode is "quirks"; otherwise "CSS1Compat".
+    if node(cx, this).document_core().in_quirks_mode() {
+        "BackCompat"
+    } else {
+        "CSS1Compat"
+    }
 }
 
 /// The script element that the document's currentScript returns, and whether it is an HTML script element rather
@@ -4754,6 +4975,86 @@ pub unsafe fn import_node<'a>(
     .map(|copy| cell_of(this, copy))
 }
 
+/// What a WebVTT Node Object of a cue's text is, as it is turned into a DOM node.
+#[derive(Clone, Copy, PartialEq)]
+pub enum CueNodeKind {
+    Text,
+    Timestamp,
+    Class,
+    Italic,
+    Bold,
+    Underline,
+    Ruby,
+    RubyText,
+    Voice,
+    Language,
+}
+
+/// A WebVTT Node Object of a cue's text, which names its parent by its index plus one, or by zero for the fragment.
+pub struct CueNode {
+    pub kind: CueNodeKind,
+    pub parent: usize,
+    pub value: ak::Utf16String,
+    pub classes: ak::Utf16String,
+}
+
+/// A new DocumentFragment of `document` that holds the DOM nodes of `nodes`, which are in tree order.
+/// https://w3c.github.io/webvtt/#dom-construction-rules
+///
+/// # Safety
+///
+/// The returned fragment is only guaranteed to stay alive until the caller next calls into C++, so the caller must root
+/// it, as wrapping it does, before then.
+pub unsafe fn create_cue_fragment(cx: impl OnMainThread, document: &NodeCell, nodes: Vec<CueNode>) -> &NodeCell {
+    let (mut main_thread, document_node) = main_thread_and_node(cx, document);
+    let fragment = with_rooted_nodes(&mut main_thread, |main_thread, tree| {
+        tree.push(node_objects_create_document_fragment(main_thread, document_node));
+        for node in nodes {
+            let child = match node.kind {
+                CueNodeKind::Text => create_text(main_thread, document_node, node.value),
+                CueNodeKind::Timestamp => node_objects_create_processing_instruction(
+                    main_thread,
+                    document_node,
+                    node.value,
+                    Utf16FlyString::from_utf8("timestamp"),
+                ),
+                kind => {
+                    let local_name = match kind {
+                        CueNodeKind::Italic => "i",
+                        CueNodeKind::Bold => "b",
+                        CueNodeKind::Underline => "u",
+                        CueNodeKind::Ruby => "ruby",
+                        CueNodeKind::RubyText => "rt",
+                        _ => "span",
+                    };
+                    let element = create_element_in_html_namespace(
+                        main_thread,
+                        document_node,
+                        &Utf16FlyString::from_utf8(local_name),
+                    );
+                    match kind {
+                        CueNodeKind::Voice => {
+                            html_element::set_attribute_value(main_thread, element, "title", node.value);
+                        }
+                        CueNodeKind::Language => {
+                            html_element::set_attribute_value(main_thread, element, "lang", node.value);
+                        }
+                        _ => {}
+                    }
+                    if !node.classes.is_empty() {
+                        html_element::set_attribute_value(main_thread, element, "class", node.classes);
+                    }
+                    element
+                }
+            };
+            parser_insert(main_thread, child, tree.get(node.parent), None);
+            tree.push(child);
+        }
+        tree.get(0)
+    });
+    cell_of(document, fragment)
+}
+
 /// Why adoptNode() threw.
 pub enum AdoptNodeError {
     /// A "NotSupportedError" DOMException: node is a document.
@@ -4966,13 +5267,46 @@ pub fn form_element_rel_list(cx: impl OnMainThread, this: &NodeCell) -> NonNull<
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
 pub fn form_element_elements(cx: impl OnMainThread, this: &NodeCell) -> NonNull<c_void> {
     let (mut main_thread, form) = main_thread_and_node(cx, this);
-    form::elements(&mut main_thread, form)
+    form::elements(&mut main_thread, form).cast()
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-length
 pub fn form_element_length(cx: impl OnMainThread, this: &NodeCell) -> u32 {
     let (mut main_thread, form) = main_thread_and_node(cx, this);
     form::length(&mut main_thread, form)
+}
+
+/// What the named property of a form element is.
+pub enum FormNamedItem<'a> {
+    None,
+    One(&'a NodeCell),
+    /// A live RadioNodeList of the elements of the form that the filter matches.
+    Many(CollectionFilter),
+}
+
+/// https://html.spec.whatwg.org/multipage/forms.html#dom-form-nameditem
+///
+/// # Safety
+///
+/// As for collection_item().
+pub unsafe fn form_element_named_item<'a>(
+    cx: impl OnMainThread,
+    form: &'a NodeCell,
+    name: &ak::Utf16FlyString,
+) -> FormNamedItem<'a> {
+    let (main_thread, form_ref) = main_thread_and_node(cx, form);
+    match form::named_item(&main_thread, form_ref, name) {
+        form::NamedItem::None => FormNamedItem::None,
+        form::NamedItem::One(node) => FormNamedItem::One(cell_of(form, node)),
+        form::NamedItem::Many { images: true } => FormNamedItem::Many(CollectionFilter::NamedFormImages),
+        form::NamedItem::Many { images: false } => FormNamedItem::Many(CollectionFilter::NamedFormControls),
+    }
+}
+
+/// Whether the element has either an id attribute or a name attribute equal to `name`.
+pub fn has_id_or_name(cx: impl OnMainThread, element: &NodeCell, name: &ak::Utf16String) -> bool {
+    let (main_thread, element) = main_thread_and_node(cx, element);
+    form::id_or_name_is(&main_thread, element, name.as_units())
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-submit

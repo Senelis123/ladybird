@@ -799,11 +799,23 @@ pub(crate) enum OwnedImageProvider {
     HandedOver,
 }
 
+pub(super) enum SubtreeRemoval {
+    AlreadyDetached,
+    Detach,
+    /// Clear the committed boxes while their enclosing paint order is still known.
+    DetachPseudoElement,
+}
+
+struct FreedRow {
+    slot: NodeSlotId,
+    /// The kind the host needs if this removal also detached the row.
+    detached_kind: Option<NodeKind>,
+}
+
 #[must_use]
 pub(crate) struct FreedSubtree {
     /// Each freed row, as it was named before it was freed.
-    rows: Vec<NodeSlotId>,
-    paintable_row_resets: Vec<crate::painting::paintable_rows::PaintableRowReset>,
+    rows: Vec<FreedRow>,
     arena_pinned_style_records: Vec<u64>,
     style_engine: crate::css::style::StyleEngineHandle,
 }
@@ -841,25 +853,28 @@ impl FreedSubtree {
         self.arena_pinned_style_records.len()
     }
 
-    /// Destroys the freed rows' shells, then what the host holds for the rows by slot.
+    /// Deliver all detachment callbacks in tree order before destroying any shells,
+    /// then drop what the host holds for the rows by slot.
     pub(crate) fn destroy_shells_and_invoke_callbacks(self, main_thread: &crate::stage::MainThread) {
         if let Some(host_tables) = main_thread.host_tables() {
-            for &slot in &self.rows {
+            for row in &self.rows {
+                if let Some(kind) = row.detached_kind {
+                    tell_host_of_row_detach(main_thread, row.slot, kind);
+                }
+            }
+            for &FreedRow { slot, .. } in &self.rows {
                 let shell = host_tables.shells.borrow_mut().remove(&slot);
                 if let Some(shell) = shell {
                     crate::layout::tree_mutation::destroy_shell(main_thread, shell.as_ptr());
                 }
             }
-            for &slot in &self.rows {
+            for &FreedRow { slot, .. } in &self.rows {
                 host_tables.rows_with_layer_image_paint_facts.borrow_mut().remove(&slot);
                 // NB: The image drops its client set as it goes, which never re-enters the arena.
                 let image = host_tables.owned_image_providers.borrow_mut().remove(&slot);
                 drop(image);
                 host_tables.drop_style_images(slot);
             }
-        }
-        for reset in self.paintable_row_resets {
-            reset.tell(main_thread);
         }
         if !self.style_engine.is_null() {
             for style_record in self.arena_pinned_style_records {
@@ -1190,6 +1205,21 @@ struct CommittedLinkHolder {
 }
 
 #[derive(Clone)]
+struct MathLayoutFacts {
+    kind: super::math_formatting_context::MathLayoutKind,
+    inline_children_support_math_layout: std::sync::OnceLock<bool>,
+}
+
+impl MathLayoutFacts {
+    fn new(kind: super::math_formatting_context::MathLayoutKind) -> Self {
+        Self {
+            kind,
+            inline_children_support_math_layout: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct LayoutNodeArena {
     chunks: ForkVec<Box<Chunk>>,
     tree_shape: TreeShape,
@@ -1304,8 +1334,7 @@ pub(crate) struct LayoutNodeArena {
     text_slots: TextSlots,
     pub(super) searchable_text: crate::fork::ForkReset<Option<Vec<super::text_queries::MappedText>>>,
     replaced_content_facts: CowVec<ReplacedContentFactsSlot, REPLACED_CONTENT_FACTS_PER_CHUNK>,
-    /// The layout kind of each row built for a MathML element, from its tag name.
-    math_layout_kinds: CowMap<NodeSlotId, super::math_formatting_context::MathLayoutKind>,
+    math_layout_facts: CowMap<NodeSlotId, MathLayoutFacts>,
     replaced_paint_facts: Arc<crate::painting::replaced_paint_facts::ReplacedPaintFactsTable>,
     layer_image_paint_facts: Arc<crate::painting::layer_image_paint_facts::LayerImagePaintFactsTable>,
     svg_paint_resources: crate::painting::svg_paint_resources::SvgPaintResources,
@@ -1390,8 +1419,8 @@ pub(crate) struct LayoutNodeArena {
     /// The natural size layout last negotiated for the box of an `<svg>` document element, and that
     /// box. An `<object>` showing the document is sized from it.
     document_svg_root_natural_size: Option<(NodeSlotId, crate::css::style::NaturalSize)>,
-    /// The max-content inline size of the document's content as the last full layout measured it, if it was asked to.
-    max_content_inline_size: Option<CssPixels>,
+    /// The inline size of the document's content as the last full layout measured it, if it was asked to.
+    content_inline_size: Option<CssPixels>,
     container_bases_read_by_committed_layout:
         CowMap<NodeSlotId, Vec<(StyleNodeID, crate::css::style::ContainerUnitBases)>>,
     /// The document element's natural size as it was last handed to the `<object>` showing the
@@ -1521,7 +1550,7 @@ impl LayoutNodeArena {
             text_slots: TextSlots::default(),
             searchable_text: Default::default(),
             replaced_content_facts: CowVec::default(),
-            math_layout_kinds: Default::default(),
+            math_layout_facts: Default::default(),
             replaced_paint_facts: Default::default(),
             layer_image_paint_facts: Default::default(),
             svg_paint_resources: crate::painting::svg_paint_resources::SvgPaintResources::default(),
@@ -1561,7 +1590,7 @@ impl LayoutNodeArena {
             nodes_enrolled_for_replaced_content_facts_sync: Vec::new(),
             owned_image_natural_sizes: Default::default(),
             document_svg_root_natural_size: None,
-            max_content_inline_size: None,
+            content_inline_size: None,
             container_bases_read_by_committed_layout: Default::default(),
             handed_over_document_svg_root_natural_size: (None),
             layout_style_snapshot_commit: Vec::new(),
@@ -1869,7 +1898,31 @@ impl LayoutNodeArena {
     }
 
     pub(crate) fn free_subtree(&mut self, root: NodeSlotId) -> FreedSubtree {
+        self.remove_subtree(root, SubtreeRemoval::AlreadyDetached)
+    }
+
+    /// Collect the subtree once, while all rows still have their original links.
+    /// Detachment, freeing and the host callbacks consume the same rows in tree order.
+    pub(super) fn remove_subtree(&mut self, root: NodeSlotId, removal: SubtreeRemoval) -> FreedSubtree {
         assert!(!root.is_invalid(), "invalid layout node arena slot ID");
+        let mut rows = Vec::new();
+        self.for_each_node_in_layout_subtree_in_pre_order(root, |slot| {
+            rows.push(FreedRow {
+                slot,
+                detached_kind: None,
+            });
+        });
+        if let SubtreeRemoval::DetachPseudoElement = removal {
+            for row in &rows {
+                crate::painting::ffi::paintable_cleared_from_node(self, row.slot);
+            }
+        }
+        if !matches!(removal, SubtreeRemoval::AlreadyDetached) {
+            for row in &mut rows {
+                row.detached_kind = Some(self.prepare_detached_row(row.slot));
+            }
+            self.detach_from_parent(root);
+        }
         self.assert_node_is_unlinked_from_parent(root);
         if self.layout_root == root {
             self.layout_root = NodeSlotId::INVALID;
@@ -1881,12 +1934,16 @@ impl LayoutNodeArena {
             overflow.needs_visual_context_update = false;
             self.links_held_apart_from_their_containing_blocks.clear();
         }
-        let mut rows = Vec::new();
-        self.for_each_node_in_layout_subtree_in_pre_order(root, |slot| rows.push(slot));
+        // The root is detached and all remaining links are internal. No one can
+        // observe the sibling chains, so clear the links once per row.
+        if rows.len() > 1 {
+            for row in &rows {
+                self.write_shape(row.slot).clear_tree_links();
+            }
+        }
 
-        let mut paintable_row_resets = Vec::new();
         let mut arena_pinned_style_records = Vec::new();
-        for &slot in &rows {
+        for &FreedRow { slot, .. } in &rows {
             if self.style_record_pins[slot.slot_index() as usize] != ArenaStylePin::None {
                 arena_pinned_style_records.push(self.style_records[slot.slot_index() as usize]);
             }
@@ -1897,15 +1954,11 @@ impl LayoutNodeArena {
             if let Some(shown) = self.derived_styles_shown_before_host_installs.remove(&slot) {
                 arena_pinned_style_records.push(shown.record);
             }
-            self.unlink_children_of_node_being_freed(slot);
-            if let Some(reset) = self.free_unlinked_slot(slot) {
-                paintable_row_resets.push(reset);
-            }
+            self.free_unlinked_slot(slot);
         }
         self.stop_storing_rows_of_free_chunks(&rows);
         FreedSubtree {
             rows,
-            paintable_row_resets,
             arena_pinned_style_records,
             style_engine: self.style_engine.0,
         }
@@ -1916,8 +1969,8 @@ impl LayoutNodeArena {
     /// OPTIMIZATION: A build that replaces a tree makes the new rows before the old ones are freed, so the old rows'
     ///               slots are free from then on, and no later build fills more than a few of them. The columns never
     ///               shrink, but a freed row is the default in each, and a column stores nothing for a chunk of those.
-    fn stop_storing_rows_of_free_chunks(&mut self, freed: &[NodeSlotId]) {
-        let chunks = freed.iter().map(|slot| slot.slot_index() / SLOTS_PER_CHUNK as u32);
+    fn stop_storing_rows_of_free_chunks(&mut self, freed: &[FreedRow]) {
+        let chunks = freed.iter().map(|row| row.slot.slot_index() / SLOTS_PER_CHUNK as u32);
         if freed.len() < SLOTS_PER_CHUNK / 4 {
             // OPTIMIZATION: Too few rows to have emptied a chunk that was mostly live, but the last of many such frees
             //               does empty one, as when a list loses its items one by one. Their chunks are noted, and
@@ -1969,17 +2022,13 @@ impl LayoutNodeArena {
         );
     }
 
-    fn unlink_children_of_node_being_freed(&mut self, id: NodeSlotId) {
-        loop {
-            let child = self.data(id).first_child.get();
-            if child.is_invalid() {
-                break;
-            }
-            self.unlink_child(id, child);
-        }
+    fn prepare_detached_row(&mut self, row: NodeSlotId) -> NodeKind {
+        self.pin_style_record_for_detachment(row);
+        self.note_paint_change(row, RowPaintChange::DRAWING | RowPaintChange::HIT_TESTING);
+        self.data(row).kind.get()
     }
 
-    fn free_unlinked_slot(&mut self, id: NodeSlotId) -> Option<crate::painting::paintable_rows::PaintableRowReset> {
+    fn free_unlinked_slot(&mut self, id: NodeSlotId) {
         *self.searchable_text = None;
         let index = id.slot_index();
         let id_generation = id.generation();
@@ -1993,10 +2042,7 @@ impl LayoutNodeArena {
             metadata.generation != u8::MAX
         };
 
-        let paintable_row_reset = self.prepare_paintable_row_freed_reset(index);
-        if let Some(reset) = paintable_row_reset {
-            self.paintable_row_freed(reset);
-        }
+        self.free_paintable_row(id);
         self.inline_boxes_lifted_out_of.remove(&id);
         self.out_of_flow_positioning_contained.remove(&id);
         if !self.rows_positioned_against_implicit_anchor.is_empty() {
@@ -2035,7 +2081,7 @@ impl LayoutNodeArena {
         self.display_contents_text_wrappers.remove(&id);
         self.memo_invalidations.note_slot_freed(index);
         self.remove_layout_update_flag_node(id);
-        self.math_layout_kinds.remove(&id);
+        self.math_layout_facts.remove(&id);
         if self.replaced_paint_facts.contains_key(&id) {
             Arc::make_mut(&mut self.replaced_paint_facts).remove(&id);
             self.paint_fact_writes += 1;
@@ -2088,7 +2134,6 @@ impl LayoutNodeArena {
             let generation = self.slot_metadata[index as usize].generation;
             self.free_list.push(free_slot_entry(index, generation));
         }
-        paintable_row_reset
     }
 
     // NB: The invalid ID names a slot past every chunk the arena can hold, or one whose generation never matches, so
@@ -3560,12 +3605,12 @@ impl LayoutNodeArena {
         self.document_svg_root_natural_size = Some((root_box, natural_size));
     }
 
-    pub(crate) fn note_max_content_inline_size(&mut self, size: Option<CssPixels>) {
-        self.max_content_inline_size = size;
+    pub(crate) fn note_content_inline_size(&mut self, size: Option<CssPixels>) {
+        self.content_inline_size = size;
     }
 
-    pub(crate) fn max_content_inline_size(&self) -> Option<CssPixels> {
-        self.max_content_inline_size
+    pub(crate) fn content_inline_size(&self) -> Option<CssPixels> {
+        self.content_inline_size
     }
 
     pub(crate) fn note_container_bases_read_by_committed_layout(
@@ -4352,19 +4397,23 @@ impl LayoutNodeArena {
         self.decide_relayout_against_derived_style_shown_before_host_install(node);
     }
 
+    pub(crate) fn table_wrapper_of(&self, node: NodeSlotId) -> Option<NodeSlotId> {
+        let parent = self.data(node).parent.get();
+        (!parent.is_invalid()
+            && self.data(parent).kind.get() == NodeKind::TableWrapper
+            && self
+                .style_view(node)
+                .is_some_and(|payloads| payloads.display().is_table_inside()))
+        .then_some(parent)
+    }
+
     fn reinherit_own_derived_style_and_anonymous_descendants(&mut self, host_calls: HostCalls<'_>, node: NodeSlotId) {
         if self.node_style_record(node) == 0 {
             return;
         }
         self.reinherit_first_letter_box(host_calls, node);
         self.rewrite_used_display(host_calls, node);
-        let parent = self.data(node).parent.get();
-        let parent_is_table_wrapper_of_this_table_box = !parent.is_invalid()
-            && self.data(parent).kind.get() == NodeKind::TableWrapper
-            && self
-                .style_view(node)
-                .is_some_and(|payloads| payloads.display().is_table_inside());
-        if parent_is_table_wrapper_of_this_table_box {
+        if let Some(parent) = self.table_wrapper_of(node) {
             let derived = self.derive_anonymous_style_record(
                 self.node_style_record(node),
                 AnonymousStyleKind::TableWrapper,
@@ -4604,8 +4653,7 @@ impl LayoutNodeArena {
     }
 
     pub(crate) fn forget_committed_out_of_flow_facts(&mut self, node: NodeSlotId) {
-        let mut data = self.write_shape(node);
-        data.set_flags(data.flags.get() & !(NodeFlag::AbsposDescendantEscapes as u32));
+        self.set_node_flag(node, NodeFlag::AbsposDescendantEscapes, false);
         let contained = &mut self.out_of_flow_positioning_contained;
         if !contained.is_empty() {
             contained.remove(&node);
@@ -4729,7 +4777,8 @@ impl LayoutNodeArena {
         let math_layout_kind =
             super::math_formatting_context::MathLayoutKind::from_construction_facts(construction_facts);
         if math_layout_kind != super::math_formatting_context::MathLayoutKind::NotMathML {
-            self.math_layout_kinds.insert(slot, math_layout_kind);
+            self.math_layout_facts
+                .insert(slot, MathLayoutFacts::new(math_layout_kind));
         }
         if let Some(style_node) = style_node {
             self.stamp_dom_paint_facts(slot, style_node);
@@ -6239,10 +6288,55 @@ impl LayoutNodeArena {
 
     /// The layout algorithm the MathML element a row is built for selects by its tag name.
     pub(crate) fn math_layout_kind(&self, id: NodeSlotId) -> super::math_formatting_context::MathLayoutKind {
-        self.math_layout_kinds
+        self.math_layout_facts
             .get(&id)
-            .copied()
-            .unwrap_or(super::math_formatting_context::MathLayoutKind::NotMathML)
+            .map(|facts| facts.kind)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn uses_math_layout(&self, id: NodeSlotId) -> bool {
+        use super::node_facts;
+        let Some(facts) = self.math_layout_facts.get(&id) else {
+            return false;
+        };
+        if !facts.kind.uses_math_layout()
+            || (facts.kind != super::math_formatting_context::MathLayoutKind::Mtd
+                && self.style_view(id).is_some_and(|style| style.display().is_table_cell()))
+        {
+            return false;
+        }
+        let data = self.data(id);
+        if !node_facts::has_flag(data, NodeFlag::ChildrenAreInline) {
+            return true;
+        }
+        *facts
+            .inline_children_support_math_layout
+            .get_or_init(|| self.inline_children_support_math_layout(id))
+    }
+
+    fn inline_children_support_math_layout(&self, id: NodeSlotId) -> bool {
+        use super::node_facts;
+        let mut child = self.data(id).first_child.get();
+        while !child.is_invalid() {
+            let row = self.data(child);
+            if node_facts::kind_is_text(row.kind.get()) {
+                if !self
+                    .text_content(child)
+                    .is_some_and(|text| text.untransformed_text_is_ascii_whitespace)
+                {
+                    return false;
+                }
+            } else {
+                let style = node_facts::node_style_view(row);
+                if !style.is_some_and(|style| style.is_absolutely_positioned())
+                    && !node_facts::node_is_atomic_inline(row, style)
+                {
+                    return false;
+                }
+            }
+            child = row.next_sibling.get();
+        }
+        true
     }
 
     pub(crate) fn text_content(&self, id: NodeSlotId) -> Option<&TextContent> {
@@ -6570,6 +6664,9 @@ impl LayoutNodeArena {
         // A change below a trimmed box can move the first or last line to another child.
         if self.text_box_trim.contains_key(&node) {
             self.pending_text_box_trim.insert(node);
+        }
+        if let Some(facts) = self.math_layout_facts.get(&node) {
+            self.math_layout_facts.insert(node, MathLayoutFacts::new(facts.kind));
         }
         self.memo_invalidations
             .note_fragment_cache_epoch_bumped(node, invalidation, reset_intrinsic_sizes);
@@ -7108,9 +7205,7 @@ pub unsafe extern "C" fn render_state_set_node_style(
 /// journal, which would resolve the node's identity after a replacement row was bound. The image
 /// observers the row holds are dropped, and the image provider it owns is told.
 pub(crate) fn prepare_row_for_detach(host_calls: HostCalls<'_>, arena: &mut LayoutNodeArena, row: NodeSlotId) {
-    arena.pin_style_record_for_detachment(row);
-    arena.note_paint_change(row, RowPaintChange::DRAWING | RowPaintChange::HIT_TESTING);
-    host_calls.row_detached(row, arena.data(row).kind.get());
+    host_calls.row_detached(row, arena.prepare_detached_row(row));
 }
 
 /// The host half of a row leaving the layout tree: the style images it holds are dropped, and
@@ -7329,9 +7424,13 @@ pub(crate) fn ancestor_facts_of_children(
         facts |= AncestorFact::ParentLaysOutInColumns as u8 | AncestorFact::InsideMulticolContainer as u8;
     }
     facts |= parent_data.ancestor_facts & AncestorFact::InsideMulticolContainer as u8;
-    if parent_style.is_some_and(|style| style.display().is_math_inside())
-        && parent_math_layout_kind().uses_math_layout()
-    {
+    if parent_style.is_some_and(|style| {
+        let display = style.display();
+        if display.is_table_cell() {
+            return parent_math_layout_kind() == super::math_formatting_context::MathLayoutKind::Mtd;
+        }
+        display.is_math_inside() && parent_math_layout_kind().uses_math_layout()
+    }) {
         facts |= AncestorFact::ParentUsesMathLayout as u8;
     }
     if parent_style.is_none_or(|style| {
@@ -7404,6 +7503,7 @@ pub(crate) fn item_flag_of_children(
         parent_style,
         super::node_facts::has_ancestor_fact(parent_data, AncestorFact::ParentIsFlexOrGridContainer),
         parent_writing_mode,
+        || false,
     ) {
         Some(super::formatting_context::FormattingContextType::Flex) => Some(NodeFlag::IsFlexItem),
         Some(super::formatting_context::FormattingContextType::Grid) => Some(NodeFlag::IsGridItem),
@@ -7645,12 +7745,7 @@ mod tests {
         }
         in_a_change(&mut arena, |arena| arena.bind_row(row));
         in_a_change(&mut arena, |arena| arena.populate_paintable_row(row));
-        in_a_change(&mut arena, |arena| {
-            let reset = arena
-                .prepare_paintable_row_cleared_reset(row)
-                .expect("a populated row has a reset");
-            arena.paintable_row_cleared(reset);
-        });
+        in_a_change(&mut arena, |arena| arena.clear_committed_box(row));
         in_a_change(&mut arena, |arena| {
             arena
                 .free_subtree(row)
@@ -8641,6 +8736,43 @@ mod tests {
     }
 
     #[test]
+    fn clearing_or_freeing_a_paintable_row_invalidates_memoized_absolute_rects() {
+        let mut arena = LayoutNodeArena::new();
+        let row = arena.allocate_for_test().slot;
+        arena.populate_paintable_row(row);
+        let epoch = arena.absolute_rect_memo_epoch();
+        arena.clear_committed_box(row);
+        assert_ne!(arena.absolute_rect_memo_epoch(), epoch);
+
+        arena.populate_paintable_row(row);
+        let epoch = arena.absolute_rect_memo_epoch();
+        arena
+            .free_subtree(row)
+            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        assert_ne!(arena.absolute_rect_memo_epoch(), epoch);
+    }
+
+    #[test]
+    fn freeing_an_image_box_releases_its_map_even_before_layout() {
+        use crate::painting::image_map_areas::{AreaCoverage, PublishedImageMapArea};
+
+        let mut arena = LayoutNodeArena::new();
+        let row = arena.allocate_for_test().slot;
+        arena.image_map_areas_mut().publish(
+            row,
+            Box::new([PublishedImageMapArea {
+                style_node: 1,
+                coverage: AreaCoverage::WholeImage,
+            }]),
+        );
+        assert!(arena.image_map_areas().has_areas(row));
+        arena
+            .free_subtree(row)
+            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        assert!(!arena.image_map_areas().has_areas(row));
+    }
+
+    #[test]
     fn clearing_a_committed_box_evicts_its_fragment_link_and_abspos_inputs() {
         let mut arena = LayoutNodeArena::new();
         let allocation = arena.allocate_for_test();
@@ -8652,12 +8784,7 @@ mod tests {
         assert!(arena.committed_fragment_link(allocation.slot).is_some());
         assert_eq!(arena.saved_abspos_layout_inputs(allocation.slot), Some(inputs));
 
-        let work = crate::layout::tree_mutation::OwedHostWork::default();
-        crate::painting::ffi::paintable_cleared_from_node(
-            crate::layout::tree_mutation::HostCalls(&work),
-            &mut arena,
-            allocation.slot,
-        );
+        crate::painting::ffi::paintable_cleared_from_node(&mut arena, allocation.slot);
 
         assert!(arena.committed_fragment_link(allocation.slot).is_none());
         assert_eq!(arena.saved_abspos_layout_inputs(allocation.slot), None);

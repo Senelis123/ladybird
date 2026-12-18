@@ -95,6 +95,14 @@ pub struct BrowserAction {
     pub browser_style: Option<bool>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SidebarAction {
+    pub default_panel: String,
+    pub default_title: Option<String>,
+    pub default_icon: Option<Icon>,
+    pub open_at_install: bool,
+}
+
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/commands
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Command {
@@ -485,9 +493,12 @@ pub struct Manifest {
     pub content_security_policy_error: Option<String>,
     // What `content_security_policy()` gives.
     extension_pages_content_security_policy: String,
-    pub sidebar_action: Option<Value>,
+    pub sidebar_action: Option<SidebarAction>,
+    pub side_panel: Option<String>,
     /// The legacy user scripts of Manifest V2.
     pub user_scripts: Option<UserScripts>,
+    /// Whether the manifest's incognito key keeps the user from letting the extension run in private windows.
+    pub incognito_not_allowed: bool,
     /// The keys of the manifest that are not modeled above, as the manifest has them.
     pub other_keys: Map<String, Value>,
     /// What the manifest has that is not used, such as a host permission that is not a valid match pattern.
@@ -520,7 +531,9 @@ const MODELED_KEYS: &[&str] = &[
     "applications",
     "content_security_policy",
     "sidebar_action",
+    "side_panel",
     "user_scripts",
+    "incognito",
 ];
 
 /// Parses the text of a manifest.json into its JSON object, which is to be localized before it is read.
@@ -641,6 +654,32 @@ pub fn localize(value: &mut Value, localize_string: &dyn Fn(&str) -> Option<Stri
 struct Reader<'a> {
     object: &'a Map<String, Value>,
     path: String,
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/incognito
+fn read_incognito(reader: &Reader, warnings: &mut Vec<String>) -> bool {
+    match reader.value("incognito").map(|value| value.as_str()) {
+        None | Some(Some("spanning")) => false,
+        Some(Some("not_allowed")) => true,
+        // NB: As other browsers do, "split" is not supported and is read as "not_allowed", which mixes no state of
+        //     private windows with that of the others.
+        Some(Some("split")) => {
+            warnings.push(
+                "incognito: \"split\" is not supported, so the extension does not run in private windows".to_owned(),
+            );
+            true
+        }
+        // NB: An extension with any other value loaded before the key was read, so it still does, kept out of private
+        //     windows.
+        Some(_) => {
+            warnings.push(
+                "incognito: Expected \"spanning\", \"split\" or \"not_allowed\", so the extension does not run in \
+                 private windows"
+                    .to_owned(),
+            );
+            true
+        }
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -807,12 +846,17 @@ impl Manifest {
             content_security_policy: None,
             content_security_policy_error: None,
             extension_pages_content_security_policy: String::new(),
-            sidebar_action: None,
+            sidebar_action: read_sidebar_action(&reader)?,
+            side_panel: reader
+                .object("side_panel")?
+                .map(|panel| panel_path(&panel, "default_path"))
+                .transpose()?,
             user_scripts: if manifest_version >= 3 {
                 None
             } else {
                 read_user_scripts(&reader)?
             },
+            incognito_not_allowed: read_incognito(&reader, &mut warnings),
             other_keys: Map::new(),
             warnings,
         };
@@ -864,13 +908,6 @@ impl Manifest {
         manifest.drop_invalid_host_permissions();
         manifest.check_match_patterns()?;
         manifest.grant_hosts_of_content_scripts();
-
-        if let Some(sidebar_action) = reader.value("sidebar_action") {
-            if !sidebar_action.is_object() {
-                return Err(ManifestError::new("sidebar_action", "Expected an object"));
-            }
-            manifest.sidebar_action = Some(sidebar_action.clone());
-        }
 
         for (key, value) in object {
             if !MODELED_KEYS.contains(&key.as_str()) {
@@ -1087,6 +1124,25 @@ fn read_browser_action(reader: &Reader<'_>, manifest_version: u64) -> Result<Opt
         default_popup: action.string("default_popup")?,
         default_area: action.string("default_area")?,
         browser_style: action.boolean("browser_style")?,
+    }))
+}
+
+fn panel_path(reader: &Reader<'_>, key: &str) -> Result<String> {
+    let path = reader.required_string(key)?;
+    super::popup::popup_url_path_of(&path)
+        .map_err(|_| ManifestError::new(reader.key_path(key), "Expected a path inside the extension"))?;
+    Ok(path)
+}
+
+fn read_sidebar_action(reader: &Reader<'_>) -> Result<Option<SidebarAction>> {
+    let Some(action) = reader.object("sidebar_action")? else {
+        return Ok(None);
+    };
+    Ok(Some(SidebarAction {
+        default_panel: panel_path(&action, "default_panel")?,
+        default_title: action.string("default_title")?,
+        default_icon: read_icon(&action, "default_icon")?,
+        open_at_install: action.boolean("open_at_install")?.unwrap_or(true),
     }))
 }
 
@@ -1495,6 +1551,24 @@ mod tests {
     }
 
     #[test]
+    fn incognito_says_whether_the_extension_may_run_in_private_windows() {
+        let with =
+            |value: &str| format!(r#"{{ "manifest_version": 2, "name": "T", "version": "1", "incognito": {value} }}"#);
+        let manifest = parse(r#"{ "manifest_version": 2, "name": "T", "version": "1" }"#).unwrap();
+        assert!(!manifest.incognito_not_allowed);
+        assert!(!parse(&with(r#""spanning""#)).unwrap().incognito_not_allowed);
+        assert!(parse(&with(r#""not_allowed""#)).unwrap().incognito_not_allowed);
+        let split = parse(&with(r#""split""#)).unwrap();
+        assert!(split.incognito_not_allowed);
+        assert_eq!(split.warnings.len(), 1);
+        for other in [r#""sometimes""#, "true"] {
+            let manifest = parse(&with(other)).unwrap();
+            assert!(manifest.incognito_not_allowed);
+            assert_eq!(manifest.warnings.len(), 1);
+        }
+    }
+
+    #[test]
     fn line_comments_are_ignored() {
         let manifest = parse(concat!(
             "// A comment before the manifest.\n",
@@ -1900,6 +1974,61 @@ mod tests {
         let mut unrecorded = manifest;
         unrecorded.keep_approved_hosts(None);
         assert_eq!(unrecorded.permissions.hosts, ["https://example.com/*"]);
+    }
+
+    #[test]
+    fn side_panel_requires_a_local_default_path() {
+        for panel in [r#"{}"#, r#"{ "default_path": "//example.org/panel" }"#] {
+            let error = manifest_v3(&format!(r#""side_panel": {panel}"#)).unwrap_err();
+            assert_eq!(error.key, "side_panel.default_path");
+        }
+    }
+
+    #[test]
+    fn sidebar_action_defaults() {
+        let sidebar = manifest_v3(r#""sidebar_action": { "default_panel": "panel.html" }"#)
+            .unwrap()
+            .sidebar_action
+            .unwrap();
+        assert_eq!(sidebar.default_panel, "panel.html");
+        assert!(sidebar.open_at_install);
+        assert_eq!(sidebar.default_title, None);
+        assert_eq!(sidebar.default_icon, None);
+
+        let sidebar = parse(
+            r#"{
+            "manifest_version": 2, "name": "T", "version": "1",
+            "sidebar_action": {
+                "default_panel": "/panel.html?view=reading",
+                "default_title": "Reading list",
+                "default_icon": { "32": "icon.png" },
+                "open_at_install": false
+            }
+        }"#,
+        )
+        .unwrap()
+        .sidebar_action
+        .unwrap();
+        assert_eq!(
+            sidebar.default_icon,
+            Some(Icon::Sizes(vec![(32, "icon.png".to_owned())]))
+        );
+        assert_eq!(sidebar.default_title.as_deref(), Some("Reading list"));
+        assert!(!sidebar.open_at_install);
+    }
+
+    #[test]
+    fn sidebar_action_requires_a_panel_of_the_extension() {
+        for (action, key) in [
+            (r#"{}"#, "default_panel"),
+            (r#"{ "default_panel": "https://example.org/" }"#, "default_panel"),
+            (r#"{ "default_panel": "a", "default_title": false }"#, "default_title"),
+            (r#"{ "default_panel": "a", "default_icon": [] }"#, "default_icon"),
+            (r#"{ "default_panel": "a", "open_at_install": 1 }"#, "open_at_install"),
+        ] {
+            let error = manifest_v3(&format!(r#""sidebar_action": {action}"#)).unwrap_err();
+            assert_eq!(error.key, format!("sidebar_action.{key}"));
+        }
     }
 
     #[test]

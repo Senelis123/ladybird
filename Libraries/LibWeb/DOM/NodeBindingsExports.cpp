@@ -28,8 +28,6 @@ namespace Web::DOM {
 // The elements of a node that web_dom_node_element() reads.
 enum class NodeElement : u8 {
     Active,
-    Fullscreen,
-    PictureInPicture,
     AssignedSlot,
 };
 
@@ -56,9 +54,9 @@ extern "C" {
 // Called by the Rust bindings of the node interfaces.
 Element* web_dom_node_element(Node*, NodeElement);
 void* web_dom_node_object(Node*, NodeObject);
-GC::Cell* web_dom_node_collection(Node*, NodeCollection, bool has_first, FlatPtr first, FlatPtr second);
+void* web_dom_node_collection(Node*, NodeCollection, bool has_first, FlatPtr first, FlatPtr second);
 bool web_dom_parent_node_move_before(RustFFI::HookException*, Node*, Node* node, Node* child);
-bool web_dom_parent_node_query_selector(RustFFI::HookException*, Node*, FlatPtr selectors, bool all, GC::Cell** result);
+bool web_dom_parent_node_query_selector(RustFFI::HookException*, Node*, FlatPtr selectors, bool all, void** result);
 
 Element* web_dom_node_element(Node* node, NodeElement which)
 {
@@ -68,10 +66,6 @@ Element* web_dom_node_element(Node* node, NodeElement which)
         switch (which) {
         case NodeElement::Active:
             return const_cast<Element*>(document->active_element());
-        case NodeElement::Fullscreen:
-            return document->retargeted_fullscreen_element().ptr();
-        case NodeElement::PictureInPicture:
-            return document->retargeted_picture_in_picture_element().ptr();
         case NodeElement::AssignedSlot:
             break;
         }
@@ -81,10 +75,6 @@ Element* web_dom_node_element(Node* node, NodeElement which)
     switch (which) {
     case NodeElement::Active:
         return shadow_root.active_element().ptr();
-    case NodeElement::Fullscreen:
-        return shadow_root.retargeted_fullscreen_element().ptr();
-    case NodeElement::PictureInPicture:
-        return shadow_root.retargeted_picture_in_picture_element().ptr();
     case NodeElement::AssignedSlot:
         break;
     }
@@ -112,7 +102,7 @@ void* web_dom_node_object(Node* node, NodeObject which)
     VERIFY_NOT_REACHED();
 }
 
-GC::Cell* web_dom_node_collection(Node* node, NodeCollection which, bool has_first, FlatPtr first, FlatPtr second)
+void* web_dom_node_collection(Node* node, NodeCollection which, bool has_first, FlatPtr first, FlatPtr second)
 {
     auto& parent_node = as<ParentNode>(*node);
     switch (which) {
@@ -138,7 +128,7 @@ bool web_dom_parent_node_move_before(RustFFI::HookException* exception, Node* pa
     return completed_normally(*exception, result);
 }
 
-bool web_dom_parent_node_query_selector(RustFFI::HookException* exception, Node* node, FlatPtr raw_selectors, bool all, GC::Cell** result)
+bool web_dom_parent_node_query_selector(RustFFI::HookException* exception, Node* node, FlatPtr raw_selectors, bool all, void** result)
 {
     *result = nullptr;
     auto& parent_node = as<ParentNode>(*node);

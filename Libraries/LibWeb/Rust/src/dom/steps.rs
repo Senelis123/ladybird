@@ -52,6 +52,8 @@ use super::element_core::ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS;
 use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::hooks::IsSubtreeRoot;
 use super::hooks::RemovalFacts;
+use super::node::NodeCell;
+use super::node_class::NODE_CLASS_HAS_ADOPTING_STEPS;
 use super::node_class::NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
 use super::node_class::NODE_CLASS_HAS_INSERTION_STEPS;
 use super::node_class::NODE_CLASS_HAS_MOVING_STEPS;
@@ -63,6 +65,8 @@ use super::node_ref::NodeRef;
 use super::prefix::CONTENT_EDITABLE_STATE_INHERIT;
 use super::prefix::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED;
 use super::qualified_name::LOCAL_NAME_IS_READ_BY_CONNECTING_ELEMENT;
+use super::remove::DescendantRemoval;
+use crate::html::custom_element_registry::look_up_a_custom_element_registry;
 use crate::html::directionality::has_auto_directionality;
 use crate::html::inertness::nearest_html_element_is_inert;
 use crate::html::radio_button_group;
@@ -84,7 +88,7 @@ fn is_character_data_or_doctype(node: NodeRef) -> bool {
     )
 }
 
-/// Whether `element`, which is not connected, has none of the steps `class_steps` beyond those of every element and
+/// Whether, while disconnected, `element` has none of the steps `class_steps` beyond those of every element and
 /// every HTML element, and those have nothing to do for it besides what they would do to the editable flag.
 /// An insertion or move can make an HTML element inert if it inherits inertness from `new_parent`.
 #[inline(always)]
@@ -104,6 +108,76 @@ fn element_steps_do_nothing(element: NodeRef, new_parent: Option<NodeRef>, class
     !element.class_id().is_a(NodeClassId::HTMLElement) || !new_parent.is_some_and(nearest_html_element_is_inert)
 }
 
+/// Whether the children of `parent` may be transferred, and if so, what
+/// remains to be done when removing them. The caller excludes top layer
+/// elements, and a shadow host fails before we would have to visit its tree.
+pub(super) fn check_for_transfer(parent: NodeRef) -> Option<DescendantRemoval> {
+    let document = parent.document_core();
+    let mut only_disconnect =
+        !document.has_form_or_fieldset_element() && !document.has_element_with_auto_directionality();
+    let focused_area = document.focused_area();
+    for node in parent.descendants() {
+        if !can_skip_temporary_fragment(node) {
+            return None;
+        }
+        // NB: Keep these checks in sync with try_finish_descendant_removing_steps()
+        //     and character_data_removing_steps_do_nothing().
+        if only_disconnect {
+            only_disconnect = Some(node) != focused_area
+                && node.rare_data().is_null()
+                && node.element_core().is_none_or(|element| element.id().is_none());
+        }
+    }
+    Some(if only_disconnect {
+        DescendantRemoval::DisconnectOnly
+    } else {
+        DescendantRemoval::RunSteps
+    })
+}
+
+/// Whether a node can pass through an unobservable DocumentFragment without running
+/// script or changing state there. Called before removal, while the node is still
+/// connected. The caller handles removal, adoption and final insertion.
+/// https://dom.spec.whatwg.org/#convert-nodes-into-a-node
+fn can_skip_temporary_fragment(node: NodeRef) -> bool {
+    if node.core().is_in_editable_subtree() || node.core().style_node_id().is_some() {
+        return false;
+    }
+    if matches!(node.node_type(), NodeType::TEXT_NODE | NodeType::COMMENT_NODE) {
+        return true;
+    }
+    let Some(prefix) = node.html_element_prefix() else {
+        return false;
+    };
+    let class = node.class_id();
+    if matches!(class, NodeClassId::HTMLSlotElement | NodeClassId::HTMLFormElement)
+        || prefix.element.custom_element_state.get() != CUSTOM_ELEMENT_STATE_UNCUSTOMIZED
+        || !element_steps_do_nothing(
+            node,
+            None,
+            NODE_CLASS_HAS_POST_CONNECTION_STEPS,
+            ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS | ELEMENT_IS_INERT,
+        )
+    {
+        return false;
+    }
+    // SAFETY: The caller holds the node alive and nothing changes it during this walk.
+    if prefix.popover_is_showing()
+        || unsafe { prefix.element.has_animations() || prefix.element.installed_style().is_some() }
+    {
+        return false;
+    }
+
+    if class.steps() & (NODE_CLASS_HAS_INSERTION_STEPS | NODE_CLASS_HAS_REMOVING_STEPS | NODE_CLASS_HAS_ADOPTING_STEPS)
+        == 0
+    {
+        return true;
+    }
+    // NB: A control cannot gain a form owner in the fragment, since the
+    //     checks above exclude forms. A radio group would need updating there.
+    is_unowned_control_with_no_removing_steps(node)
+}
+
 /// Whether the insertion steps with `node`, which is in a subtree that has just joined its parent's children, and the
 /// steps of inserting nodes that come with them, have nothing to do. If so, does what they would do to the editable
 /// flag, which is to clear it. See the module documentation.
@@ -119,16 +193,21 @@ pub(super) fn insertion_steps_do_nothing(node: NodeRef) -> bool {
     if node.core().style_node_id().is_some() || node.document_core().may_have_blocking_wheel_event_listener() {
         return false;
     }
-    // NB: The post-connection steps of a node are only collected where its insertion steps run.
-    if !is_character_data_or_doctype(node)
-        && !element_steps_do_nothing(
-            node,
-            Some(parent),
-            NODE_CLASS_HAS_INSERTION_STEPS | NODE_CLASS_HAS_POST_CONNECTION_STEPS,
-            0,
-        )
-    {
-        return false;
+    if !is_character_data_or_doctype(node) {
+        // A detached button or input resets its form owner to its nearest form ancestor, even with a form
+        // attribute. With neither an owner nor a form ancestor there is no change. Neither the control nor
+        // its fieldsets can publish validity or placeholder state while detached. A radio button still has to
+        // join its group. See HTMLElement::inserted() and HTMLInputElement::inserted().
+        if node.class_id().steps() & NODE_CLASS_HAS_INSERTION_STEPS != 0
+            && (!is_unowned_control_outside_radio_group(node)
+                || has_ancestor_of_class(node, &[NodeClassId::HTMLFormElement]))
+        {
+            return false;
+        }
+        // NB: The post-connection steps of a node are only collected where its insertion steps run.
+        if !element_steps_do_nothing(node, Some(parent), NODE_CLASS_HAS_POST_CONNECTION_STEPS, 0) {
+            return false;
+        }
     }
     node.core().set_in_editable_subtree(false);
     true
@@ -151,9 +230,9 @@ pub(super) struct ConnectingSubtreeFacts {
     document_lets_nodes_arrive_with_parent_elements: bool,
     /// Whether an element with auto directionality has ever been connected in the document.
     document_has_element_with_auto_directionality: bool,
-    /// Whether the root of the subtree was recorded as waiting to arrive as it connected, see
-    /// RustDOMHooks::inserted_into_connected_children() in DOM/Node.cpp. The walk reads it before it calls into C++.
-    subtree_root_waits_to_arrive: bool,
+    /// Whether the document has no style engine or the subtree root was already recorded as waiting to arrive.
+    /// See RustDOMHooks::inserted_into_connected_children() in DOM/Node.cpp.
+    subtree_root_needs_no_arrival: bool,
 }
 
 impl ConnectingSubtreeFacts {
@@ -166,12 +245,15 @@ impl ConnectingSubtreeFacts {
         subtree_root_waits_to_arrive: bool,
     ) -> Self {
         let document = node.document_core();
+        // NB: In a document without a style engine even the root has no arrival to record.
+        //     See tracking_host() in css/style/arrivals.rs.
+        let no_arrivals = document.style_engine_host().is_none();
         Self {
             content_blocker_has_cosmetic_rules,
             document_lets_nodes_arrive_with_parent_elements: !document.may_have_blocking_wheel_event_listener()
-                && document.arrivals_wait_with_parent_elements(),
+                && (no_arrivals || document.arrivals_wait_with_parent_elements()),
             document_has_element_with_auto_directionality: document.has_element_with_auto_directionality(),
-            subtree_root_waits_to_arrive,
+            subtree_root_needs_no_arrival: no_arrivals || subtree_root_waits_to_arrive,
         }
     }
 }
@@ -187,7 +269,7 @@ impl ConnectingSubtreeFacts {
 /// - The callback already told the page about the root, even where this node is the root.
 /// - The editable flag is recomputed where the node or its parent is in an editable subtree, and the blocking wheel
 ///   event handler state is only worked out in a document that may have such a handler.
-/// - Text without an identity in the style engine records its arrival, unless it waits to arrive with its parent, an
+/// - In a document with a style engine, text without an identity records its arrival unless it waits with its parent, an
 ///   element without an identity, while the style engine notes arrivals, has no deferred geometry transaction, and has
 ///   no children waiting in a display:none subtree, which the document's core tells.
 /// - Only text can affect whether the parent matches :empty or change the direction of a dir=auto ancestor.
@@ -233,6 +315,11 @@ pub(super) fn note_connected_auto_directionality(main_thread: &MainThread<'_>, n
     }
 }
 
+unsafe extern "C" {
+    /// Whether the subtree joined a parent with no inclusive form or fieldset ancestor.
+    fn web_dom_subtree_is_outside_forms_and_fieldsets(subtree_root: &NodeCell) -> bool;
+}
+
 /// Whether `node` is a button or input with no previous form owner or radio group to update.
 /// A control keeps its previous form owner and parser-inserted flag in rare data.
 #[inline]
@@ -243,11 +330,37 @@ fn is_unowned_control_outside_radio_group(node: NodeRef) -> bool {
         && (class != NodeClassId::HTMLInputElement || !radio_button_group::needs_registration_update(node))
 }
 
+fn can_skip_form_control_insertion_steps(node: NodeRef, subtree_root: NodeRef) -> bool {
+    if !is_unowned_control_outside_radio_group(node) {
+        return false;
+    }
+    if !node.document_core().has_form_or_fieldset_element() {
+        return true;
+    }
+
+    // OPTIMIZATION: Before the first insertion step that needs C++, the walk in insert.rs
+    //               checks each node before marking it connected. No form, fieldset or
+    //               shadow host can precede this control in that prefix, since those
+    //               have insertion steps. Only the ancestors above the subtree can
+    //               matter, which the insertion scope remembers across sibling subtrees.
+    if node.is_connected() {
+        return false;
+    }
+    // SAFETY: The subtree root is live for the walk. The scope only reads the tree.
+    unsafe { web_dom_subtree_is_outside_forms_and_fieldsets(subtree_root.cell()) }
+}
+
+// HTMLInputElement::removed_from() also closes any open data list suggestions.
+#[inline]
+fn is_unowned_control_with_no_removing_steps(node: NodeRef) -> bool {
+    is_unowned_control_outside_radio_group(node)
+        && (node.class_id() != NodeClassId::HTMLInputElement || !text_control_core(&node).has(INPUT_PICKER_IS_OPEN))
+}
+
 /// Whether the insertion steps with `node`, which is in a subtree that has just connected and whose insertion steps the
 /// callback for the DOM's insertions into a connected parent serves (see
 /// RustDOMHooks::inserted_into_connected_children() in DOM/Node.cpp), have nothing to do because it is a plain HTML
-/// element. `facts` are those of the subtree, see ConnectingSubtreeFacts, and `is_subtree_root` says whether `node` is
-/// the root of the subtree.
+/// element. `facts` are those of the subtree rooted at `subtree_root`, see ConnectingSubtreeFacts.
 ///
 /// The insertion steps of an HTML element whose class has none of its own are those of DOM::Node, DOM::Element,
 /// HTML::HTMLOrSVGOrMathMLElement and HTML::HTMLElement, after which insert.rs does the steps of custom
@@ -258,7 +371,7 @@ fn is_unowned_control_outside_radio_group(node: NodeRef) -> bool {
 /// - The editable flag is recomputed where the element or its parent is in an editable subtree, or the element's
 ///   contenteditable attribute is in a state other than "inherit", and the blocking wheel event handler state is only
 ///   worked out in a document that may have such a handler.
-/// - An element without an identity in the style engine records its arrival, unless it waits to arrive with its parent,
+/// - In a document with a style engine, an element without an identity records its arrival unless it waits with its parent,
 ///   an element without an identity, or it is the root and was recorded as waiting to arrive as it connected, while the
 ///   style engine notes arrivals, has no deferred geometry transaction, and has no children waiting in a display:none
 ///   subtree, which the document's core tells. A slot also has its parent's style invalidated.
@@ -274,14 +387,14 @@ fn is_unowned_control_outside_radio_group(node: NodeRef) -> bool {
 /// - It acts on the nonce and autofocus attributes.
 /// - It makes the subtree inert where the nearest HTML element of the parent is inert, and runs the insertion steps of a
 ///   form-associated element, whose class has the bits of them, or of a form-associated custom element.
-/// - The steps of custom elements do nothing for an uncustomized element that uses its document's effective global
-///   custom element registry.
+/// - An uncustomized element tries no upgrade. If it has no registry or uses its document's effective global
+///   custom element registry, it has no scoped document set to update either.
 ///
 /// https://dom.spec.whatwg.org/#concept-node-insert-ext
 pub(super) fn connecting_element_insertion_steps_do_nothing(
     node: NodeRef,
     facts: &ConnectingSubtreeFacts,
-    is_subtree_root: bool,
+    subtree_root: NodeRef,
 ) -> bool {
     if !facts.document_lets_nodes_arrive_with_parent_elements {
         return false;
@@ -299,16 +412,15 @@ pub(super) fn connecting_element_insertion_steps_do_nothing(
     //               to be published. A form or fieldset records its presence before the steps
     //               reach the controls inside it. The attribute check below rules out a form
     //               attribute. Keep this in sync with HTMLInputElement::inserted().
-    if steps & NODE_CLASS_HAS_INSERTION_STEPS != 0
-        && (node.document_core().has_form_or_fieldset_element() || !is_unowned_control_outside_radio_group(node))
-    {
+    if steps & NODE_CLASS_HAS_INSERTION_STEPS != 0 && !can_skip_form_control_insertion_steps(node, subtree_root) {
         return false;
     }
     let Some(core) = node.element_core() else {
         return false;
     };
     let element_flags = core.flags();
-    if element_flags & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY == 0
+    if (element_flags & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY == 0
+        && look_up_a_custom_element_registry(node).is_some())
         || element_flags & ELEMENT_IS_FORM_ASSOCIATED_CUSTOM != 0
         || prefix.element.custom_element_state.get() != CUSTOM_ELEMENT_STATE_UNCUSTOMIZED
         || prefix.content_editable_state() != CONTENT_EDITABLE_STATE_INHERIT
@@ -334,11 +446,11 @@ pub(super) fn connecting_element_insertion_steps_do_nothing(
     let Some(parent) = node.parent() else {
         return false;
     };
-    let arrival_is_recorded = match is_subtree_root {
-        true => facts.subtree_root_waits_to_arrive,
+    let needs_no_arrival = match node == subtree_root {
+        true => facts.subtree_root_needs_no_arrival,
         false => parent.element_core().is_some() && parent.core().style_node_id().is_none(),
     };
-    if !arrival_is_recorded || parent.core().is_in_editable_subtree() {
+    if !needs_no_arrival || parent.core().is_in_editable_subtree() {
         return false;
     }
     !nearest_html_element_is_inert(parent)
@@ -387,12 +499,8 @@ pub(super) fn try_finish_descendant_removing_steps(
     if steps & NODE_CLASS_HAS_POST_CONNECTION_STEPS != 0 || class == NodeClassId::HTMLSlotElement {
         return false;
     }
-    // HTMLInputElement::removed_from() also closes any open data list suggestions.
     let is_control = steps & NODE_CLASS_HAS_REMOVING_STEPS != 0;
-    if is_control
-        && (!is_unowned_control_outside_radio_group(node)
-            || (class == NodeClassId::HTMLInputElement && text_control_core(&node).has(INPUT_PICKER_IS_OPEN)))
-    {
+    if is_control && !is_unowned_control_with_no_removing_steps(node) {
         return false;
     }
     let Some(html) = node.html_element_prefix() else {
@@ -673,7 +781,9 @@ mod tests {
         let main_thread = MainThread::for_test();
         let parent = html_element(&main_thread);
         for child in [
-            element_with_steps(&main_thread),
+            // Use a class whose insertion steps cannot be skipped. The test cells hold only the element
+            // prefix, not an input element's radio button group membership.
+            html_element_of_class(&main_thread, NodeClassId::HTMLSelectElement, 0),
             element_with_flags(&main_thread, ELEMENT_IS_FORM_ASSOCIATED_CUSTOM),
             element_with_flags(&main_thread, ELEMENT_HAS_CONTENT_EDITABLE_STATE),
         ] {

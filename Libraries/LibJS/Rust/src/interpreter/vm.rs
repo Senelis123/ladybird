@@ -833,6 +833,8 @@ impl Vm {
         // NB: Initializes the region cell pointers are relative to.
         let heap_region_base = capi::gc_heap_region_base();
         let primitive_storage_cage_base = crate::runtime::array_buffer::primitive_storage_cage_base();
+        // NB: Hands the interpreter the mask of the cage before it runs any code.
+        crate::gc::primitive_storage::cage_offset_mask();
         let interpreter_stack_memory = InterpreterStackMemory::allocate();
         let native_function_table = NativeFunctionTableMemory::allocate();
         #[cfg_attr(
@@ -2105,15 +2107,6 @@ impl Vm {
         &self.keyed_property_store_cache
     }
 
-    /// Stores the value the running frame returns and clears its exception, for the slow paths that leave the
-    /// interpreter on a suspension.
-    pub fn do_return(&self, value: Value) {
-        let value = if value.is_empty() { Value::UNDEFINED } else { value };
-        let context = self.running_execution_context_ref();
-        context.register(libjs_abi::register::RETURN_VALUE).set(value);
-        context.register(libjs_abi::register::EXCEPTION).set(Value::EMPTY);
-    }
-
     /// The executable of the running execution context.
     pub fn current_executable(&self) -> Gc<Executable> {
         let executable = self
@@ -2265,25 +2258,15 @@ impl Vm {
         {
             return;
         }
-        self.run_queued_promise_jobs_impl(|| false);
-    }
-
-    /// The native Await shim cannot suspend its Rust stack, so it must be able to drive an already-running queue
-    /// while waiting for its promise to settle. Leave later jobs queued once the await can resume.
-    pub(crate) fn run_queued_promise_jobs_for_await(&self, is_settled: impl Fn() -> bool) {
-        self.run_queued_promise_jobs_impl(is_settled);
-    }
-
-    fn run_queued_promise_jobs_impl(&self, should_stop: impl Fn() -> bool) {
-        let was_running_promise_jobs = self.running_promise_jobs.replace(true);
+        self.running_promise_jobs.set(true);
         let job_queues = self.job_queues();
-        while !should_stop() && !self.interrupt_requested() {
+        while !self.interrupt_requested() {
             let Some(job) = job_queues.promise_jobs.borrow_mut(self).pop_front() else {
                 break;
             };
             let _ = HeapFunction::call(job, self);
         }
-        self.running_promise_jobs.set(was_running_promise_jobs);
+        self.running_promise_jobs.set(false);
     }
 
     // 9.5.4 HostEnqueuePromiseJob ( job, realm ), https://tc39.es/ecma262/#sec-hostenqueuepromisejob

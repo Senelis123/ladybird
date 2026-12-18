@@ -1816,10 +1816,8 @@ pub struct RuntimeOffsets {
     pub execution_context_frame_id: u32,
     /// `ExecutionContext::yield_continuation` (u32).
     pub execution_context_yield_continuation: u32,
-    /// `ExecutionContext::yield_is_await` (bool).
-    pub execution_context_yield_is_await: u32,
-    /// `ExecutionContext::yield_value_is_iterator_result` (bool).
-    pub execution_context_yield_value_is_iterator_result: u32,
+    /// `ExecutionContext::suspend_kind` (SuspendKind, u8).
+    pub execution_context_suspend_kind: u32,
     /// `ExecutionContext::caller_is_construct` (bool).
     pub execution_context_caller_is_construct: u32,
     /// `ExecutionContext::this_value` (a value, empty if absent).
@@ -2303,10 +2301,11 @@ pub struct RuntimeLayout {
     pub typed_array_kind_int32: u8,
     pub typed_array_kind_float32: u8,
     pub typed_array_kind_float64: u8,
-    /// `GC::PrimitiveStorage::cage_offset_mask`. Compiled code finds typed
-    /// array elements at `primitive_storage_cage_base + (cached_data_offset &
-    /// cage_offset_mask) + byte_index`, for 32-bit indices, which
-    /// `GC::PrimitiveStorage::cage_guard_size` keeps within reach.
+    /// The size of the primitive storage cage less one, which LibGC reports
+    /// once it has reserved the cage. Compiled code finds typed array elements
+    /// at `primitive_storage_cage_base + (cached_data_offset &
+    /// primitive_storage_cage_offset_mask) + byte_index`, for 32-bit indices,
+    /// which `GC::PrimitiveStorage::cage_guard_size` keeps within reach.
     pub primitive_storage_cage_offset_mask: u64,
     /// `PrimitiveString::length_in_utf16_code_units` (u32).
     pub primitive_string_length: u32,
@@ -2422,14 +2421,6 @@ pub struct RuntimeLayout {
     pub array_iterator_kind: u32,
     /// The `[[ArrayLikeIterationKind]]` of iterators over values.
     pub array_iterator_kind_value: u8,
-    /// The class (pointer) of `GeneratorObject`s, which starts their cells.
-    pub generator_object_class: u64,
-    /// `GeneratorObject::pending_completion_value` (value): the value of
-    /// the completion a generator resumes with.
-    pub generator_object_pending_completion_value: u32,
-    /// `GeneratorObject::pending_completion_type` (u32): the type of that
-    /// completion, as `GetCompletionFields` writes it.
-    pub generator_object_pending_completion_type: u32,
     /// The class (pointer) of `ProxyObject`s, which has no subclasses.
     pub proxy_object_class: u64,
     /// `DeclarativeEnvironment::binding_values`, the pointer to the first `Value`.

@@ -30,7 +30,6 @@ set(SOURCES
     ContentSecurityPolicy/SecurityPolicyViolationEvent.cpp
     ContentSecurityPolicy/Violation.cpp
     CookieStore/CookieStore.cpp
-    CredentialManagement/CredentialsContainer.cpp
     Crypto/Crypto.cpp
     Crypto/CryptoKey.cpp
     CSS/Angle.cpp
@@ -113,7 +112,7 @@ set(SOURCES
     DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
     DOM/AccessibilityChangeTracker.cpp
-    DOM/AccessibilityTreeNode.cpp
+    DOM/AccessibilityTree.cpp
     DOM/AdoptedStyleSheets.cpp
     DOM/AnchorNameMap.cpp
     DOM/Attr.cpp
@@ -145,7 +144,6 @@ set(SOURCES
     DOM/FragmentDirective.cpp
     DOM/HTMLCollection.cpp
     DOM/IDLEventListener.cpp
-    DOM/LiveNodeList.cpp
     DOM/MutationObserver.cpp
     DOM/MutationType.cpp
     DOM/NamedNodeMap.cpp
@@ -165,10 +163,8 @@ set(SOURCES
     DOM/SelectorQuery.cpp
     DOM/ShadowRoot.cpp
     DOM/Slottable.cpp
-    DOM/StaticNodeList.cpp
     DOM/StaticRange.cpp
     DOM/SubtreeInsertionScope.cpp
-    DOM/StyleElementBase.cpp
     DOM/Text.cpp
     DOM/Utils.cpp
     DOM/XMLDocument.cpp
@@ -212,7 +208,6 @@ set(SOURCES
     Geometry/DOMRect.cpp
     Geometry/DOMRectReadOnly.cpp
     HighResolutionTime/TimeOrigin.cpp
-    HTML/AnimationFrameCallbackDriver.cpp
     HTML/AttributeNames.cpp
     HTML/AutoplaySettings.cpp
     HTML/BarProp.cpp
@@ -261,7 +256,6 @@ set(SOURCES
     HTML/HTMLDocument.cpp
     HTML/HTMLElement.cpp
     HTML/HTMLEmbedElement.cpp
-    HTML/HTMLFormControlsCollection.cpp
     HTML/HTMLFrameElement.cpp
     HTML/HTMLHtmlElement.cpp
     HTML/HTMLIFrameElement.cpp
@@ -273,10 +267,8 @@ set(SOURCES
     HTML/MediaControls.cpp
     HTML/MediaStatistics.cpp
     HTML/HTMLObjectElement.cpp
-    HTML/HTMLOptionsCollection.cpp
     HTML/HTMLOrSVGOrMathMLElement.cpp
     HTML/HTMLScriptElement.cpp
-    HTML/HTMLStyleElement.cpp
     HTML/HTMLTextAreaElement.cpp
     HTML/HTMLTrackElement.cpp
     HTML/HTMLVideoElement.cpp
@@ -313,7 +305,6 @@ set(SOURCES
     HTML/PreparedNavigationDescriptor.cpp
     HTML/PopStateEvent.cpp
     HTML/PotentialCORSRequest.cpp
-    HTML/RadioNodeList.cpp
     HTML/RemoteNavigable.cpp
     HTML/RemoteWindow.cpp
     HTML/SanitizerConfiguration.cpp
@@ -351,7 +342,6 @@ set(SOURCES
     HTML/TagNames.cpp
     HTML/TextTrack.cpp
     HTML/TextTrackList.cpp
-    HTML/Timer.cpp
     HTML/TimeRanges.cpp
     HTML/ToggleEvent.cpp
     HTML/TokenizedFeatures.cpp
@@ -392,7 +382,6 @@ set(SOURCES
     MathML/AttributeNames.cpp
     MathML/MathMLElement.cpp
     MathML/TagNames.cpp
-    MediaCapabilitiesAPI/MediaCapabilities.cpp
     MediaClient/AudioDecoder.cpp
     MediaClient/Client.cpp
     MediaClient/RemoteLiveSource.cpp
@@ -415,9 +404,7 @@ set(SOURCES
     Namespace.cpp
     NavigationTiming/PerformanceNavigationTiming.cpp
     NotificationsAPI/Notification.cpp
-    Page/AutoScrollHandler.cpp
     Page/EventHandler.cpp
-    Page/MiddleButtonScrollHandler.cpp
     Page/Page.cpp
     Page/PageCursor.cpp
     Page/PageHoverLink.cpp
@@ -452,7 +439,6 @@ set(SOURCES
     ServiceWorker/HandleFetch.cpp
     ServiceWorker/RustIntegration.cpp
     ServiceWorker/ServiceWorkerGlobalScope.cpp
-    Speech/SpeechSynthesis.cpp
     StorageAPI/StorageAreaMirrorClient.cpp
     StorageAPI/StorageKey.cpp
     StorageAPI/StorageManager.cpp
@@ -466,20 +452,13 @@ set(SOURCES
     SVG/SVGImageElement.cpp
     SVG/SVGLength.cpp
     SVG/SVGLengthValue.cpp
-    SVG/SVGPatternElement.cpp
     SVG/SVGResourceDocument.cpp
-    SVG/SVGStyleElement.cpp
-    SVG/SVGSVGElement.cpp
     SVG/SVGTextContentElement.cpp
     SVG/SVGTextPositioningElement.cpp
-    SVG/SVGUseElement.cpp
-    SVG/SVGViewElement.cpp
     SVG/TagNames.cpp
-    Translation/DocumentTranslator.cpp
     TrustedTypes/InjectionSink.cpp
     TrustedTypes/RequireTrustedTypesForDirective.cpp
     TrustedTypes/TrustedHTML.cpp
-    TrustedTypes/TrustedHTMLParserOptions.cpp
     TrustedTypes/TrustedScript.cpp
     TrustedTypes/TrustedScriptURL.cpp
     TrustedTypes/TrustedTypePolicy.cpp
@@ -496,7 +475,6 @@ set(SOURCES
     ViewTransition/ViewTransition.cpp
     WebLocks/AbstractOperations.cpp
     WebLocks/LockManager.cpp
-    WebAssembly/WebAssembly.cpp
     WebAuthentication/Ceremony.cpp
     WebAudio/AnalyserNode.cpp
     WebAudio/AudioWorkletGlobalScope.cpp
@@ -512,7 +490,6 @@ set(SOURCES
     WebDriver/BiDi/Input.cpp
     WebDriver/BiDi/Network.cpp
     WebDriver/BiDi/RemoteValue.cpp
-    WebDriver/BiDi/Script.cpp
     WebDriver/Contexts.cpp
     WebDriver/ElementLocationStrategies.cpp
     WebDriver/ElementReference.cpp
@@ -545,10 +522,8 @@ set(SOURCES
     WebRTC/RTCTransformEvent.cpp
     WebRTC/WebRTCAgent.cpp
     WebSockets/WebSocket.cpp
-    WebVTT/VTTCue.cpp
     XHR/FormData.cpp
     XHR/XMLHttpRequest.cpp
-    XLink/AttributeNames.cpp
     XML/XMLParser.cpp
 )
 
@@ -683,6 +658,7 @@ generate_rust_ffi_headers(
         HTML/HTMLSlotElement.h
         HTML/HTMLSourceElement.h
         HTML/HTMLSpanElement.h
+        HTML/HTMLStyleElement.h
         HTML/HTMLSummaryElement.h
         HTML/HTMLTableCaptionElement.h
         HTML/HTMLTableCellElement.h
@@ -740,19 +716,24 @@ generate_rust_ffi_headers(
         SVG/SVGMetadataElement.h
         SVG/SVGMPathElement.h
         SVG/SVGPathElement.h
+        SVG/SVGPatternElement.h
         SVG/SVGPolygonElement.h
         SVG/SVGPolylineElement.h
         SVG/SVGRadialGradientElement.h
         SVG/SVGRectElement.h
+        SVG/SVGSVGElement.h
         SVG/SVGScriptElement.h
         SVG/SVGSetElement.h
         SVG/SVGStopElement.h
+        SVG/SVGStyleElement.h
         SVG/SVGSwitchElement.h
         SVG/SVGSymbolElement.h
         SVG/SVGTSpanElement.h
         SVG/SVGTextElement.h
         SVG/SVGTextPathElement.h
         SVG/SVGTitleElement.h
+        SVG/SVGUseElement.h
+        SVG/SVGViewElement.h
 )
 add_dependencies(LibWeb libweb_rust_ffi_headers-ffi-headers)
 target_link_libraries(libweb_bindings_rust INTERFACE LibGfx LibGC LibUnicode)

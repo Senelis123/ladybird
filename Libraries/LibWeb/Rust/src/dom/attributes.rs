@@ -75,7 +75,6 @@ use super::strings::units_equal;
 use super::strings::units_equal_ascii;
 use super::strings::units_equal_ascii_lowercased;
 use super::tree_version::bump_dom_tree_version;
-use super::tree_version::dom_tree_version;
 use crate::css::declaration_block::DeclarationBlock;
 use crate::css::style::dom_inputs;
 use crate::dom::element::as_element;
@@ -741,7 +740,7 @@ fn handle_attribute_changes_of(
             if attribute_types != 0 {
                 collection_attributes_changed(main_thread, element, attribute_types);
             }
-            bump_dom_tree_version_for_attribute_change(main_thread, element);
+            bump_dom_tree_version(main_thread, element);
         }
     }
 }
@@ -934,18 +933,6 @@ pub(super) fn add_to_subtree_name_filter(element: NodeRef, bits: u64) {
         }
         filter.set(filter.get() | bits);
         current = node.parent();
-    }
-}
-
-/// Bumps the DOM tree version for a change to an attribute of the element, which moves no element, so the tree
-/// positions of the elements of the document taken at the version before stand.
-#[inline(always)]
-fn bump_dom_tree_version_for_attribute_change(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    let version_before = dom_tree_version(element);
-    bump_dom_tree_version(main_thread, element);
-    let positions_version = element.document_core().element_tree_positions_dom_tree_version();
-    if positions_version.get() == version_before {
-        positions_version.set(dom_tree_version(element.document()));
     }
 }
 
@@ -1299,12 +1286,18 @@ pub unsafe extern "C" fn rust_dom_append_an_attribute(
     release_qualified_name(&mut main_thread, name);
 }
 
+enum RepeatedAttributeSteps {
+    None,
+    SetInputType(u8),
+    RunLast,
+}
+
 /// A shared attribute list for one tag in one scanned fragment. The parser holds a reference until it finishes
 /// building the fragment, even if a different list takes this one's place in the document's cache.
 pub(crate) struct RepeatedAttributes {
     start: u32,
     class: NodeClassId,
-    run_last_steps: bool,
+    steps: RepeatedAttributeSteps,
     list: SharedElementData,
     filter_bits: u64,
 }
@@ -1312,7 +1305,8 @@ pub(crate) struct RepeatedAttributes {
 impl RepeatedAttributes {
     /// Gives a new element the list for the nonempty run at `start` on the same tape, if it is the one we kept.
     /// The new element has the same steps as the one that shared the list. At most the
-    /// last attribute needs them, with the whole list visible to it.
+    /// last attribute needs them, with the whole list visible to it. For an input whose
+    /// only step sets its type, the list supplies the state too.
     pub(crate) fn try_adopt(&self, main_thread: &mut MainThread<'_>, element: NodeRef, start: u32) -> bool {
         if self.start != start || self.class != element.class_id() || !adoption_is_unobserved(element) {
             return false;
@@ -1321,18 +1315,22 @@ impl RepeatedAttributes {
         core.data().adopt(&self.list);
         // The parser adopts the list before linking the element or adding any children.
         core.subtree_name_filter_cell().set(self.filter_bits);
-        if self.run_last_steps {
-            // The reference we hold to the list keeps both the name and the value alive,
-            // even if the steps change the element's attributes.
-            let last = core.attributes().last().expect("only a nonempty run is shared");
-            handle_attribute_changes_of(
-                main_thread,
-                element,
-                NonNull::from(last.name().parts()),
-                None,
-                Some(last.value().raw()),
-                ChangedElement::NewFromParserWithSharedList,
-            );
+        match self.steps {
+            RepeatedAttributeSteps::None => {}
+            RepeatedAttributeSteps::SetInputType(state) => core.set_class_state(state),
+            RepeatedAttributeSteps::RunLast => {
+                // The reference we hold to the list keeps both the name and the value alive,
+                // even if the steps change the element's attributes.
+                let last = core.attributes().last().expect("only a nonempty run is shared");
+                handle_attribute_changes_of(
+                    main_thread,
+                    element,
+                    NonNull::from(last.name().parts()),
+                    None,
+                    Some(last.value().raw()),
+                    ChangedElement::NewFromParserWithSharedList,
+                );
+            }
         }
         true
     }
@@ -1411,7 +1409,15 @@ pub(crate) unsafe fn append_attributes_to_new_element(
             *repeated = core.data().share().map(|list| RepeatedAttributes {
                 start,
                 class: element.class_id(),
-                run_last_steps: !no_steps,
+                steps: if no_steps {
+                    RepeatedAttributeSteps::None
+                } else if element.class_id() == NodeClassId::HTMLInputElement
+                    && let Some(state) = input_attributes::repeated_type_attribute(core)
+                {
+                    RepeatedAttributeSteps::SetInputType(state)
+                } else {
+                    RepeatedAttributeSteps::RunLast
+                },
                 list,
                 filter_bits,
             });
@@ -1899,18 +1905,6 @@ pub unsafe extern "C" fn rust_dom_write_attribute_value_without_change_steps(
             append_to_attribute_list(element, name, value);
         }
     }
-}
-
-/// Bumps the DOM tree version for a change to an attribute of the element that C++ makes itself.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_bump_dom_tree_version_for_attribute_change(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    bump_dom_tree_version_for_attribute_change(&mut main_thread, element);
 }
 
 // NB: The functions below are entry points for libweb_bindings_rust, which links libweb_rust and calls them as Rust

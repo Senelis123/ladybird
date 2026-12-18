@@ -516,7 +516,7 @@ WebIDL::UnsignedLongLong Internals::message_port_pending_outgoing_message_count(
 
 bool Internals::html_collection_has_valid_cache(DOM::HTMLCollection& collection)
 {
-    return collection.cache_is_valid();
+    return DOM::RustFFI::rust_dom_collection_has_valid_cache(&collection);
 }
 
 void Internals::fail_next_message_port_transfer(HTML::MessagePort& port)
@@ -1166,14 +1166,18 @@ void Internals::wheel(GC::Ref<WebIDL::Promise> promise, double x, double y, doub
     page.handle_mousewheel(position, position, 0, 0, 0, delta_x, delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, false, &async_scroll_operation);
 
     if (async_scroll_operation.has_value() && async_scroll_operation->navigable) {
-        async_scroll_operation->navigable->wait_for_async_scroll_operation(async_scroll_operation->operation_id, promise);
+        auto& navigable = *async_scroll_operation->navigable;
+        auto navigable_is_gone = navigable.has_been_destroyed() || !HTML::all_local_navigables().contains(navigable);
+        HTML::web_navigable_scrolling_wait_for_async_scroll_operation(navigable.scrolling(), async_scroll_operation->operation_id, promise.ptr(), navigable_is_gone);
         return;
     }
 
     GC::RootVector<GC::Ref<WebIDL::Promise>> scroll_promises;
     for (auto& navigable : HTML::all_local_navigables()) {
         if (&navigable.page() == &page && !navigable.has_been_destroyed())
-            navigable.wait_for_wheel_scrolls(scroll_promises);
+            HTML::web_navigable_scrolling_wait_for_wheel_scrolls(navigable.scrolling(), &scroll_promises, [](void* receiver, WebIDL::Promise* promise) {
+                static_cast<GC::RootVector<GC::Ref<WebIDL::Promise>>*>(receiver)->append(*promise);
+            });
     }
     auto& settings_object = window().relevant_settings_object();
     auto resolve = GC::create_function(GC::Heap::the(), GC::captures(settings_object, promise), [](auto& settings_object, auto& promise) {
@@ -1271,20 +1275,37 @@ Optional<Utf16String> Internals::current_cursor_pixel(i32 x, i32 y)
     return Utf16String::from_utf8(image_cursor->bitmap.bitmap()->get_pixel(x, y).to_string());
 }
 
+// The rect of the drag image over the outermost document of the page, in its CSS pixels, and the color of a pixel of the
+// image.
+static Optional<CSSPixelRect> drag_image_for_testing(HTML::Window& window, Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color)
+{
+    auto& document = window.associated_document();
+    auto navigable = document.navigable();
+    if (!navigable || !navigable->has_compositor_context() || !document.page().has_compositor_host())
+        return {};
+    auto rect = document.page().compositor_host().drag_image_for_testing(navigable->compositor_context().id(), pixel, pixel_color);
+    if (!rect.has_value())
+        return {};
+    auto device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel();
+    auto to_css_pixels = [&](float value) { return CSSPixels::nearest_value_for(value / device_pixels_per_css_pixel); };
+    return CSSPixelRect { to_css_pixels(rect->x()), to_css_pixels(rect->y()), to_css_pixels(rect->width()), to_css_pixels(rect->height()) };
+}
+
 Optional<Utf16String> Internals::drag_image_rect()
 {
-    auto const& overlay = window().associated_document().drag_image_overlay();
-    if (!overlay.has_value())
+    Optional<Gfx::Color> pixel_color;
+    auto rect = drag_image_for_testing(window(), {}, pixel_color);
+    if (!rect.has_value())
         return {};
-    return Utf16String::formatted("{}", overlay->rect);
+    return Utf16String::formatted("{}", *rect);
 }
 
 Optional<Utf16String> Internals::drag_image_pixel(i32 x, i32 y)
 {
-    auto const& overlay = window().associated_document().drag_image_overlay();
-    if (!overlay.has_value())
+    Optional<Gfx::Color> pixel_color;
+    if (!drag_image_for_testing(window(), { x, y }, pixel_color).has_value() || !pixel_color.has_value())
         return {};
-    return Utf16String::from_utf8(overlay->frame.bitmap_sharing_pixels()->get_pixel(x, y).to_string());
+    return Utf16String::from_utf8(pixel_color->to_string());
 }
 
 Utf16String Internals::theme_color()
@@ -2102,9 +2123,12 @@ bool Internals::needs_repaint()
     return local_root && local_root->needs_repaint();
 }
 
+// Defined in Bindings/Rust/src/html/animation_frame_callbacks.rs.
+extern "C" bool web_html_global_scope_has_animation_frame_callbacks(DOM::EventTarget&);
+
 bool Internals::has_animation_frame_callbacks()
 {
-    return window().has_animation_frame_callbacks();
+    return web_html_global_scope_has_animation_frame_callbacks(window());
 }
 
 bool Internals::needs_display_list_record()
@@ -2928,6 +2952,13 @@ GC::Ref<WebIDL::Promise> Internals::unload_extension(Utf16String const& id)
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
         page().client().page_did_request_extension_change_for_testing("unload"_string, id.to_utf8(), on_answer);
+    });
+}
+
+GC::Ref<WebIDL::Promise> Internals::set_extension_private_browsing_allowed(Utf16String const& id, bool allowed)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing(allowed ? "allow-private"_string : "deny-private"_string, id.to_utf8(), on_answer);
     });
 }
 
@@ -4189,26 +4220,6 @@ void Internals::set_system_visibility_state(Utf16String const& state)
     page().client().page_did_request_set_system_visibility_state(visibility_state);
 }
 
-void Internals::set_hidden_document_timer_wake_up_interval(double milliseconds)
-{
-    window().set_hidden_document_timer_wake_up_interval({}, milliseconds);
-}
-
-void Internals::set_hidden_document_intensive_timer_throttling(double wake_up_interval, double grace_period_once_loaded, double grace_period_while_loading)
-{
-    window().set_hidden_document_intensive_timer_throttling({}, wake_up_interval, grace_period_once_loaded, grace_period_while_loading);
-}
-
-size_t Internals::active_timer_count(HTML::Window& window)
-{
-    return window.active_timer_count({});
-}
-
-Vector<i32> Internals::active_timer_ids(HTML::Window& window)
-{
-    return window.active_timer_ids({});
-}
-
 WebIDL::UnsignedLongLong Internals::task_queue_length()
 {
     return HTML::main_thread_event_loop().task_queue().size_slow();
@@ -4352,10 +4363,13 @@ static StringView context_menu_kind_to_string(Page::ContextMenuRequest::Kind kin
     VERIFY_NOT_REACHED();
 }
 
-bool Internals::select_word_for_dictionary_lookup(double x, double y)
+Optional<Utf16String> Internals::dictionary_lookup_at(double x, double y)
 {
     auto& page = this->page();
-    return page.select_word_for_dictionary_lookup(page.css_to_device_point({ x, y }));
+    auto lookup = page.dictionary_lookup(page.css_to_device_point({ x, y }));
+    if (!lookup.has_value())
+        return {};
+    return Utf16String::from_utf8(lookup->text);
 }
 
 // NB: Lends the report while the request keeps its target alive.
@@ -4640,8 +4654,6 @@ GC::Cell* web_internals_create_world_script(HTML::EnvironmentSettingsObject&, GC
 bool web_internals_has_pending_activity(Bindings::Wrappable&, DOM::Document*, Bindings::Wrappable& relevant_global);
 HTML::Window* web_internals_window_of(HTML::WindowProxy*, Bindings::Wrappable*);
 bool web_internals_window_has_destroyed_document(Bindings::Wrappable&);
-u64 web_internals_active_timer_count(Internals&, HTML::Window&);
-size_t web_internals_active_timer_ids(Internals&, HTML::Window&, i32* ids, size_t capacity);
 }
 
 GC::Cell* web_internals_world_realm_execution_context(Internals& internals, FlatPtr world_name)
@@ -4677,19 +4689,6 @@ bool web_internals_window_has_destroyed_document(Bindings::Wrappable& global)
 {
     auto* window = as_if<HTML::Window>(global);
     return window && window->associated_document().has_been_destroyed();
-}
-
-u64 web_internals_active_timer_count(Internals& internals, HTML::Window& window)
-{
-    return internals.active_timer_count(window);
-}
-
-size_t web_internals_active_timer_ids(Internals& internals, HTML::Window& window, i32* ids, size_t capacity)
-{
-    auto active_timer_ids = internals.active_timer_ids(window);
-    for (size_t index = 0; index < min(capacity, active_timer_ids.size()); ++index)
-        ids[index] = active_timer_ids[index];
-    return active_timer_ids.size();
 }
 
 extern "C" {

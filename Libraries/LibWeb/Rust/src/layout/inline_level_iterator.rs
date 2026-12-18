@@ -596,7 +596,7 @@ impl Item {
         self.atomic_mut().box_cells = Some(box_cells);
     }
 
-    fn from_prepared_text(index: usize, item: &PreparedItem) -> Self {
+    pub(super) fn from_prepared_text(index: usize, item: &PreparedItem) -> Self {
         Self::from_text(index, item, CssPixels::nearest_value_for_f32(item.shape().width()))
     }
 
@@ -767,11 +767,18 @@ impl Item {
 
     #[inline]
     pub(crate) fn has_soft_wraps(&self, prepared: &PreparedInlineContent) -> bool {
-        if prepared.soft_wraps.is_empty()
-            || self.type_ != ItemType::Text
-            || !self.prepared_item(prepared).has(PreparedItem::SOFT_WRAPS)
-        {
+        if self.type_ != ItemType::Text {
             return false;
+        }
+        let item = self.prepared_item(prepared);
+        if !item.has(PreparedItem::SOFT_WRAPS) {
+            return false;
+        }
+        // Preparation only marks a word when it has a break inside. Search for a break in the
+        // remaining text only after we have taken part of the word onto another line.
+        if self.offset_in_node == item.offset_in_node() && self.length_in_node == item.length_in_node() {
+            debug_assert!(self.soft_wrap_offsets(prepared).next().is_some());
+            return true;
         }
         self.soft_wrap_offsets(prepared).next().is_some()
     }
@@ -808,17 +815,7 @@ impl Item {
         self.soft_wrap_offsets(prepared)
             .chain(std::iter::once(start + self.length_in_node))
             .map(|end| {
-                let mut width = libgfx_rust::text_layout::shaped_text_width(
-                    prepared.font_of(item),
-                    &text[start..end],
-                    libgfx_rust::text_layout::TextType::try_from(item.text_type())
-                        .expect("invalid Gfx::GlyphRun::TextType"),
-                    letter_spacing,
-                    word_spacing,
-                    text_chunker::joining_context(text, start..end),
-                    item.has(PreparedItem::UPRIGHT),
-                    prepared.language_of(item),
-                );
+                let mut width = self.soft_wrap_segment_width(prepared, text, start..end, letter_spacing, word_spacing);
                 // NB: A segment that ends in a soft hyphen ends its line in a hyphen, unless it ends the item and no break
                 //     follows the item.
                 if hyphenates
@@ -841,6 +838,63 @@ impl Item {
                 CssPixels::nearest_value_for_f32(width)
             })
             .collect()
+    }
+
+    pub(super) fn first_soft_wrap_with_width(
+        &self,
+        context: &inline_formatting_context::InlineFormattingContext<'_>,
+        prepared: &PreparedInlineContent,
+        style: StyleValues<'_>,
+    ) -> Option<(usize, CssPixels)> {
+        let end = self.soft_wrap_offsets(prepared).next()?;
+        let text_content = context.pass.text_content(self.node);
+        // We keep short Latin words together even when their letters shape independently.
+        // If a single letter makes up both the prefix and the first glyph, its advance
+        // is the width we'd get shaping the prefix alone.
+        let item = self.prepared_item(prepared);
+        if end == self.offset_in_node + 1
+            && self.offset_in_node == item.offset_in_node()
+            && item.text_type() == line_box_fragment::GLYPH_TEXT_TYPE_LTR
+            && !item.has(PreparedItem::TAB_STOP | PreparedItem::UPRIGHT)
+            && !item.shape().requires_context_for_breaks()
+            && style.letter_spacing() == CssPixels::default()
+            && let Ok(letter) = u8::try_from(text_content.text[self.offset_in_node])
+            && letter.is_ascii_alphabetic()
+            && let [first, next, ..] = &item.shape().glyphs()[..]
+            && first.length_in_code_units() == 1
+            && next.length_in_code_units() != 0
+        {
+            return Some((end, CssPixels::nearest_value_for_f32(first.advance)));
+        }
+        let width = self.soft_wrap_segment_width(
+            prepared,
+            &text_content.text,
+            self.offset_in_node..end,
+            style.letter_spacing().to_double() as f32,
+            style.word_spacing().to_double() as f32,
+        );
+        Some((end, CssPixels::nearest_value_for_f32(width)))
+    }
+
+    fn soft_wrap_segment_width(
+        &self,
+        prepared: &PreparedInlineContent,
+        text: &[u16],
+        range: std::ops::Range<usize>,
+        letter_spacing: f32,
+        word_spacing: f32,
+    ) -> f32 {
+        let item = self.prepared_item(prepared);
+        libgfx_rust::text_layout::shaped_text_width(
+            prepared.font_of(item),
+            &text[range.clone()],
+            libgfx_rust::text_layout::TextType::try_from(item.text_type()).expect("invalid Gfx::GlyphRun::TextType"),
+            letter_spacing,
+            word_spacing,
+            text_chunker::joining_context(text, range),
+            item.has(PreparedItem::UPRIGHT),
+            prepared.language_of(item),
+        )
     }
 
     fn reshaped_range(
@@ -1602,9 +1656,7 @@ impl<'pass> InlineContentPreparer<'pass> {
             code_unit_before_previous_text: None,
             code_unit_before_text: None,
         };
-        if !preparer.next_node.is_invalid() && preparer.facts(preparer.next_node).is_svg_resource_box() {
-            preparer.next_node = pass.next_sibling(preparer.next_node);
-        }
+        preparer.next_node = preparer.skip_svg_resources(preparer.next_node);
         preparer.is_unidirectional_left_to_right = preparer.compute_is_unidirectional_left_to_right();
         if !preparer.is_unidirectional_left_to_right {
             preparer.bidi = bidi::InlineContent::resolve(&pass, block_container, inline_basis);
@@ -1716,9 +1768,6 @@ impl<'pass> InlineContentPreparer<'pass> {
 
             loop {
                 node = self.next_inline_node_in_pre_order(node, containing_block);
-                if !node.is_invalid() && self.facts(node).is_svg_resource_box() {
-                    node = self.pass.next_sibling(node);
-                }
                 if node.is_invalid() {
                     break;
                 }
@@ -1774,8 +1823,15 @@ impl<'pass> InlineContentPreparer<'pass> {
         self.buffers.box_events.push(event);
     }
 
+    fn skip_svg_resources(&self, mut node: Node) -> Node {
+        while !node.is_invalid() && self.facts(node).is_svg_resource_box() {
+            node = self.pass.next_sibling(node);
+        }
+        node
+    }
+
     fn next_inline_node_in_pre_order(&mut self, current: Node, stay_within: Node) -> Node {
-        let child = bidi::first_inline_child(&self.pass, current);
+        let child = self.skip_svg_resources(bidi::first_inline_child(&self.pass, current));
         if !child.is_invalid() {
             return child;
         }
@@ -1785,7 +1841,7 @@ impl<'pass> InlineContentPreparer<'pass> {
             if self.buffers.box_stack.last().copied() == Some(node) {
                 self.exit_node_with_box_model_metrics();
             }
-            let next = self.pass.next_sibling(node);
+            let next = self.skip_svg_resources(self.pass.next_sibling(node));
             if !next.is_invalid() {
                 return next;
             }
@@ -1802,9 +1858,6 @@ impl<'pass> InlineContentPreparer<'pass> {
         }
         loop {
             self.next_node = self.next_inline_node_in_pre_order(self.next_node, self.block_container);
-            if !self.next_node.is_invalid() && self.facts(self.next_node).is_svg_resource_box() {
-                self.next_node = self.pass.next_sibling(self.next_node);
-            }
             if self.next_node.is_invalid() {
                 break;
             }
@@ -3112,12 +3165,6 @@ pub(crate) struct InlineLevelIterator {
 }
 
 impl InlineLevelIterator {
-    pub(crate) fn new(context: &mut inline_formatting_context::InlineFormattingContext<'_>) -> Self {
-        let inline_basis = context.input.containing_block_constraints.inline_basis();
-        PreparedInlineContent::for_block_container(context.pass, context.containing_block, inline_basis)
-            .resolve_items_for_run(context, AtomicInlineSizing::Layout)
-    }
-
     pub(crate) fn new_sharing_items(
         context: &mut inline_formatting_context::InlineFormattingContext<'_>,
         cache: &InlineItemCache,
@@ -3153,7 +3200,9 @@ impl InlineLevelIterator {
                 prepared,
             };
         }
-        let iterator = Self::new(context);
+        let iterator = context
+            .prepare_inline_content()
+            .resolve_items_for_run(context, AtomicInlineSizing::Layout);
         if !iterator.items.as_slice().iter().all(|item| item.type_.stays_on_lines()) {
             return iterator;
         }
@@ -3826,20 +3875,23 @@ fn first_breakable_segment(
     end: SequenceEnd,
 ) -> Item {
     let style = item.text_style(context);
-    let text_content = context.pass.text_content(item.node);
+    let mut cluster = Item::new(ItemType::Text, item.node, item.prepared_item_index as usize);
+    cluster.margin_start = item.margin_start;
+    cluster.border_start = item.border_start;
+    cluster.padding_start = item.padding_start;
+    cluster.entered_right_to_left_end_margin = item.entered_right_to_left_end_margin;
     if end == SequenceEnd::SoftWrapInText {
-        let end = item
-            .soft_wrap_offsets(prepared)
-            .next()
+        // Only a fragment that actually ends up on a line needs its glyphs. The
+        // prefix ends inside this item, so it only carries the starting edges.
+        let (end, width) = item
+            .first_soft_wrap_with_width(context, prepared, style)
             .expect("a soft wrap ends the measured segment");
-        return item.reshaped_fragment(
-            prepared,
-            &text_content.text,
-            item.offset_in_node..end,
-            style.letter_spacing().to_double() as f32,
-            style.word_spacing().to_double() as f32,
-        );
+        cluster.offset_in_node = item.offset_in_node;
+        cluster.length_in_node = end - item.offset_in_node;
+        cluster.inline_size = width;
+        return cluster;
     }
+    let text_content = context.pass.text_content(item.node);
     let first_grapheme_cluster_inline_size = context.pass.with_grapheme_segmenter(item.node, |segmenter| {
         item.first_grapheme_cluster_inline_size(
             prepared,
@@ -3849,11 +3901,6 @@ fn first_breakable_segment(
             style.word_spacing().to_double() as f32,
         )
     });
-    let mut cluster = Item::new(ItemType::Text, item.node, item.prepared_item_index as usize);
-    cluster.margin_start = item.margin_start;
-    cluster.border_start = item.border_start;
-    cluster.padding_start = item.padding_start;
-    cluster.entered_right_to_left_end_margin = item.entered_right_to_left_end_margin;
     match first_grapheme_cluster_inline_size {
         Some(inline_size) => cluster.inline_size = inline_size,
         None => {

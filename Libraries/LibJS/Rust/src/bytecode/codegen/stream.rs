@@ -42,6 +42,7 @@ use crate::bytecode::source_map::encode_source_map;
 use crate::slice_block::SliceBlock;
 use crate::slice_block::SliceBlockBuilder;
 use crate::u32_from_usize;
+use crate::utf16::Utf16View;
 
 use libjs_abi::ArgumentsKind;
 use libjs_abi::FunctionNamePrefix;
@@ -53,11 +54,8 @@ use super::emitter::BlockEncoder;
 use super::emitter::FIRST_WIDE_SLOT;
 use super::emitter::FrameLayout;
 use super::emitter::OperandPosition;
-use super::environment::location_for_instructions;
-use super::generators::CompletionRegisters;
 use super::generators::emit_dispose_resources;
 use super::generators::generate_await_of_value;
-use super::generators::generate_await_with_completions;
 use super::generators::generate_yield_of_value;
 use super::members::*;
 use super::names::NameClass;
@@ -743,10 +741,10 @@ impl Stream {
         self.has_resolved_this = self.has_resolved_this_for_good;
     }
 
-    #[inline(always)]
-    fn reference_label(&mut self, label: Label) {
-        self.label_is_referenced[label.0 as usize] = true;
-        self.has_backward_jump |= self.labels[label.0 as usize] != UNBOUND;
+    fn begin_block(&mut self) {
+        self.last_jump = None;
+        self.last_comparison = None;
+        self.current.last_destination = None;
         self.note_control_flow();
     }
 }
@@ -906,6 +904,13 @@ impl Generator<'_> {
     fn encode_into_stream(&mut self, instruction: &impl TypedInstruction, watched: Operand) -> u32 {
         let context = &mut *self.context;
         let stream = &mut context.stream;
+        let mut is_back_edge = false;
+        instruction.for_each_label(|label| {
+            stream.label_is_referenced[label.0 as usize] = true;
+            is_back_edge |= stream.labels[label.0 as usize] != UNBOUND;
+            stream.note_control_flow();
+        });
+        stream.has_backward_jump |= is_back_edge;
         let segment = &mut stream.current;
         if segment.last_source_offset != Some(self.current_source_offset) {
             segment.last_source_offset = Some(self.current_source_offset);
@@ -920,6 +925,7 @@ impl Generator<'_> {
             &mut segment.label_positions,
             &mut stream.number_of_arguments,
             watched,
+            is_back_edge,
         );
         instruction.encode(&mut encoder);
         encoder.watched_position
@@ -943,7 +949,6 @@ impl Generator<'_> {
         if self.context.stream.current.dead {
             return UNBOUND;
         }
-        instruction.for_each_label(|label| self.context.stream.reference_label(label));
         let position = self.encode_into_stream(&instruction, watched);
         if !I::CAN_FALL_THROUGH {
             self.context.stream.current.dead = true;
@@ -1041,10 +1046,7 @@ impl Generator<'_> {
             _ => stream.handler_changes.push((offset, handler)),
         }
         // NB: The offset has to stay where it is, and whatever is in the handler's range may never run.
-        stream.last_jump = None;
-        stream.last_comparison = None;
-        stream.current.last_destination = None;
-        stream.note_control_flow();
+        stream.begin_block();
     }
 
     /// Binds a label that something gets to, whatever comes before it: an exception, say.
@@ -1135,8 +1137,7 @@ impl Generator<'_> {
         if exit == Exit::Return {
             self.emit_mov(completion_value, value);
         }
-        let kind =
-            self.add_constant_i32(FINALLY_FIRST_EXIT + i32::try_from(position).expect("a function has few exits"));
+        let kind = self.context.constants.add_i32(finally_exit_kind(position));
         self.emit_mov(completion_type, kind);
         self.jump(body);
     }
@@ -1174,7 +1175,7 @@ impl Generator<'_> {
         let finally = self.context.stream.finallies.last_mut().expect("an active finally");
         finally.has_normal_completion = true;
         let (completion_type, body) = (finally.completion_type, finally.body);
-        let normal = self.add_constant_i32(FINALLY_NORMAL);
+        let normal = self.context.constants.add_i32(FINALLY_NORMAL);
         self.emit_mov(completion_type, normal);
         self.jump(body);
     }
@@ -1195,7 +1196,7 @@ impl Generator<'_> {
             dst: finally.completion_value,
         });
         self.restore_lexical_environment(finally.entry_environment);
-        let throw = self.add_constant_i32(FINALLY_THROW);
+        let throw = self.context.constants.add_i32(FINALLY_THROW);
         self.emit_mov(finally.completion_type, throw);
         self.bind_label(finally.body);
         finally
@@ -1210,7 +1211,7 @@ impl Generator<'_> {
         let (completion_type, completion_value) = (finally.completion_type, finally.completion_value);
         let normal = finally.has_normal_completion.then_some((FINALLY_NORMAL, None));
         let exits = finally.exits.into_iter().enumerate().map(|(position, exit)| {
-            let kind = FINALLY_FIRST_EXIT + i32::try_from(position).expect("a function has few exits");
+            let kind = finally_exit_kind(position);
             (kind, Some(exit))
         });
         let mut arms = normal.into_iter().chain(exits);
@@ -1220,7 +1221,7 @@ impl Generator<'_> {
         for (kind, exit) in arms {
             let target = if exit.is_some() { self.new_label() } else { end_label };
             let next = self.new_label();
-            let kind = self.add_constant_i32(kind);
+            let kind = self.context.constants.add_i32(kind);
             self.emit_comparison_jump(BinaryOp::StrictlyEquals, completion_type, kind, target, next);
             if let Some(exit) = exit {
                 self.bind_label(target);
@@ -1290,37 +1291,49 @@ impl Generator<'_> {
     /// Calls the `return` method of an async iterator and awaits what that gives, if it has one, and returns what it gave.
     pub(super) fn put_async_iterator_return(&mut self, iterator: OpenIterator, after_return: Label) -> Operand {
         let method = self.held_register();
-        let key = self.intern_property_key_text(crate::utf16::Utf16View::Ascii(b"return"));
-        let cache = self.next_property_lookup_cache();
-        self.put(op::GetMethod {
-            dst: method,
-            object: iterator.object,
-            property: key,
-            cache,
-        });
         let call = self.new_label();
-        self.put(op::JumpUndefined {
-            condition: method,
-            true_target: after_return,
-            false_target: call,
-        });
+        self.put_get_method(method, iterator.object, utf16!("return").into(), after_return, call);
         self.bind_label(call);
         let result = self.held_register();
+        self.put_call(result, method, iterator.object, &[]);
+        generate_await_of_value(self, result)
+    }
+
+    /// Reads the method `name` of `object` into `dst` and jumps by whether there is one.
+    pub(super) fn put_get_method(
+        &mut self,
+        dst: Operand,
+        object: Operand,
+        name: Utf16View<'_>,
+        if_undefined: Label,
+        if_defined: Label,
+    ) {
+        let property = self.intern_property_key_text(name);
+        let cache = self.next_property_lookup_cache();
+        self.put(op::GetMethod {
+            dst,
+            object,
+            property,
+            cache,
+        });
+        self.put(op::JumpUndefined {
+            condition: dst,
+            true_target: if_undefined,
+            false_target: if_defined,
+        });
+    }
+
+    /// Calls `callee` with `arguments` and puts the result in `dst`.
+    pub(super) fn put_call(&mut self, dst: Operand, callee: Operand, this_value: Operand, arguments: &[Operand]) {
         let call_feedback = self.next_call_feedback();
         self.put(op::Call {
             call_feedback,
-            dst: result,
-            callee: method,
-            this_value: iterator.object,
-            argument_count: 0,
-            arguments: &[],
+            dst,
+            callee,
+            this_value,
+            argument_count: operand_list_count(arguments.len()),
+            arguments,
         });
-        // NB: The method is dead after the call, and the result once the await takes it.
-        let received = CompletionRegisters {
-            completion_type: method,
-            value: result,
-        };
-        generate_await_with_completions(self, result, received)
     }
 
     fn close_iterator_on_exit(&mut self, iterator: OpenIterator, done: Option<Operand>) {
@@ -1560,7 +1573,7 @@ impl Generator<'_> {
     pub(super) fn bind_label(&mut self, label: Label) {
         let stream = &mut self.context.stream;
         let segment = &mut stream.current;
-        if let Some(jump) = stream.last_jump.take()
+        if let Some(jump) = stream.last_jump
             && jump.target == label
             && jump.end as usize == segment.bytes.len()
         {
@@ -1574,24 +1587,13 @@ impl Generator<'_> {
             segment.dead = false;
         }
         stream.labels[label.0 as usize] = u32_from_usize(segment.bytes.len());
-        stream.last_comparison = None;
-        stream.current.last_destination = None;
-        stream.note_control_flow();
-    }
-
-    #[inline(always)]
-    fn is_label_bound(&self, label: Label) -> bool {
-        self.context.stream.labels[label.0 as usize] != UNBOUND
+        stream.begin_block();
     }
 
     /// Goes to `target`, around a loop if that is already bound.
     #[inline(always)]
     pub(super) fn jump(&mut self, target: Label) {
         if self.context.stream.current.dead {
-            return;
-        }
-        if self.is_label_bound(target) {
-            self.put(op::JumpLoop { target });
             return;
         }
         let stream = &self.context.stream;
@@ -1663,11 +1665,10 @@ impl Generator<'_> {
             self.bind_label(next);
             return;
         }
-        match (expected, self.is_label_bound(target)) {
-            (true, false) => self.put(op::JumpTrue { condition, target }),
-            (true, true) => self.put(op::JumpTrueLoop { condition, target }),
-            (false, false) => self.put(op::JumpFalse { condition, target }),
-            (false, true) => self.put(op::JumpFalseLoop { condition, target }),
+        if expected {
+            self.put(op::JumpTrue { condition, target });
+        } else {
+            self.put(op::JumpFalse { condition, target });
         }
     }
 
@@ -1692,7 +1693,6 @@ impl Generator<'_> {
     }
 
     fn put_fused_jump(&mut self, comparison: Comparison, true_target: Label, false_target: Label) {
-        let is_back_edge = self.is_label_bound(true_target) || self.is_label_bound(false_target);
         let Comparison {
             operator,
             arith_feedback,
@@ -1703,28 +1703,24 @@ impl Generator<'_> {
         // NB: An exception from the comparison points at its operator, not at the statement that branches on it.
         let position = core::mem::replace(&mut self.current_source_offset, source_offset);
         macro_rules! fused {
-            ($($operator:ident => $jump:ident, $jump_loop:ident;)*) => {
+            ($($operator:ident => $jump:ident;)*) => {
                 match operator {
                     $(BinaryOp::$operator => {
-                        if is_back_edge {
-                            self.put(op::$jump_loop { arith_feedback, lhs, rhs, true_target, false_target });
-                        } else {
-                            self.put(op::$jump { arith_feedback, lhs, rhs, true_target, false_target });
-                        }
+                        self.put(op::$jump { arith_feedback, lhs, rhs, true_target, false_target });
                     })*
                     _ => unreachable!("only comparisons get fused"),
                 }
             };
         }
         fused!(
-            LessThan => JumpLessThan, JumpLessThanLoop;
-            LessThanEquals => JumpLessThanEquals, JumpLessThanEqualsLoop;
-            GreaterThan => JumpGreaterThan, JumpGreaterThanLoop;
-            GreaterThanEquals => JumpGreaterThanEquals, JumpGreaterThanEqualsLoop;
-            LooselyEquals => JumpLooselyEquals, JumpLooselyEqualsLoop;
-            LooselyInequals => JumpLooselyInequals, JumpLooselyInequalsLoop;
-            StrictlyEquals => JumpStrictlyEquals, JumpStrictlyEqualsLoop;
-            StrictlyInequals => JumpStrictlyInequals, JumpStrictlyInequalsLoop;
+            LessThan => JumpLessThan;
+            LessThanEquals => JumpLessThanEquals;
+            GreaterThan => JumpGreaterThan;
+            GreaterThanEquals => JumpGreaterThanEquals;
+            LooselyEquals => JumpLooselyEquals;
+            LooselyInequals => JumpLooselyInequals;
+            StrictlyEquals => JumpStrictlyEquals;
+            StrictlyInequals => JumpStrictlyInequals;
         );
         self.current_source_offset = position;
     }
@@ -2026,11 +2022,14 @@ impl Generator<'_> {
         let (arguments, _) = self.pop_operand();
         let (super_constructor, first_temporary) = self.pop_operand();
         let call_feedback = self.next_call_feedback();
-        self.push_result_of(first_temporary, |dst| op::SuperCallWithArgumentArray {
-            call_feedback,
-            dst,
-            super_constructor,
-            arguments,
+        self.push_result(first_temporary, |generator, dst| {
+            generator.put(op::SuperCallWithArgumentArray {
+                call_feedback,
+                dst,
+                super_constructor,
+                arguments,
+            });
+            generator.put(op::BindThisFromSuperCall { result: dst });
         });
     }
 
@@ -2111,7 +2110,7 @@ impl Generator<'_> {
             self.current_source_offset = position;
             let callee = self.temporary();
             let identifier = self.intern_identifier(ident.name);
-            let location = location_for_instructions(self.binding_location_for_identifier(identifier));
+            let location = self.binding_location_for_identifier(identifier);
             if location.is_some() {
                 emit_get_binding_at(self, callee, identifier, location, ident.is_known_initialized());
                 let undefined = self.context.constants.add_undefined();
@@ -2573,7 +2572,7 @@ impl Generator<'_> {
             BinaryOp::BitwiseAnd | BinaryOp::BitwiseOr | BinaryOp::BitwiseXor => self
                 .context
                 .constants
-                .add_number(f64::from(crate::bytecode::constant_fold::to_int32(number))),
+                .add_i32(crate::bytecode::constant_fold::to_int32(number)),
             BinaryOp::LeftShift | BinaryOp::RightShift | BinaryOp::UnsignedRightShift => self
                 .context
                 .constants
@@ -2643,11 +2642,6 @@ impl Generator<'_> {
         self.release_temporaries_from(first_temporary);
         let yes = self.context.constants.add_boolean(true);
         self.push_value(yes, first_temporary);
-    }
-
-    pub(super) fn value_of_bigint(&mut self, digits: String) {
-        let operand = self.add_constant_bigint(digits);
-        self.value_of_constant(operand);
     }
 
     pub(super) fn value_of_import_meta(&mut self) {
@@ -2726,12 +2720,17 @@ impl Generator<'_> {
 
     // --- Suspending ---
 
+    /// A yield or await resumes at the next instruction, which starts a block of its own.
+    pub(super) fn suspend(&mut self, instruction: impl TypedInstruction) {
+        self.put(instruction);
+        self.context.stream.begin_block();
+    }
+
     /// Awaits the value on top of the stack.
     pub(super) fn await_value(&mut self) {
         let (value, first_temporary) = self.pop_operand();
-        let held = self.hold_registers();
-        let result = generate_await_of_value(self, value);
-        self.take_result_of_held_registers(result, held, first_temporary);
+        let src = generate_await_of_value(self, value);
+        self.push_result_of(first_temporary, |dst| op::Mov { dst, src });
     }
 
     /// Yields the value on top of the stack if there is one, or what it iterates over if `is_yield_from`.
@@ -2742,13 +2741,7 @@ impl Generator<'_> {
             (self.context.constants.add_undefined(), self.next_temporary())
         };
         let held = self.hold_registers();
-        let received = CompletionRegisters::allocate(self);
-        let result = generate_yield_of_value(self, value, is_yield_from, received);
-        self.take_result_of_held_registers(result, held, first_temporary);
-    }
-
-    /// Makes `result` the value of an expression whose code took the registers since `held`.
-    fn take_result_of_held_registers(&mut self, result: Operand, held: HeldRegisters, first_temporary: u32) {
+        let result = generate_yield_of_value(self, value, is_yield_from);
         self.release_held_registers(held);
         self.push_result(first_temporary, |generator, dst| generator.emit_mov(dst, result));
     }

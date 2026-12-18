@@ -54,9 +54,7 @@ GC_UNTRACED_CAPTURE(URL::Origin);
 
 namespace Web {
 
-class AutoScrollHandler;
 class EventHandler;
-class MiddleButtonScrollHandler;
 class Page;
 class PageClient;
 class Resource;
@@ -206,12 +204,6 @@ class Directive;
 namespace Web::CookieStore {
 
 class CookieStore;
-
-}
-
-namespace Web::CredentialManagement {
-
-class CredentialsContainer;
 
 }
 
@@ -389,7 +381,6 @@ class AbortSignal;
 class AbstractElement;
 class AbstractRange;
 class AccessibilityChangeTracker;
-class AccessibilityTreeNode;
 class AnchorNameMap;
 class Attr;
 class CDATASection;
@@ -411,7 +402,6 @@ class EventTarget;
 class FragmentDirective;
 class HTMLCollection;
 class IDLEventListener;
-class LiveNodeList;
 class MutationObserver;
 class NamedNodeMap;
 class Node;
@@ -426,7 +416,6 @@ class Range;
 class SelectorQuery;
 class ShadowRoot;
 class SlottableMixin;
-class StaticNodeList;
 class StaticRange;
 class SubtreeInsertionScope;
 class SyntheticPseudoElement;
@@ -442,22 +431,10 @@ using SlotAssignmentMode = Bindings::SlotAssignmentMode;
 
 }
 
-namespace Web::Translation {
-
-class DocumentTranslator;
-
-}
-
 namespace Web::Editing {
 
 class EditCommand;
 enum class HistoryAction : u8;
-
-}
-
-namespace Web::EncryptedMediaExtensions {
-
-class MediaKeySystemAccess;
 
 }
 
@@ -527,7 +504,6 @@ class FileList;
 namespace Web::Gamepad {
 
 class NavigatorGamepadPartial;
-class Gamepad;
 
 }
 
@@ -545,7 +521,6 @@ class DOMMatrixReadOnly;
 class DOMPoint;
 class DOMPointReadOnly;
 class DOMRect;
-class DOMRectList;
 class DOMRectReadOnly;
 
 }
@@ -555,7 +530,6 @@ namespace Web::HTML {
 enum class CheckIfUnloadingIsCanceledResult;
 enum class HoverUpdatePoint : u8;
 
-class AnimationFrameCallbackDriver;
 class AudioTrack;
 class AudioTrackList;
 class AutoplaySettings;
@@ -602,7 +576,6 @@ class HTMLElement;
 class HTMLEmbedElement;
 class HTMLFieldSetElement;
 class HTMLFontElement;
-class HTMLFormControlsCollection;
 class HTMLFormElement;
 class HTMLFrameElement;
 class HTMLFrameSetElement;
@@ -628,7 +601,6 @@ class HTMLObjectElement;
 class HTMLOListElement;
 class HTMLOptGroupElement;
 class HTMLOptionElement;
-class HTMLOptionsCollection;
 class HTMLOutputElement;
 class HTMLParagraphElement;
 class HTMLParamElement;
@@ -676,7 +648,6 @@ class NavigationObserver;
 class Navigator;
 class OffscreenCanvas;
 class PluginArray;
-class RadioNodeList;
 class RemoteNavigable;
 class RemoteWindow;
 class Sanitizer;
@@ -688,10 +659,8 @@ class SharedWorkerGlobalScope;
 class Storage;
 class TextTrack;
 class TextTrackList;
-class Timer;
 class TimeRanges;
 class UserActivation;
-class UserScrollGestureHold;
 class VideoTrack;
 class VideoTrackList;
 class VisibilityStateEntry;
@@ -782,12 +751,6 @@ class MathMLMspaceElement;
 
 }
 
-namespace Web::MediaCapabilitiesAPI {
-
-class MediaCapabilities;
-
-}
-
 namespace Web::MediaSession {
 
 class MediaMetadata;
@@ -853,12 +816,6 @@ namespace Web::ReferrerPolicy {
 
 }
 
-namespace Web::RequestIdleCallback {
-
-class IdleDeadline;
-
-}
-
 namespace Web::ResourceTiming {
 
 class PerformanceResourceTiming;
@@ -887,18 +844,11 @@ using WorkerType = Bindings::WorkerType;
 
 }
 
-namespace Web::Speech {
-
-class SpeechSynthesis;
-
-}
-
 namespace Web::Streams {
 
 class ReadableStream;
 class ReadableStreamDefaultReader;
 class ReadRequest;
-class WritableStream;
 
 }
 
@@ -1029,7 +979,6 @@ struct InputState;
 
 namespace Web::WebLocks {
 
-class Lock;
 class LockManager;
 
 }
@@ -1046,7 +995,6 @@ struct FormDataEntry;
 namespace Web::TrustedTypes {
 
 class TrustedHTML;
-class TrustedHTMLParserOptions;
 class TrustedScript;
 class TrustedScriptURL;
 class TrustedTypePolicy;

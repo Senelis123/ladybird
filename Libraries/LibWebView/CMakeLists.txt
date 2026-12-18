@@ -40,10 +40,12 @@ set(SOURCES
     ExtensionContentScripts.cpp
     ExtensionCookies.cpp
     ExtensionDownloads.cpp
+    ExtensionIdentity.cpp
     ExtensionPlaces.cpp
     ExtensionPopup.cpp
     ExtensionPorts.cpp
     ExtensionRegistry.cpp
+    ExtensionSidebar.cpp
     ExtensionMenus.cpp
     ExtensionTabs.cpp
     ExtensionToolbarIcons.cpp

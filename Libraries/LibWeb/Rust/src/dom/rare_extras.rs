@@ -60,6 +60,8 @@ use crate::html::speculative_html_parser::SpeculativeFetchUrlsField;
 use crate::stage::MainThread;
 use crate::svg::animation::SmilField;
 use crate::svg::reflected_objects::ReflectedObjectsField;
+use crate::svg::use_element::SvgUseField;
+use crate::translation::DocumentTranslatorField;
 
 /// Where Node::RareData keeps its RareExtrasField, in bytes from its start, right after the registered observer list,
 /// which Node.cpp asserts.
@@ -130,6 +132,9 @@ pub(crate) struct RarerExtras {
     pub(crate) smil: SmilField,
     /// The state of an SVG script element.
     pub(crate) svg_script_core: SvgScriptCoreField,
+    /// The element instances of an SVG element and its corresponding element, the state of a use element, or the use
+    /// elements of a document.
+    pub(crate) svg_use: SvgUseField,
     /// The part names of an element.
     pub(crate) part_names: PartNamesField,
     /// The set entries of the CustomStateSet of an element.
@@ -144,6 +149,8 @@ pub(crate) struct RarerExtras {
     pub(crate) element_scroll: OnceCell<Box<ElementScrollState>>,
     /// The pending scroll events, the snapped areas and the scroll-state() query containers of a document.
     pub(crate) document_scroll_state: DocumentScrollStateField,
+    /// The translator of a document.
+    pub(crate) document_translator: DocumentTranslatorField,
 }
 
 impl RareExtras {
@@ -183,9 +190,11 @@ unsafe impl Trace for RareExtrasField {
                 rarer.date_time_fields.trace(visitor);
                 rarer.smil.trace(visitor);
                 rarer.svg_script_core.trace(visitor);
+                rarer.svg_use.trace(visitor);
                 rarer.document_scripts.trace(visitor);
                 rarer.document_focus.trace(visitor);
                 rarer.document_scroll_state.trace(visitor);
+                rarer.document_translator.trace(visitor);
             }
         }
     }

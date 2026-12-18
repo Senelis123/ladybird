@@ -965,13 +965,85 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         prepared: &prepared_inline_content::PreparedInlineContent,
         style: StyleValues,
     ) {
-        let glyphs = item.take_glyph_run(prepared);
-        let text_type = glyphs.text_type;
-        let font = glyphs.font;
         self.prepare_to_append_inline_content();
         let line_index = self.ensure_last_line_index();
-        let bidi = self.bidi_for_position(item.bidi_position(prepared));
         let mut line = self.line_mut(line_index);
+        let glyphs = item.take_glyph_run(prepared);
+        let text_type = glyphs.text_type;
+        let edges = item.bidi_inline_box_edges.take();
+        self.add_text_fragment(&mut line, item, prepared, style, glyphs, edges);
+        // https://drafts.csswg.org/css-overflow-4/#block-ellipsis
+        // AD-HOC: Block ellipses displace content at soft wraps. Legacy clamping preserves glyph-based truncation
+        //         inside shaped runs, so only standard clamping keeps these internal opportunities.
+        if self.context().parent.has_line_clamp() && !self.context().parent.clamped_content_is_scrollable_overflow() {
+            let fragment = line.fragments.last_mut().unwrap();
+            let text = fragment.block_ellipsis_text.get_or_insert_default();
+            text.runs.push((item.offset_in_node + item.length_in_node, text_type));
+            text.soft_wrap_offsets.extend(item.soft_wrap_offsets(prepared));
+        }
+        let line_block_length = line.block_length;
+        drop(line);
+        self.max_block_size_on_current_line = self.max_block_size_on_current_line.max(line_block_length);
+    }
+
+    /// A complete line of text from one node with no inline boxes,
+    /// clamping or bidi reordering.
+    pub(super) fn append_prepared_line(
+        &mut self,
+        prepared: &prepared_inline_content::PreparedInlineContent,
+        style: StyleValues,
+    ) {
+        self.prepare_to_append_inline_content();
+        let line_index = self.ensure_last_line_index();
+        let mut line = self.line_mut(line_index);
+        for (index, text) in prepared.items.iter().enumerate() {
+            let item = inline_level_iterator::Item::from_prepared_text(index, text);
+            let glyphs = item.glyph_run(prepared).expect("a text item has a glyph run");
+            self.add_text_fragment(&mut line, &item, prepared, style, glyphs, None);
+        }
+        let line_block_length = line.block_length;
+        drop(line);
+        self.max_block_size_on_current_line = self.max_block_size_on_current_line.max(line_block_length);
+    }
+
+    /// The preceding word already started this line. Borrow both items from the queue,
+    /// since neither needs splitting or tracking for a clamp.
+    pub(super) fn append_fitting_pair(
+        &mut self,
+        space: &inline_level_iterator::Item,
+        word: &inline_level_iterator::Item,
+        prepared: &prepared_inline_content::PreparedInlineContent,
+        style: StyleValues,
+    ) {
+        debug_assert!(!self.context().parent.has_line_clamp());
+        let mut line = self.line_mut(self.line_count() - 1);
+        for item in [space, word] {
+            let glyphs = item.glyph_run(prepared).expect("a text item has a glyph run");
+            self.add_text_fragment(
+                &mut line,
+                item,
+                prepared,
+                style,
+                glyphs,
+                item.bidi_inline_box_edges.clone(),
+            );
+        }
+        let line_block_length = line.block_length;
+        drop(line);
+        self.max_block_size_on_current_line = self.max_block_size_on_current_line.max(line_block_length);
+    }
+
+    fn add_text_fragment(
+        &self,
+        line: &mut line_box::LineBoxData,
+        item: &inline_level_iterator::Item,
+        prepared: &prepared_inline_content::PreparedInlineContent,
+        style: StyleValues,
+        glyphs: line_box_fragment::ItemGlyphRun<'_>,
+        edges: Option<Box<bidi::InlineBoxEdges>>,
+    ) {
+        let font = glyphs.font;
+        let bidi = self.bidi_for_position(item.bidi_position(prepared));
         line.add_fragment(
             item.node,
             item.offset_in_node,
@@ -990,20 +1062,8 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             item.trailing_whitespace,
             bidi,
             item.bidi_start_edges_on_left + item.bidi_end_edges_on_left,
-            item.bidi_inline_box_edges.take(),
+            edges,
         );
-        // https://drafts.csswg.org/css-overflow-4/#block-ellipsis
-        // AD-HOC: Block ellipses displace content at soft wraps. Legacy clamping preserves glyph-based truncation
-        //         inside shaped runs, so only standard clamping keeps these internal opportunities.
-        if self.context().parent.has_line_clamp() && !self.context().parent.clamped_content_is_scrollable_overflow() {
-            let fragment = line.fragments.last_mut().unwrap();
-            let text = fragment.block_ellipsis_text.get_or_insert_default();
-            text.runs.push((item.offset_in_node + item.length_in_node, text_type));
-            text.soft_wrap_offsets.extend(item.soft_wrap_offsets(prepared));
-        }
-        let line_block_length = line.block_length;
-        drop(line);
-        self.max_block_size_on_current_line = self.max_block_size_on_current_line.max(line_block_length);
     }
 
     fn bidi_for_position(&self, position: Option<bidi::Position>) -> Option<(bidi::Position, &bidi::Paragraph)> {
@@ -1924,26 +1984,14 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         // NB: A line's direction is its block's, unless unicode-bidi: plaintext gave the line the direction of its own
         //     first strong character, and start and end are that direction's edges.
         let line_direction = self.line(line_index).direction;
-        let aligned_inline_offset = |inline_length| {
-            let excess = self.available_inline_size_for_current_line.to_px_or_zero() - inline_length;
-            if excess < CssPixels::default() {
-                return if line_direction == direction::RTL {
-                    start_inline_offset + excess
-                } else {
-                    start_inline_offset
-                };
-            }
-            start_inline_offset
-                + match text_align {
-                    text_align::CENTER | text_align::_WEBKIT_CENTER | text_align::_LIBWEB_INHERIT_OR_CENTER => {
-                        excess / 2
-                    }
-                    text_align::START if line_direction == direction::RTL => excess,
-                    text_align::END if line_direction == direction::LTR => excess,
-                    text_align::RIGHT | text_align::_WEBKIT_RIGHT => excess,
-                    text_align::MATCH_PARENT => unreachable!("match-parent must be resolved"),
-                    _ => CssPixels::default(),
-                }
+        let aligned_inline_offset = |length| {
+            aligned_line_start(
+                self.available_inline_size_for_current_line,
+                length,
+                start_inline_offset,
+                line_direction,
+                text_align,
+            )
         };
         let (line_inline_length, hanging_space) = {
             let line = self.line(line_index);
@@ -2642,7 +2690,36 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     }
 }
 
+pub(super) fn text_alignment_offset(align: u8, direction: u8, excess: CssPixels) -> CssPixels {
+    if excess < CssPixels::default() {
+        return if direction == direction::RTL {
+            excess
+        } else {
+            CssPixels::default()
+        };
+    }
+    match align {
+        text_align::CENTER | text_align::_WEBKIT_CENTER | text_align::_LIBWEB_INHERIT_OR_CENTER => excess / 2,
+        text_align::START if direction == direction::RTL => excess,
+        text_align::END if direction == direction::LTR => excess,
+        text_align::RIGHT | text_align::_WEBKIT_RIGHT => excess,
+        text_align::MATCH_PARENT => unreachable!("match-parent must be resolved"),
+        _ => CssPixels::default(),
+    }
+}
+
 // https://drafts.csswg.org/css2/#propdef-vertical-align
+/// Where the line starts within the space left by floats, after applying text alignment.
+pub(super) fn aligned_line_start(
+    available: AvailableSize,
+    inline_length: CssPixels,
+    start_inline_offset: CssPixels,
+    line_direction: u8,
+    text_align: u8,
+) -> CssPixels {
+    start_inline_offset + text_alignment_offset(text_align, line_direction, available.to_px_or_zero() - inline_length)
+}
+
 // https://drafts.csswg.org/css-text-3/#text-align-last-property
 // This property describes how the last line of a block or a line right before a forced line break is aligned.
 /// The text-align a line takes: the block's text-align-last for its last line or a line before a forced break, and its

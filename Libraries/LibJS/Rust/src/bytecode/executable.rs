@@ -477,9 +477,8 @@ impl PropertyLookupCache {
         &[]
     }
 
-    /// The entries for `shape` and `key` (see PropertyLookupCacheEntry::key; 0 for named accesses). A megamorphic cache
-    /// finds the one for them and moves it first, where the interpreter looks. The entries must not be held across
-    /// anything that may update the cache.
+    /// Returns the entries for `shape` and `key`, which is 0 for named accesses. A hit in a megamorphic cache is copied
+    /// to the entry that the interpreter checks. Do not hold the entries across anything that may update the cache.
     #[inline(always)]
     pub fn entry_slots_for_shape(&self, shape: Gc<Shape>, key: u64) -> impl Iterator<Item = &PropertyLookupCacheEntry> {
         self.entry_slots_that_may_match(shape, key).iter().filter(move |entry| {
@@ -2533,7 +2532,7 @@ fn constant_value(vm: &Vm, constant: &ConstantValue) -> Value {
             }
             Value::from_string(PrimitiveString::create_interned(vm, &to_utf16_fly_string(string)))
         }
-        ConstantValue::BigInt(literal) => Value::from_bigint(BigInt::create(vm, parse_big_int_literal(literal))),
+        ConstantValue::BigInt(bigint) => Value::from_bigint(BigInt::create(vm, SignedBigInteger::clone(bigint))),
         ConstantValue::WellKnownSymbol(WellKnownSymbolKind::SymbolIterator) => {
             Value::from_symbol(vm.well_known_symbols().iterator)
         }
@@ -2564,18 +2563,6 @@ fn constant_value(vm: &Vm, constant: &ConstantValue) -> Value {
             Value::from_object(function)
         }
     }
-}
-
-/// The value of a BigInt literal without its `n` suffix, in any of the radixes a literal can use.
-fn parse_big_int_literal(literal: &str) -> SignedBigInteger {
-    let bytes = literal.as_bytes();
-    let (radix, digits) = match bytes {
-        [b'0', b'x' | b'X', _, ..] => (16, &bytes[2..]),
-        [b'0', b'o' | b'O', _, ..] => (8, &bytes[2..]),
-        [b'0', b'b' | b'B', _, ..] => (2, &bytes[2..]),
-        _ => (10, bytes),
-    };
-    SignedBigInteger::parse_bytes(digits, radix).expect("the frontend only emits valid BigInt literals")
 }
 
 // SAFETY: Visits the constants, the only cells that the head holds. Its inline caches do not keep what they remember

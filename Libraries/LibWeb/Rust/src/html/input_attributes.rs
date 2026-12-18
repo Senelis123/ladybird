@@ -14,6 +14,7 @@ use ak::Utf16StringUnits;
 
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::as_element;
+use crate::dom::element_core::ElementCore;
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
@@ -42,7 +43,6 @@ use crate::html::input_state::INPUT_FACT_VALUE_MODE_DEFAULT_ON;
 use crate::html::input_state::INPUT_FACT_VALUE_MODE_FILENAME;
 use crate::html::input_state::INPUT_FACT_VALUE_MODE_VALUE;
 use crate::html::input_state::facts;
-use crate::html::input_state::may_have_value_or_checked_attribute;
 use crate::html::input_state::sanitize_value;
 use crate::html::input_state::type_state;
 use crate::html::presentational_hints::attribute_in_no_namespace;
@@ -116,6 +116,26 @@ fn attribute_value(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> 
 
 fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> bool {
     has_attribute(as_element(main_thread, input), name)
+}
+
+/// The state a repeated type attribute gives a new input in the fragment parser, where the type change
+/// only sets the state. If value or checked came first, the steps must still apply them before changing
+/// the type, which can copy a nonempty sanitized value back to the attribute.
+pub(crate) fn repeated_type_attribute(input: &ElementCore) -> Option<u8> {
+    let (last, preceding) = input.attributes().split_last()?;
+    if last.name().namespace().is_some()
+        || !matches!(last.name().local_name().units(), Utf16StringUnits::Ascii(b"type"))
+        || preceding.iter().any(|attribute| {
+            matches!(
+                attribute.name().local_name().units(),
+                Utf16StringUnits::Ascii(b"value" | b"checked")
+            )
+        })
+    {
+        return None;
+    }
+    let state = parse_type_attribute(Some(last.value().units()));
+    matches!(state, INPUT_TYPE_STATE_TEXT | INPUT_TYPE_STATE_CHECKBOX).then_some(state)
 }
 
 /// Whether the parser leaves the steps for this attribute of an input element to its reset algorithm.
@@ -352,7 +372,10 @@ fn value_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef) -> 
 //     The reset algorithm then sets the value, the checkedness, their dirty flags and the user validity as the steps it
 //     replaces would have, which only ever leave those flags false on a new element.
 fn run_attribute_change_steps_left_to_reset(main_thread: &mut MainThread<'_>, input: NodeRef) {
-    if !may_have_value_or_checked_attribute(main_thread, input) {
+    if !as_element(main_thread, input)
+        .core()
+        .may_have_value_or_checked_attribute()
+    {
         return;
     }
     if input_has_attribute(main_thread, input, "value") {

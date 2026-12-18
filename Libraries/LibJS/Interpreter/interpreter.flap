@@ -382,7 +382,7 @@ inline fn caged_primitive_storage_address(
     index: u32,
     scale: u8
 ) -> u64 {
-    cage_base + ((cached_offset + alias(index) * alias(scale)) & PRIMITIVE_STORAGE_CAGE_OFFSET_MASK)
+    cage_base + and_cage_offset_mask(cached_offset + alias(index) * alias(scale))
 }
 
 inline fn heap_region_offset(pointer: u64) -> u64 {
@@ -1138,11 +1138,9 @@ inline fn feedback_base() -> ExecutableFeedback {
 
 # The address of the element `index` of `size` bytes of the feedback array at
 # `array` (an offset into the primitive storage cage), masked into the cage.
-# Shifting the bits outside PRIMITIVE_STORAGE_CAGE_OFFSET_MASK out masks them
-# without a 64-bit immediate, which takes another register on x86-64.
 inline fn feedback_address(cage_base: u64, array: u64, index: u32, size: u8) -> u64 {
     let unmasked: u64 = array + alias(index) * alias(size);
-    cage_base + ((unmasked << PRIMITIVE_STORAGE_CAGE_OFFSET_SHIFT) >> PRIMITIVE_STORAGE_CAGE_OFFSET_SHIFT)
+    cage_base + and_cage_offset_mask(unmasked)
 }
 
 inline fn record_arith_feedback(slot: ArithFeedbackIndex, bits: i32) @profiling {
@@ -1212,7 +1210,7 @@ inline fn record_cache_value_feedback(cache: ProfiledPropertyLookupCacheIndex, v
     let unmasked: u64 = feedback.value_buckets + bucket_index * 8;
     let cage_base = primitive_storage_cage_base();
     let buckets: Sequence<Value> = alias(
-        cage_base + ((unmasked << PRIMITIVE_STORAGE_CAGE_OFFSET_SHIFT) >> PRIMITIVE_STORAGE_CAGE_OFFSET_SHIFT)
+        cage_base + and_cage_offset_mask(unmasked)
     );
     buckets[0] = value;
 }
@@ -1484,8 +1482,6 @@ handler Mov(
     dispatch_next;
 }
 
-specialize Mov(src: Undefined);
-
 # NB: The only way to reach the frame slots that no other instruction can name.
 handler MovWide(
     dst_slot: u32,
@@ -1533,14 +1529,6 @@ specialize JumpStrictlyEquals(rhs: Int32);
 specialize JumpStrictlyInequals(rhs: Int32);
 specialize JumpLooselyEquals(rhs: Int32);
 specialize JumpLooselyInequals(rhs: Int32);
-specialize JumpLessThanLoop(rhs: Int32);
-specialize JumpLessThanEqualsLoop(rhs: Int32);
-specialize JumpGreaterThanLoop(rhs: Int32);
-specialize JumpGreaterThanEqualsLoop(rhs: Int32);
-specialize JumpStrictlyEqualsLoop(rhs: Int32);
-specialize JumpStrictlyInequalsLoop(rhs: Int32);
-specialize JumpLooselyEqualsLoop(rhs: Int32);
-specialize JumpLooselyInequalsLoop(rhs: Int32);
 
 handler Add(
     arith_feedback: ArithFeedbackIndex,
@@ -1991,170 +1979,22 @@ handler JumpStrictlyInequals(
     false_target: BytecodeOffset
 ) @terminator = jump_strict_equality(load(lhs), load(rhs), false_target, true_target, arith_feedback);
 
-# Loop back edges. The bytecode generator emits these variants for jumps to
-# an earlier block, and they consume tier-up budget each time they run.
-
-handler JumpLoop(
-    target: BytecodeOffset
-) @terminator {
+# A jump to an earlier block consumes tier-up budget before evaluating its condition.
+# The loop variants inherit the operand specializations of the ordinary jumps.
+loop_variants(
+    Jump,
+    JumpTrue,
+    JumpFalse,
+    JumpLessThan,
+    JumpGreaterThan,
+    JumpLessThanEquals,
+    JumpGreaterThanEquals,
+    JumpLooselyEquals,
+    JumpLooselyInequals,
+    JumpStrictlyEquals,
+    JumpStrictlyInequals,
+) {
     count_loop_iteration();
-    jump(target);
-}
-
-handler JumpTrueLoop(
-    condition: in Operand,
-    target: BytecodeOffset
-) @terminator @fallthrough {
-    count_loop_iteration();
-    jump_true(condition, target);
-}
-
-handler JumpFalseLoop(
-    condition: in Operand,
-    target: BytecodeOffset
-) @terminator @fallthrough {
-    count_loop_iteration();
-    jump_false(condition, target);
-}
-
-handler JumpLessThanLoop(
-    arith_feedback: ArithFeedbackIndex,
-    lhs: in Operand,
-    rhs: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) @terminator {
-    count_loop_iteration();
-    jump_relational(
-        load(lhs),
-        load(rhs),
-        true_target,
-        false_target,
-        branch_lt_signed,
-        branch_fp_less,
-        jump_less_than_values,
-        arith_feedback
-    );
-}
-
-handler JumpGreaterThanLoop(
-    arith_feedback: ArithFeedbackIndex,
-    lhs: in Operand,
-    rhs: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) @terminator {
-    count_loop_iteration();
-    jump_relational(
-        load(lhs),
-        load(rhs),
-        true_target,
-        false_target,
-        branch_gt_signed,
-        branch_fp_greater,
-        jump_greater_than_values,
-        arith_feedback
-    );
-}
-
-handler JumpLessThanEqualsLoop(
-    arith_feedback: ArithFeedbackIndex,
-    lhs: in Operand,
-    rhs: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) @terminator {
-    count_loop_iteration();
-    jump_relational(
-        load(lhs),
-        load(rhs),
-        true_target,
-        false_target,
-        branch_le_signed,
-        branch_fp_less_or_equal,
-        jump_less_than_equals_values,
-        arith_feedback
-    );
-}
-
-handler JumpGreaterThanEqualsLoop(
-    arith_feedback: ArithFeedbackIndex,
-    lhs: in Operand,
-    rhs: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) @terminator {
-    count_loop_iteration();
-    jump_relational(
-        load(lhs),
-        load(rhs),
-        true_target,
-        false_target,
-        branch_ge_signed,
-        branch_fp_greater_or_equal,
-        jump_greater_than_equals_values,
-        arith_feedback
-    );
-}
-
-handler JumpLooselyEqualsLoop(
-    arith_feedback: ArithFeedbackIndex,
-    lhs: in Operand,
-    rhs: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) @terminator {
-    count_loop_iteration();
-    jump_equality(
-        load(lhs),
-        load(rhs),
-        true_target,
-        false_target,
-        loose_equality,
-        jump_loosely_equals_values,
-        arith_feedback
-    );
-}
-
-handler JumpLooselyInequalsLoop(
-    arith_feedback: ArithFeedbackIndex,
-    lhs: in Operand,
-    rhs: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) @terminator {
-    count_loop_iteration();
-    jump_equality(
-        load(lhs),
-        load(rhs),
-        true_target,
-        false_target,
-        loose_inequality,
-        jump_loosely_inequals_values,
-        arith_feedback
-    );
-}
-
-handler JumpStrictlyEqualsLoop(
-    arith_feedback: ArithFeedbackIndex,
-    lhs: in Operand,
-    rhs: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) @terminator {
-    count_loop_iteration();
-    jump_strict_equality(load(lhs), load(rhs), true_target, false_target, arith_feedback);
-}
-
-handler JumpStrictlyInequalsLoop(
-    arith_feedback: ArithFeedbackIndex,
-    lhs: in Operand,
-    rhs: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) @terminator {
-    count_loop_iteration();
-    jump_strict_equality(load(lhs), load(rhs), false_target, true_target, arith_feedback);
 }
 
 handler Increment(
@@ -2331,27 +2171,6 @@ handler GetInitializedBinding(
     dst: out Operand,
     cache: EnvironmentCoordinate
 ) = get_initialized_binding(value_feedback, dst, cache);
-
-handler DynamicGetInitializedBinding(
-    value_feedback: ValueFeedbackIndex,
-    dst: out Operand,
-    identifier: IdentifierTableIndex,
-    cache: EnvironmentCoordinateCacheIndex
-) {
-    let slow = || @cold {
-        call_slow_path(dynamic_get_initialized_binding);
-    };
-
-    guard let [hops, binding_index] = load_cached_environment_coordinate(cache) else slow;
-    guard let environment = walk_cached_environment_chain(
-        exec_ctx.lexical_environment,
-        hops
-    ) else slow;
-    let value = environment.binding_values[binding_index];
-    record_value_feedback(value_feedback, value);
-    store(dst, value);
-    dispatch_next;
-}
 
 handler InitializeLexicalBinding(
     cache: EnvironmentCoordinate,
@@ -2691,20 +2510,18 @@ handler Throw(
 
 handler Debugger() @cold = call_slow_path(debugger);
 
+# Suspension ends the current block. The following instruction starts a new block on resumption.
 handler Await(
-    continuation_label: BytecodeOffset,
     argument: Operand
-) @terminator @cold = call_slow_path(await);
+) @terminator @fallthrough @cold = call_slow_path(await);
 
 handler Yield(
-    continuation_label: BytecodeOffset,
     value: Operand
-) @terminator @cold = call_slow_path(yield);
+) @terminator @fallthrough @cold = call_slow_path(yield);
 
 handler YieldIteratorResult(
-    continuation_label: BytecodeOffset,
     value: Operand
-) @terminator @cold = call_slow_path(yield_iterator_result);
+) @terminator @fallthrough @cold = call_slow_path(yield_iterator_result);
 
 handler ToString(
     dst: out Operand,
@@ -3371,8 +3188,22 @@ handler GetById(
         dispatch_next;
     };
 
+    # As in cached_property_slot(), a missing property needs the prototype chain and the receiver's
+    # class to agree. Leave null prototypes to the runtime.
+    let missing_property = |entry: PropertyLookupCache, shape: Shape| @cold {
+        guard entry.shape_dictionary_generation == shape.dictionary_generation else try_cache;
+        let validity = entry.prototype_chain_validity;
+        guard validity != 0 else try_cache;
+        guard validity.valid != 0 else try_cache;
+        let cacheable: u64 = call_helper(asm_can_cache_property_absence, load(base));
+        guard cacheable != 0 else try_cache;
+        let missing: Value = Value<Undefined>;
+        store(dst, missing);
+        record_cache_value_feedback(cache, missing);
+        dispatch_next;
+    };
+
     # The other entries of a polymorphic cache (the first one did not match).
-    # Leave missing properties to the runtime's probe.
     let try_polymorphic_entries = |object: Object, shape: Shape| {
         let polymorphic_executable = exec_ctx.executable;
         let tagged_cache: u64 = alias(polymorphic_executable.property_lookup_caches[load(cache)]);
@@ -3393,7 +3224,7 @@ handler GetById(
     };
 
     let use_polymorphic_entry = |object: Object, entry: PropertyLookupCache, shape: Shape| {
-        guard entry.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else try_cache;
+        guard entry.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else missing_property(entry, shape);
         guard entry.shape_dictionary_generation == shape.dictionary_generation else try_cache;
         let entry_prototype = entry.prototype;
         guard entry_prototype == 0 else @cold {
@@ -3428,7 +3259,7 @@ handler GetById(
     let shape = object.shape;
     guard let property_cache = load_property_lookup_cache(cache) else slow;
     guard property_cache.shape == shape else try_polymorphic_entries(object, shape);
-    guard property_cache.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else try_cache;
+    guard property_cache.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else missing_property(property_cache, shape);
     let load_cached_value = |holder: Object, object: Object, property_cache: PropertyLookupCache, shape: Shape| {
         guard property_cache.shape_dictionary_generation == shape.dictionary_generation else try_cache;
         let value = holder.named_properties[property_cache.property_offset];
@@ -3501,14 +3332,26 @@ handler PutById(
         dispatch_next;
     };
 
-    guard let Value<Object>(object) = load(base) else try_cache;
+    guard let Value<Object>(object) = load(base) else slow;
     let shape = object.shape;
-    guard let property_cache = load_property_lookup_cache(cache) else try_cache;
+    guard let property_cache = load_property_lookup_cache(cache) else slow;
     guard property_cache.shape == shape else try_cache;
-    guard property_cache.prototype == 0 else try_cache;
+    # A cached write to an inherited property needs to call the setter, which only the slow path does.
+    guard property_cache.prototype == 0 else slow;
     guard property_cache.shape_dictionary_generation == shape.dictionary_generation else try_cache;
+    let add_property = |property_cache: PropertyLookupCache| @cold {
+        guard property_cache.entry_type == PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_ADD_OWN_PROPERTY else try_cache;
+        # The helper installs the new shape and grows storage if necessary. Neither can collect garbage.
+        let entry: u64 = alias(property_cache);
+        let added: u64 = call_helper_with_two_arguments(asm_try_add_own_property, load(base), entry);
+        guard added != 0 else try_cache;
+        let slot: PropertyStorage = alias(added);
+        slot[0] = load(src);
+        dispatch_next;
+    };
+
     # NB: Addition entries have no slot at their offset.
-    guard property_cache.writes_data_property != 0 else try_cache;
+    guard property_cache.writes_data_property != 0 else add_property(property_cache);
     guard object.named_properties[property_cache.property_offset] is not Value<Accessor> else try_cache;
     object.named_properties[property_cache.property_offset] = load(src);
     dispatch_next;
@@ -4517,7 +4360,7 @@ handler SuperCallWithArgumentArray(
     dst: out Operand,
     super_constructor: Operand,
     arguments: Operand
-) @cold = call_slow_path(super_call_with_argument_array);
+) @cold = call_slow_path(super_call_with_spread_arguments);
 
 handler SuperCall(
     call_feedback: CallFeedbackIndex,
@@ -4712,12 +4555,6 @@ handler AsyncDisposeResourcesStep(
     await_completion_type: Operand,
     await_completion_value: Operand
 ) @cold = call_slow_path(async_dispose_resources_step);
-
-handler GetCompletionFields(
-    type_dst: out Operand,
-    value_dst: out Operand,
-    completion: Operand
-) @cold = call_slow_path(get_completion_fields);
 
 handler GetTemplateObject(
     dst: out Operand,

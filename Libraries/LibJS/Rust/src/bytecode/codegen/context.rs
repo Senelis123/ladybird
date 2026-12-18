@@ -14,8 +14,6 @@ use std::sync::Arc;
 use crate::ast::FunctionKind;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
-use crate::bytecode::constant::AbstractOperationKind;
-use crate::bytecode::constant::WellKnownSymbolKind;
 use crate::bytecode::executable_data::ConstantValue;
 use crate::bytecode::executable_data::EnvironmentLayout;
 use crate::bytecode::executable_data::ExecutableCacheCounts;
@@ -52,7 +50,7 @@ pub struct CodegenContext {
     pub(super) environment_coordinate_scope_stack: Vec<EnvironmentCoordinateScope>,
     pub(super) annexb_function_names: Vec<Name>,
 
-    /// The memo of what `binding_location_for_identifier()` found, by identifier, while `environment_generation` stays.
+    /// Caches `known_binding_location()` by identifier, with the `environment_generation` it is valid for.
     pub(super) binding_locations: Vec<(u32, Option<BindingLocation>)>,
     /// What moves on whenever an environment or a binding of one comes or goes.
     pub(super) environment_generation: u32,
@@ -203,43 +201,11 @@ impl<'t> Generator<'t> {
 
     // --- Constant pool ---
 
-    #[inline(always)]
-    pub(super) fn add_constant_number(&mut self, value: f64) -> Operand {
-        self.context.constants.add_number(value)
-    }
-
-    #[inline(always)]
-    pub(super) fn add_constant_i32(&mut self, value: i32) -> Operand {
-        self.add_constant_number(f64::from(value))
-    }
-
-    #[inline(always)]
-    pub(super) fn add_constant_null(&mut self) -> Operand {
-        self.context.constants.add_null()
-    }
-
-    #[inline(always)]
-    pub(super) fn add_constant_undefined(&mut self) -> Operand {
-        self.context.constants.add_undefined()
-    }
-
-    /// A constant of the string `text`.
+    /// Adds a string constant.
     #[inline(always)]
     pub(super) fn add_constant_string_view(&mut self, text: Utf16View<'_>) -> Operand {
         let context = &mut *self.context;
         context.constants.add_string_view(text, &mut context.names)
-    }
-
-    pub(super) fn add_constant_bigint(&mut self, value: String) -> Operand {
-        self.context.constants.add_bigint(value)
-    }
-
-    pub(super) fn add_constant_well_known_symbol(&mut self, symbol: WellKnownSymbolKind) -> Operand {
-        self.context.constants.add_well_known_symbol(symbol)
-    }
-
-    pub(super) fn add_constant_abstract_operation(&mut self, operation: AbstractOperationKind) -> Operand {
-        self.context.constants.add_abstract_operation(operation)
     }
 
     // --- Table interning ---

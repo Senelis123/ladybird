@@ -187,10 +187,11 @@ impl RetainedState {
     ) -> Result<ComputedInitialStyle, Box<font_resolution::FontRequest>> {
         let subject = DriveSubject {
             target: computed::ComputedStyleTarget::new(root, u8::MAX),
+            font_language: bridge::GenericFontLanguage::Default,
             parent: None,
             facts: 0,
         };
-        let store = WinnerStore::new(Vec::new());
+        let store = WinnerStore::new(self, Vec::new());
         let inputs = self.document_style_computation_inputs;
         let mut suspended_font = None;
         // The initial values compute from nothing: from the default groups, which hold no values.
@@ -264,10 +265,11 @@ impl RetainedState {
         use crate::css::table_group_builder::group_index;
         let subject = DriveSubject {
             target: computed::ComputedStyleTarget::new(root, u8::MAX),
+            font_language: bridge::GenericFontLanguage::Default,
             parent: None,
             facts: 0,
         };
-        let store = WinnerStore::new(Vec::new());
+        let store = WinnerStore::new(self, Vec::new());
         let inputs = self.document_style_computation_inputs;
         let mut suspended_font = None;
         let held = shared.values();
@@ -662,6 +664,21 @@ impl RetainedState {
         if !native_font.is_empty() {
             groups |= 1 << group_index::FONT;
         }
+        let parent_family = parent_view.as_ref().and_then(|view| {
+            crate::css::computed_value_views::ComputedValuesView::of(view.payloads)
+                .font()
+                .font_family
+                .data()
+        });
+        if cfg!(target_os = "macos")
+            && let Some((parent, _)) = parent
+            && self.projection.facts(node).map(|facts| facts.language())
+                != self.projection.facts(parent).map(|facts| facts.language())
+            && self.generic_font_language(node).for_family(parent_family)
+                != self.generic_font_language(parent).for_family(parent_family)
+        {
+            groups |= 1 << group_index::FONT;
+        }
         // The document element builds every group, its font group against the document's initial
         // font.
         let builds_font = groups & (1 << group_index::FONT) != 0 || parent_view.is_none();
@@ -681,13 +698,8 @@ impl RetainedState {
                 == 0;
         // NB: A font size inherited across a change from `font-family: monospace` to another family,
         //     and a keyword font size in that family, are recascaded, which only a drive does.
-        let parent_font_family_is_monospace = parent_view.as_ref().is_some_and(|view| {
-            crate::css::computed_value_views::ComputedValuesView::of(view.payloads)
-                .font()
-                .font_family
-                .data()
-                .is_some_and(crate::css::style_compute::font_family_is_monospace)
-        });
+        let parent_font_family_is_monospace =
+            parent_family.is_some_and(crate::css::style_compute::font_family_is_monospace);
         let declared_font_value = |property: u16| {
             native_font
                 .iter()
@@ -849,6 +861,7 @@ impl RetainedState {
         let mut container_units = 0;
         let (length, font, author_disables_native_appearance) = if runs_drive {
             let store = WinnerStore::new(
+                self,
                 winners
                     .iter()
                     .zip(&substituted)
@@ -881,7 +894,7 @@ impl RetainedState {
                     )
                     .collect(),
             );
-            container_units = store.container_unit_mask(self);
+            container_units = store.container_unit_mask;
             // https://drafts.csswg.org/css-values-5/#random-caching
             // A random function computes against the base value its random caching key draws
             // once. The keys not drawn yet are drawn between passes, and the element waits.
@@ -892,6 +905,7 @@ impl RetainedState {
             }
             let subject = DriveSubject {
                 target: computed::ComputedStyleTarget::of_pseudo_element(node, target_pseudo_element),
+                font_language: self.generic_font_language(node),
                 parent: parent.map(|(parent, _)| parent),
                 facts,
             };
@@ -1732,6 +1746,10 @@ impl RetainedState {
             let reads_subject = super::custom_property_cascade::value_reads_substitution_subject(written.data())
                 || super::custom_property_cascade::value_reads_inherited_values(written.data());
             let substitution = super::custom_property_cascade::substitution_reads(written.data());
+            // NB: The tree-counting functions an `ident()` or a `random-item()` key reads are gone from what it
+            //     substitutes to.
+            let computes_element_numbers =
+                super::custom_property_cascade::value_computes_element_numbers(written.data());
             let mut custom_properties = Vec::new();
             let unnamed_custom_properties = !super::custom_property_cascade::append_named_custom_property_reads(
                 written.data(),
@@ -1764,7 +1782,7 @@ impl RetainedState {
                         element: reads_subject,
                         parent_reset_value,
                         css_wide_keyword: Some(operator),
-                        sibling_position: false,
+                        sibling_position: computes_element_numbers,
                         root_font: RootFontReads::None,
                         font_metrics: false,
                         environment: StyleEnvironment::default(),
@@ -1790,7 +1808,8 @@ impl RetainedState {
                 .optional_data()
                 .map(crate::css::style_compute::try_external_value_dependencies);
             let element_dependent = reads_subject || substituted_dependencies.is_none_or(depends_on_element);
-            let sibling_position = substituted_dependencies.is_none_or(reads_sibling_position);
+            let sibling_position =
+                computes_element_numbers || substituted_dependencies.is_none_or(reads_sibling_position);
             let root_font = reads_root_font(value.optional_data(), substituted_dependencies.flatten());
             let font_metrics = reads_font_metrics(value.optional_data(), substituted_dependencies.flatten());
             let environment = environment_reads(value.optional_data(), substituted_dependencies.flatten());
@@ -1900,6 +1919,7 @@ impl RetainedState {
         let request = engine_sample::font_resolution_request(
             |property| values.get(property),
             inputs,
+            self.generic_font_language(node),
             || self.font_feature_values_scope(node),
         );
         let Some(resolved) = self.resolved_font(request) else {
@@ -2890,6 +2910,7 @@ fn logical_counterpart(property: u16, writing_mode: u8, direction: u8) -> Option
 pub(in crate::css::style) struct DriveSubject {
     /// What is being driven, element or pseudo-element.
     pub(in crate::css::style) target: computed::ComputedStyleTarget,
+    pub(in crate::css::style) font_language: bridge::GenericFontLanguage,
     /// The flat-tree parent the element inherits from; the document element has none and
     /// inherits from the initial values.
     pub(in crate::css::style) parent: Option<StyleNodeID>,

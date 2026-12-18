@@ -88,7 +88,7 @@ public:
     Optional<Painting::HitTestResult> hit_test(double x, double y);
     void hit_test(double x, double y, void* context, WebDriver::JSONNodeSteps);
     void take_context_menu_request(void* context, WebDriver::JSONNodeSteps);
-    bool select_word_for_dictionary_lookup(double x, double y);
+    Optional<Utf16String> dictionary_lookup_at(double x, double y);
     void copy_context_menu_image();
     void toggle_media_context_menu_picture_in_picture();
     void set_media_context_menu_playback_rate(double);
@@ -337,6 +337,7 @@ public:
     GC::Ref<WebIDL::Promise> load_test_extension(Utf16String const& name);
     GC::Ref<WebIDL::Promise> answer_next_extension_permission_prompt(Utf16String const& id, Utf16String const& answer);
     GC::Ref<WebIDL::Promise> unload_extension(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> set_extension_private_browsing_allowed(Utf16String const& id, bool allowed);
     GC::Ref<WebIDL::Promise> forget_extension_and_load_again(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_uninstall_url(Utf16String const& id);
     GC::Ref<WebIDL::Promise> restart_extension_as_at_browser_start(Utf16String const& id);
@@ -417,10 +418,6 @@ public:
     void set_preferred_color_scheme(Utf16String const& color_scheme);
     void set_page_focus(bool has_focus);
     void set_system_visibility_state(Utf16String const& state);
-    void set_hidden_document_timer_wake_up_interval(double milliseconds);
-    void set_hidden_document_intensive_timer_throttling(double wake_up_interval, double grace_period_once_loaded, double grace_period_while_loading);
-    size_t active_timer_count(HTML::Window&);
-    Vector<i32> active_timer_ids(HTML::Window&);
     WebIDL::UnsignedLongLong task_queue_length();
     GC::Ptr<DOM::Node> active_favicon();
     Utf16String canvas_color_scheme();

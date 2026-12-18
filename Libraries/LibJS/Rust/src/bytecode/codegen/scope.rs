@@ -779,20 +779,26 @@ impl Generator<'_> {
         }
     }
 
-    /// Creates the environment of a scope.
-    pub(super) fn enter_scope_environment(&mut self, bindings: ScopeBindings, is_catch: bool) -> ScopeEnvironment {
+    /// Creates an empty environment and makes it the running one.
+    fn open_scope_environment(&mut self, is_catch: bool) -> ScopeEnvironment {
         self.note_creates_environment();
         let parent = self.current_lexical_environment();
         let held = self.hold_registers();
         let register = self.held_register();
         self.create_lexical_environment(register, is_catch);
         self.context.scope.scope_environment_depth += 1;
+        ScopeEnvironment { register, parent, held }
+    }
+
+    /// Creates the environment of a scope.
+    pub(super) fn enter_scope_environment(&mut self, bindings: ScopeBindings, is_catch: bool) -> ScopeEnvironment {
+        let environment = self.open_scope_environment(is_catch);
         self.for_each_scope_binding(bindings, |generator, binding| {
             if binding.is_captured {
                 generator.create_lexical_variable(binding);
             }
         });
-        ScopeEnvironment { register, parent, held }
+        environment
     }
 
     pub(super) fn leave_scope_environment(&mut self, environment: ScopeEnvironment) {
@@ -811,7 +817,7 @@ impl Generator<'_> {
         let parent = self.current_lexical_environment();
         let register = self.held_register();
         self.put(op::EnterObjectEnvironment { dst: register, object });
-        self.push_dynamic_lexical_environment(register);
+        self.push_object_environment(register);
         let scope = &mut self.context.scope;
         scope.scope_environment_depth += 1;
         scope.with_depth += 1;
@@ -1427,7 +1433,7 @@ impl Generator<'_> {
                 let identifier = self.intern_identifier(name);
                 !self.has_direct_eval()
                     && !self.tree.script.is_global_name_used_in_with(name)
-                    && self.binding_location_for_identifier(identifier).is_none()
+                    && !self.knows_binding_of_identifier(identifier)
             }
         };
         self.context.scope.add_binding(Binding {
@@ -1648,20 +1654,15 @@ impl Generator<'_> {
 
     /// The function expression at `row`, which sees `name` as a binding of its own, in an environment only it sees.
     pub(super) fn value_of_named_function_at_row(&mut self, row: u32, name: Name) {
-        self.note_creates_environment();
         let first_temporary = self.next_temporary();
         let dst = self.temporary();
-        let parent = self.current_lexical_environment();
-        let held = self.hold_registers();
-        let register = self.held_register();
-        self.create_lexical_environment(register, false);
-        self.context.scope.scope_environment_depth += 1;
+        let environment = self.open_scope_environment(false);
         let identifier = self.intern_identifier(name);
         self.create_lexical_binding(identifier, LexicalBindingKind::Immutable);
         let shared_function_data_index = self.register_nested_function(row, None);
         self.put_new_function(dst, shared_function_data_index, None);
         emit_initialize_lexical_binding(self, identifier, dst);
-        self.leave_scope_environment(ScopeEnvironment { register, parent, held });
+        self.leave_scope_environment(environment);
         self.push_value(dst, first_temporary);
     }
 
@@ -1798,14 +1799,8 @@ impl Generator<'_> {
 
     /// The scope of a class starts, whose name is a binding of its own that everything in the class sees.
     pub(super) fn begin_class_scope(&mut self, name: Name) -> ScopeEnvironment {
-        self.note_creates_environment();
-        let parent = self.current_lexical_environment();
-        let held = self.hold_registers();
-        let register = self.held_register();
-        self.create_lexical_environment(register, false);
-        let scope = &mut self.context.scope;
-        scope.scope_environment_depth += 1;
-        scope.block_begin();
+        let environment = self.open_scope_environment(false);
+        self.context.scope.block_begin();
         let binding = ScopeBinding {
             name,
             kind: BindingKind::Const,
@@ -1815,7 +1810,6 @@ impl Generator<'_> {
         let scope = &mut self.context.scope;
         let shadowed = scope.binding_of(name);
         scope.add_scope_binding(binding, shadowed);
-        let environment = ScopeEnvironment { register, parent, held };
         self.push_control(Control::Block {
             environment: Some(environment),
         });
@@ -1866,6 +1860,15 @@ impl Generator<'_> {
             + SliceBlock::room_for::<ak::Utf16FlyString>(variable_name_count)
             + SliceBlock::room_for::<LocalVariableMetadata>(scope.locals.len());
         let (assembled, mut block) = self.finish_stream(other_tables_size);
+        let flags = self.context.scope.flags;
+        // A default derived constructor returns the object from super() directly.
+        // Another can fall off the end with undefined, in which case [[Construct]]
+        // returns the same object if the constructor has bound this.
+        let returns_object_from_super = flags & function_flag::DERIVED_CONSTRUCTOR != 0
+            && (flags & function_flag::DEFAULT_CONSTRUCTOR != 0
+                || (!self.tracks_completion()
+                    && assembled.exception_handlers.is_empty()
+                    && binds_this_before_falling_through(&assembled.bytecode)));
         // SAFETY: The slices and the block end up in an ExecutableData, which drops the slices first.
         let mut link_block = unsafe {
             SliceBlock::builder(
@@ -1940,6 +1943,7 @@ impl Generator<'_> {
             number_of_arguments: assembled.number_of_arguments,
             is_strict: self.strict,
             rest_parameter_is_only_forwarded: assembled.rest_parameter_is_only_forwarded,
+            returns_object_from_super,
             cache_counts: self.cache_counts,
             identifier_table,
             variable_names,
@@ -1993,6 +1997,27 @@ impl Generator<'_> {
             },
         }
     }
+}
+
+/// Without exception handlers, a binding in the first basic block must
+/// run on every normal path. An explicit return anywhere in the function
+/// still needs the derived constructor's return value checks.
+fn binds_this_before_falling_through(bytecode: &[u8]) -> bool {
+    use crate::bytecode::instruction::{OpCode, instruction_is_terminator_from_opcode, instruction_length_from_bytes};
+
+    let mut at = 0;
+    let mut binds_this = false;
+    while at < bytecode.len() {
+        let opcode = bytecode[at];
+        if opcode == OpCode::Return as u8 || (!binds_this && instruction_is_terminator_from_opcode(opcode)) {
+            return false;
+        }
+        if opcode == OpCode::BindThisFromSuperCall as u8 {
+            binds_this = true;
+        }
+        at += instruction_length_from_bytes(opcode, bytecode, at).expect("a valid instruction");
+    }
+    binds_this
 }
 
 /// Reads the part of a summary that says what the scopes in the code bind, which starts at `at` of `summary`, which is at

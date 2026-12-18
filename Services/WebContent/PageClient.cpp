@@ -276,7 +276,7 @@ void PageClient::set_has_focus(bool has_focus)
     // document the page hosts records again, which records the output that read the focus state again.
     for (auto const& navigable : page().hosted_navigables()) {
         if (!has_focus)
-            navigable->event_handler().release_held_scroll_key();
+            navigable->release_held_scroll_key();
         auto document = navigable->active_document();
         if (!document)
             continue;
@@ -1076,6 +1076,24 @@ void PageClient::report_preferred_size_if_changed()
     client().async_did_change_preferred_size(m_id, size);
 }
 
+// The browser shows the popup of an extension once it has something to show. Many popups stay blank, or transparent,
+// until the background page of their extension answers them, which may be long after they loaded.
+void PageClient::report_first_paints()
+{
+    if (m_has_reported_first_contentful_paint || !page().is_extension_popup() || !page().has_local_traversable())
+        return;
+    auto document = page().local_traversable()->active_document();
+    if (!document)
+        return;
+    if (document->has_reported_first_contentful_paint()) {
+        m_has_reported_first_contentful_paint = true;
+        client().async_did_first_paint(m_id, document->id(), true);
+    } else if (!m_has_reported_first_paint && document->has_reported_first_paint()) {
+        m_has_reported_first_paint = true;
+        client().async_did_first_paint(m_id, document->id(), false);
+    }
+}
+
 bool PageClient::has_rendering_opportunity() const
 {
     return m_rendering_opportunity_granted || m_rendering_opportunity_for_current_update;
@@ -1085,6 +1103,7 @@ void PageClient::did_finish_rendering_update()
 {
     m_rendering_opportunity_for_current_update = false;
     report_preferred_size_if_changed();
+    report_first_paints();
     if (m_rendering_opportunity_granted) {
         deliver_granted_rendering_opportunity();
         return;
@@ -1239,6 +1258,8 @@ void PageClient::page_did_middle_click_link(Web::HTML::PreparedNavigationDescrip
 void PageClient::page_did_change_active_document_in_top_level_browsing_context(Web::DOM::Document& document)
 {
     clear_pending_dom_mutations();
+    m_has_reported_first_paint = false;
+    m_has_reported_first_contentful_paint = false;
 
     if (m_web_ui && &m_web_ui->document() != &document)
         m_web_ui.clear();
@@ -1263,12 +1284,14 @@ void PageClient::page_did_finish_loading(Web::HTML::CrossProcessId navigable_id,
 {
     // The UI announces the load from the accessibility tree it holds, so send it the changes still waiting first: They
     // arrive ahead of the load finishing.
-    if (m_accessibility_update_timer && m_accessibility_update_timer->is_active() && page().accessibility_interested()) {
+    auto update_is_waiting = (m_accessibility_update_timer && m_accessibility_update_timer->is_active()) || m_accessibility_publish_is_queued;
+    if (update_is_waiting && page().accessibility_interested()) {
         m_accessibility_update_timer->stop();
+        m_accessibility_publish_is_queued = false;
         publish_accessibility_tree(false);
     }
     client().async_did_finish_loading(m_id, navigable_id, document_id);
-    // NB: A popup that is not shown yet has no rendering updates, and the browser needs its size to show it.
+    // The browser may hear that a popup has loaded before the popup renders, and needs its size to show it.
     report_preferred_size_if_changed();
 }
 
@@ -1310,9 +1333,17 @@ void PageClient::schedule_accessibility_tree_update(AccessibilityUpdateDelay del
 
     if (!m_accessibility_update_timer) {
         m_accessibility_update_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(200), [this] {
-            if (m_is_closed || !page().accessibility_interested())
+            if (m_is_closed || !page().accessibility_interested() || m_accessibility_publish_is_queued)
                 return;
-            publish_accessibility_tree(false);
+
+            // The clock lanes only record frames beside a task, so the tree is built in one: the page keeps painting
+            // where the compositor scrolls to while a large tree is built.
+            m_accessibility_publish_is_queued = true;
+            Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, Web::HTML::main_thread_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& self) {
+                if (!exchange(self->m_accessibility_publish_is_queued, false) || self->m_is_closed || !self->page().accessibility_interested())
+                    return;
+                self->publish_accessibility_tree(false);
+            }));
         });
     }
 

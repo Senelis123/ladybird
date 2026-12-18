@@ -21,6 +21,7 @@ pub mod ffi;
 #[cfg(test)]
 mod ffi_test_stubs;
 pub mod history;
+mod identity;
 pub mod installed;
 pub mod management;
 pub mod manifest;
@@ -36,6 +37,7 @@ pub mod resource_path;
 pub mod response_filters;
 pub mod scripting;
 pub mod sessions;
+pub mod sidebar;
 mod signature;
 pub mod storage;
 pub mod tabs;
