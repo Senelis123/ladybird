@@ -149,6 +149,7 @@ public:
     ErrorOr<void, String> reload_extension(StringView id);
     // The directory of the extension with the name that tests load, if this browser runs tests.
     virtual Optional<ByteString> test_extension_directory(StringView) const { return {}; }
+    virtual Vector<ByteString> native_messaging_host_directories() const;
     // Loads the extension in the directory as a new one, see ExtensionRegistry::load_with_new_id_for_testing().
     ErrorOr<NonnullRefPtr<Extension>, String> load_extension_with_new_id_for_testing(StringView directory);
     // Loads the extension with the ID again as it loads when the browser starts, but starts its background page only
@@ -419,6 +420,7 @@ public:
     // Counts the Compositor processes that were launched, so that a client can tell which one it is connected to.
     u64 compositor_generation() const { return m_compositor_generation; }
     size_t compositor_restart_count() const { return m_compositor_restart_count; }
+    void set_compositor_stable_uptime_for_testing(AK::Duration uptime) { m_compositor_stable_uptime = uptime; }
     void register_compositor_context(WebContentClient&, Web::CompositorContextId, Optional<Web::PageId> page_id);
     ErrorOr<void> try_register_compositor_context(WebContentClient&, Web::CompositorContextId, Optional<Web::PageId> page_id);
     void update_compositor_viewport(Web::CompositorContextId, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress = Compositing::WindowResizingInProgress::No);
@@ -578,7 +580,7 @@ public:
     using CompositorGpuDeviceCallback = Function<void(CompositorGpuDevice const&)>;
     void when_compositor_gpu_device_is_known(CompositorGpuDeviceCallback);
 
-    // Calls back once the features are decided from this launch's probe rather than from cached facts.
+    // Wait for this launch's probe only until the startup deadline, then use the facts available.
     void when_platform_features_are_current(Function<void()>);
     PlatformFeatures::ProcessFeatures platform_features_for(FeatureProcess) const;
     // Whether GPU painting is in the features the Compositor was last launched with. Until the Compositor first launches,
@@ -630,6 +632,8 @@ protected:
     bool keeps_spare_web_content_process() const;
 
 private:
+    friend struct SystemProbeTestAccess;
+
     ErrorOr<void> create_profile(Optional<StringView> profile_name, Optional<StringView> profile_path, bool temporary_profile);
     void create_mach_port_server(ByteString const& profile_identity);
     void update_website_color_scheme();
@@ -645,6 +649,7 @@ private:
     CompositorLaunch prepare_platform_features();
     JsonArray platform_features_json(Optional<FeatureProcess>) const;
     void system_facts_arrived(SystemFacts const&);
+    void run_platform_feature_callbacks();
     void reevaluate_platform_features();
     ErrorOr<void> launch_compositor_process();
     void bring_up_compositor_process();
@@ -919,6 +924,8 @@ private:
     Optional<CompositorGpuDevice> m_compositor_gpu_device;
     Vector<CompositorGpuDeviceCallback> m_callbacks_awaiting_compositor_gpu_device;
     size_t m_compositor_restart_count { 0 };
+    MonotonicTime m_compositor_launch_time { MonotonicTime::now() };
+    AK::Duration m_compositor_stable_uptime { AK::Duration::from_seconds(60) };
     // Set when the Browser ends a Compositor to relaunch it with other features, which does not count as a crash.
     bool m_compositor_relaunch_is_planned { false };
     RefPtr<Core::Timer> m_compositor_relaunch_timer;
@@ -931,6 +938,7 @@ private:
     SystemFacts m_system_facts;
     Optional<PlatformFeatureDecisions> m_platform_feature_decisions;
     OwnPtr<SystemProbeClient> m_system_probe;
+    RefPtr<Core::Timer> m_platform_features_startup_timer;
     Vector<Function<void()>> m_callbacks_awaiting_current_platform_features;
 
     enum class CompositorRecoveryState {

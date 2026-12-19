@@ -53,7 +53,6 @@ void style_engine_record_container_query_input(DocumentHost const*, StyleNodeID 
 void style_engine_record_derived_element_style_input(DocumentHost const*, StyleNodeID node, u8 reaction, u8 inherited_style_groups);
 void style_engine_record_font_input_changes(DocumentHost const*, ReadonlySpan<u32> family_name_lengths, ReadonlySpan<u16> family_name_units, ReadonlySpan<u64> font_lists);
 void style_engine_fill_loaded_font_faces(DocumentHost const*, ReadonlySpan<u64> fills);
-void style_engine_consume_element_style_input(DocumentHost const*, StyleNodeID node);
 void style_engine_set_element_replaced_content_input(DocumentHost const*, StyleNodeID node, u8 kind, u8 present, u32 const* values);
 void style_engine_record_transition_baseline(DocumentHost const*, StyleNodeID node, u8 pseudo_kind, void const* style_record);
 void style_engine_record_empty_transition_baselines(DocumentHost const*, ReadonlySpan<u64> targets);
@@ -75,10 +74,6 @@ bool style_engine_pending_transaction_may_affect_layout_geometry(DocumentHost co
 void style_engine_defer_pending_transaction_for_geometry_read(DocumentHost const*, BegunRead const*);
 bool style_engine_begin_deferred_geometry_transaction_flush(DocumentHost const*, BegunRead const*);
 bool style_engine_has_deferred_geometry_transaction(DocumentHost const*, BegunRead const*);
-bool style_engine_begin_style_trace(DocumentHost const*, BegunRead const*);
-bool style_engine_end_style_trace(DocumentHost const*, BegunRead const*);
-u32 style_engine_style_trace_size(DocumentHost const*, BegunRead const*, StyleNodeID root);
-u64 style_engine_style_trace_entry(DocumentHost const*, BegunRead const*, StyleNodeID root, u32 index);
 }
 
 }

@@ -55,11 +55,14 @@ pub use super::collection::CollectionFilter;
 pub use super::collection::CollectionNames;
 pub use super::collection::CollectionScope;
 use super::collection::cached_collection;
+pub use super::collection::{ChildCollection, CollectionRecipe};
+pub use super::collection::{elements_by_name_recipe, elements_by_tag_name_ns_recipe};
 pub use super::dispatch::EVENT_TYPES_CONSIDERED_FOR_EVENT_TIMING;
 pub use super::dispatch::PlatformInputEvent;
 pub use super::dispatch::PlatformKeyboardEvent;
 pub use super::dispatch::UserInputEventType;
 use super::dispatch::event_composed_path as dispatch_event_composed_path;
+use super::dispatch::retarget;
 use super::dispatch::retarget_node;
 use super::document as document_steps;
 pub use super::document::CreateElementError;
@@ -68,6 +71,7 @@ use super::element;
 pub use super::element::CustomElementState;
 use super::element_factory::create_element_in_html_namespace;
 pub use super::event::EventCell;
+use super::event::EventCore;
 use super::event::EventRef;
 use super::event_handlers::erase_all_event_listeners_and_handlers;
 use super::event_listeners::callback_object_identity;
@@ -104,6 +108,8 @@ use super::node_interface::text_content as node_interface_text_content;
 pub use super::node_mixins::NodeOrString;
 pub use super::node_mixins::NodeOrStringKind;
 pub use super::node_mixins::NodesOrStringsMethod;
+use super::node_mixins::insert_adjacent as node_mixins_insert_adjacent;
+use super::node_mixins::insert_adjacent_text as node_mixins_insert_adjacent_text;
 use super::node_mixins::insert_nodes_or_strings as node_mixins_insert_nodes_or_strings;
 use super::node_objects::create_attr;
 use super::node_objects::create_cdata_section as node_objects_create_cdata_section;
@@ -140,7 +146,6 @@ pub use super::range::BoundaryPointBesideNode;
 pub use super::range::RangeCell;
 pub use super::range::RangeComparison;
 pub use super::range::RangeException;
-pub use super::range::RangeInterface;
 pub use super::range::RelativeBoundaryPointPosition;
 pub use super::range::SetBoundaryPoints;
 pub use super::range::range_collapse;
@@ -208,6 +213,7 @@ use crate::html::custom_element_registry::RawCustomElementDefinition;
 use crate::html::custom_element_registry::RawCustomElementRegistry;
 use crate::html::dialog;
 pub use crate::html::dialog::DialogException;
+use crate::html::focus as html_focus;
 use crate::html::form;
 pub use crate::html::form::RequestSubmitError;
 pub use crate::html::form_associated_custom_element::{FormValue, set_face_state, set_face_submission_value};
@@ -240,6 +246,7 @@ use crate::html::label;
 use crate::html::legend;
 use crate::html::marquee;
 pub use crate::html::media::MediaException;
+use crate::html::named_properties;
 use crate::html::option;
 pub use crate::html::option::OptionMember;
 use crate::html::options_collection;
@@ -270,259 +277,76 @@ use crate::html::title;
 use crate::stage::MainThread;
 pub use crate::stage::OnMainThread;
 use crate::svg::reflected_objects;
+pub use crate::svg::reflected_objects::KeptObject;
 pub use crate::svg::reflected_objects::SynchronizeSteps as SvgSynchronizeSteps;
 
-/// The booleans of an event that its cancelBubble, bubbles, cancelable, returnValue, defaultPrevented and composed
-/// attributes return.
-#[derive(Clone, Copy)]
-pub enum EventBoolean {
-    /// https://dom.spec.whatwg.org/#dom-event-cancelbubble
-    CancelBubble,
-    /// https://dom.spec.whatwg.org/#dom-event-bubbles
-    Bubbles,
-    /// https://dom.spec.whatwg.org/#dom-event-cancelable
-    Cancelable,
-    /// https://dom.spec.whatwg.org/#dom-event-returnvalue
-    ReturnValue,
-    /// https://dom.spec.whatwg.org/#dom-event-defaultprevented
-    DefaultPrevented,
-    /// https://dom.spec.whatwg.org/#dom-event-composed
-    Composed,
-    /// https://dom.spec.whatwg.org/#dom-event-istrusted
-    IsTrusted,
-    /// https://dom.spec.whatwg.org/#dispatch-flag
-    Dispatch,
-}
-
-/// The boolean `which` of `this`, an event.
-#[inline(always)]
-pub fn event_boolean(cx: impl OnMainThread, this: &EventCell, which: EventBoolean) -> bool {
-    let event = event(cx, this);
-    let core = event.core();
-    match which {
-        // The cancelBubble getter steps are to return true if this's stop propagation flag is set; otherwise false.
-        EventBoolean::CancelBubble => core.stop_propagation(),
-        EventBoolean::Bubbles => core.bubbles(),
-        EventBoolean::Cancelable => core.cancelable(),
-        // The returnValue getter steps are to return false if this's canceled flag is set; otherwise true.
-        EventBoolean::ReturnValue => !core.canceled(),
-        // The defaultPrevented getter steps are to return true if this's canceled flag is set; otherwise false.
-        EventBoolean::DefaultPrevented => core.canceled(),
-        EventBoolean::Composed => core.composed(),
-        // The isTrusted attribute must return the value it was initialized to.
-        EventBoolean::IsTrusted => core.is_trusted(),
-        EventBoolean::Dispatch => core.dispatch(),
-    }
-}
-
-/// https://dom.spec.whatwg.org/#dom-event-type
-#[inline(always)]
-pub fn event_type(cx: impl OnMainThread, this: &EventCell) -> Utf16FlyString {
-    let event = event(cx, this);
-    // SAFETY: The event holds a reference to its type, which this takes one of its own of.
-    unsafe { Utf16FlyString::from_raw_borrowed(event.type_raw()) }
-}
-
-/// https://dom.spec.whatwg.org/#dom-event-timestamp
-#[inline(always)]
-pub fn event_time_stamp(cx: impl OnMainThread, this: &EventCell) -> f64 {
-    event(cx, this).time_stamp()
-}
-
-/// The steps of an event that its methods and attribute setters run.
-#[derive(Clone, Copy)]
-pub enum EventSteps {
-    /// https://dom.spec.whatwg.org/#dom-event-stoppropagation
-    StopPropagation,
-    /// https://dom.spec.whatwg.org/#dom-event-stopimmediatepropagation
-    StopImmediatePropagation,
-    /// https://dom.spec.whatwg.org/#dom-event-preventdefault
-    PreventDefault,
-    /// https://dom.spec.whatwg.org/#dom-event-cancelbubble
-    SetCancelBubble(bool),
-    /// https://dom.spec.whatwg.org/#dom-event-returnvalue
-    SetReturnValue(bool),
-}
-
-/// Runs the steps `which` of `this`, an event.
-#[inline(always)]
-pub fn run_event_steps(cx: impl OnMainThread, this: &EventCell, which: EventSteps) {
-    let event = event(cx, this);
-    let core = event.core();
-    match which {
-        // The stopPropagation() method steps are to set this's stop propagation flag.
-        EventSteps::StopPropagation => core.set_stop_propagation(),
-        // The stopImmediatePropagation() method steps are to set this's stop propagation flag and this's stop immediate
-        // propagation flag.
-        EventSteps::StopImmediatePropagation => {
-            core.set_stop_propagation();
-            core.set_stop_immediate_propagation();
-        }
-        // The preventDefault() method steps are to set the canceled flag with this.
-        EventSteps::PreventDefault => core.set_the_canceled_flag(),
-        // The cancelBubble setter steps are to set this's stop propagation flag if the given value is true; otherwise
-        // do nothing.
-        EventSteps::SetCancelBubble(value) => {
-            if value {
-                core.set_stop_propagation();
-            }
-        }
-        // The returnValue setter steps are to set the canceled flag with this if the given value is false; otherwise do
-        // nothing.
-        EventSteps::SetReturnValue(value) => {
-            if !value {
-                core.set_the_canceled_flag();
-            }
-        }
-    }
-}
-
-/// A flag or attribute of an event that the bindings set, see set_event_state().
-#[derive(Clone, Copy)]
-pub enum EventState {
-    /// Initializes the event's isTrusted attribute to the value.
-    /// https://dom.spec.whatwg.org/#dom-event-istrusted
-    IsTrusted(bool),
-    /// Sets or unsets the event's initialized flag.
-    /// https://dom.spec.whatwg.org/#initialized-flag
-    Initialized(bool),
-    /// Sets the event's canceled flag, whatever its cancelable attribute and in passive listener flag.
-    /// https://dom.spec.whatwg.org/#canceled-flag
-    Canceled,
-    /// Makes the event one that is dispatched only to the listeners of one wrapper world.
-    ForOneWorld,
-    /// Sets or unsets the event's in passive listener flag.
-    /// https://dom.spec.whatwg.org/#in-passive-listener-flag
-    InPassiveListener(bool),
-}
-
-/// Sets the state `which` of `this`, an event.
-#[inline(always)]
-pub fn set_event_state(cx: impl OnMainThread, this: &EventCell, which: EventState) {
-    let event = event(cx, this);
-    let core = event.core();
-    match which {
-        EventState::IsTrusted(is_trusted) => core.set_is_trusted(is_trusted),
-        EventState::Initialized(initialized) => core.set_initialized(initialized),
-        EventState::Canceled => core.set_canceled(),
-        EventState::ForOneWorld => core.set_for_one_world(),
-        EventState::InPassiveListener(in_passive_listener) => core.set_in_passive_listener(in_passive_listener),
-    }
-}
-
-/// Sets the target of `this`, an event, to `target`.
 /// https://dom.spec.whatwg.org/#event-target
 #[inline(always)]
-pub fn set_event_target(cx: impl OnMainThread, this: &EventCell, target: Option<&EventTargetCell>) {
-    let event = event(cx, this);
-    let target = target.map(|target| event_target(cx, target));
-    event.core().set_target(target);
+pub fn set_event_target(cx: impl OnMainThread, event: &EventCore, target: Option<&EventTargetCell>) {
+    event.set_target(target.map(|target| event_target(cx, target)));
 }
 
-/// The relatedTarget of `this`, an event, unretargeted.
 /// https://dom.spec.whatwg.org/#event-relatedtarget
 #[inline(always)]
-pub fn event_related_target(cx: impl OnMainThread, this: &EventCell) -> Option<NonNull<EventTargetCell>> {
-    let event = event(cx, this);
-    // SAFETY: The event is live, and keeps its related target alive.
-    let related_target = unsafe { event.core().related_target() }?;
+pub fn event_related_target(_: impl OnMainThread, event: &EventCore) -> Option<NonNull<EventTargetCell>> {
+    // SAFETY: The core is that of a live event, which keeps its related target alive.
+    let related_target = unsafe { event.related_target() }?;
     NonNull::new(related_target.as_ptr().cast_mut())
 }
 
-/// Sets the relatedTarget of `this`, an event, to `related_target`.
 /// https://dom.spec.whatwg.org/#event-relatedtarget
 #[inline(always)]
-pub fn set_event_related_target(cx: impl OnMainThread, this: &EventCell, related_target: Option<&EventTargetCell>) {
-    let event = event(cx, this);
-    let related_target = related_target.map(|target| event_target(cx, target));
-    event.core().set_related_target(related_target);
+pub fn set_event_related_target(cx: impl OnMainThread, event: &EventCore, related_target: Option<&EventTargetCell>) {
+    event.set_related_target(related_target.map(|target| event_target(cx, target)));
 }
 
-/// Why dispatchEvent() threw an "InvalidStateError" DOMException.
-pub enum DispatchEventError {
-    /// The event's dispatch flag is set.
-    BeingDispatched,
-    /// The event's initialized flag is not set.
-    NotInitialized,
-}
-
-/// Steps 1 and 2 of dispatchEvent(), which come before dispatching the event.
-/// https://dom.spec.whatwg.org/#dom-eventtarget-dispatchevent
-#[inline(always)]
-pub fn prepare_to_dispatch_event_for_bindings(
-    cx: impl OnMainThread,
-    event: &EventCell,
-) -> Result<(), DispatchEventError> {
-    let event = self::event(cx, event);
-    let core = event.core();
-
-    // 1. If event's dispatch flag is set, or if its initialized flag is not set, then throw an "InvalidStateError"
-    //    DOMException.
-    if core.dispatch() {
-        return Err(DispatchEventError::BeingDispatched);
-    }
-    if !core.initialized() {
-        return Err(DispatchEventError::NotInitialized);
-    }
-
-    // 2. Initialize event's isTrusted attribute to false.
-    core.set_is_trusted(false);
-    Ok(())
-}
-
-/// Dispatches `event`, which prepare_to_dispatch_event_for_bindings() made not trusted, to `target`, for
-/// dispatchEvent(), and returns false if the event's canceled flag is set, and true otherwise. `is_mouse_event` tells
-/// whether the event is a MouseEvent object.
-/// https://dom.spec.whatwg.org/#concept-event-dispatch
-pub fn dispatch_untrusted_event(
-    cx: impl OnMainThread,
-    event: &EventCell,
-    target: &EventTargetCell,
-    is_mouse_event: impl FnOnce() -> bool,
-) -> bool {
-    let mut main_thread = main_thread(cx);
-    let (event, target) = (self::event(cx, event), event_target(cx, target));
-    super::dispatch::dispatch_untrusted_event(&mut main_thread, event, target, is_mouse_event)
-}
-
-/// https://w3c.github.io/uievents/#dom-uievent-detail
-///
-/// # Safety
-///
-/// The event must be a live UIEvent.
-#[inline(always)]
-pub unsafe fn ui_event_detail(this: &EventCell) -> i32 {
-    // SAFETY: A UIEvent keeps its detail UI_EVENT_DETAIL_OFFSET bytes into its cell, which UIEvent.cpp asserts, and the
-    //         caller passes a live one.
+/// https://dom.spec.whatwg.org/#event-touch-target-list
+pub fn touch_target_list(_: impl OnMainThread, event: &EventCore) -> Vec<Option<NonNull<EventTargetCell>>> {
+    // SAFETY: Nothing sets the list while this reads it, and the core is that of a live event, which keeps its touch
+    //         targets alive.
     unsafe {
-        core::ptr::from_ref(this)
-            .byte_add(crate::dom::event::UI_EVENT_DETAIL_OFFSET)
-            .cast::<i32>()
-            .read()
+        event
+            .touch_target_list()
+            .as_slice()
+            .iter()
+            .map(|touch_target| NonNull::new(EventTargetRef::from_member(touch_target)?.as_ptr().cast_mut()))
+            .collect()
     }
 }
 
-/// https://dom.spec.whatwg.org/#dom-event-eventphase
-#[inline(always)]
-pub fn event_phase(cx: impl OnMainThread, this: &EventCell) -> u16 {
-    let event = event(cx, this);
-    u16::from(event.core().event_phase())
+/// https://dom.spec.whatwg.org/#event-touch-target-list
+pub fn set_touch_target_list(cx: impl OnMainThread, event: &EventCore, touch_targets: &[&EventTargetCell]) {
+    event
+        .touch_target_list()
+        .set(touch_targets.iter().map(|target| Some(event_target(cx, target))));
 }
 
-/// https://dom.spec.whatwg.org/#dom-event-target
+pub fn event_target_of_node(node: &NodeCell) -> &EventTargetCell {
+    // SAFETY: The cell of a node is that of the EventTarget that it is.
+    unsafe { &*core::ptr::from_ref(node).cast() }
+}
+
+/// https://dom.spec.whatwg.org/#concept-event-dispatch
+pub fn dispatch_untrusted_event(cx: impl OnMainThread, event: &EventCell, target: &EventTargetCell) -> bool {
+    let mut main_thread = main_thread(cx);
+    // SAFETY: The reference to the cell is valid for the call, so the event is live.
+    let event = unsafe { EventRef::from_cell(event, &main_thread) };
+    super::dispatch::dispatch_untrusted_event(&mut main_thread, event, event_target(cx, target))
+}
+
+/// https://dom.spec.whatwg.org/#event-target
 #[inline(always)]
-pub fn event_target_attribute(cx: impl OnMainThread, this: &EventCell) -> Option<NonNull<EventTargetCell>> {
-    let event = event(cx, this);
-    // SAFETY: The event is live, and keeps its target alive.
-    let target = unsafe { event.core().target() }?;
+pub fn target_of_event(_: impl OnMainThread, event: &EventCore) -> Option<NonNull<EventTargetCell>> {
+    // SAFETY: The core is that of a live event, which keeps its target alive.
+    let target = unsafe { event.target() }?;
     NonNull::new(target.as_ptr().cast_mut())
 }
 
 /// https://dom.spec.whatwg.org/#dom-event-composedpath
 ///
 /// The event keeps the targets alive until it is dispatched anew, which no step that does not run script does.
-pub fn event_composed_path(cx: impl OnMainThread, this: &EventCell) -> Vec<NonNull<EventTargetCell>> {
-    let composed_path = dispatch_event_composed_path(event(cx, this));
+pub fn event_composed_path(_: impl OnMainThread, event: &EventCore) -> Vec<NonNull<EventTargetCell>> {
+    let composed_path = dispatch_event_composed_path(event);
     composed_path
         .into_iter()
         .filter_map(|target| NonNull::new(target.as_ptr().cast_mut()))
@@ -531,11 +355,22 @@ pub fn event_composed_path(cx: impl OnMainThread, this: &EventCell) -> Vec<NonNu
 
 /// https://dom.spec.whatwg.org/#dom-event-currenttarget
 #[inline(always)]
-pub fn event_current_target(cx: impl OnMainThread, this: &EventCell) -> Option<NonNull<EventTargetCell>> {
-    let event = event(cx, this);
-    // SAFETY: The event is live, and keeps its current target alive.
-    let current_target = unsafe { event.core().current_target() }?;
+pub fn event_current_target(_: impl OnMainThread, event: &EventCore) -> Option<NonNull<EventTargetCell>> {
+    // SAFETY: The core is that of a live event, which keeps its current target alive.
+    let current_target = unsafe { event.current_target() }?;
     NonNull::new(current_target.as_ptr().cast_mut())
+}
+
+/// https://dom.spec.whatwg.org/#retarget
+pub fn retarget_against_current_target(
+    cx: impl OnMainThread,
+    event: &EventCore,
+    target: &EventTargetCell,
+) -> NonNull<EventTargetCell> {
+    // SAFETY: The core is that of a live event, which keeps its current target alive.
+    let current_target = unsafe { event.current_target() };
+    let retargeted = retarget(Some(event_target(cx, target)), current_target).expect("a target is retargeted to one");
+    NonNull::new(retargeted.as_ptr().cast_mut()).expect("a reference to a target is not null")
 }
 
 /// The class of the C++ object that a wrapper wraps, which is NodeClassId::NotANode for one that is no node.
@@ -562,20 +397,6 @@ pub unsafe fn element_of_wrappable_is_custom(wrappable: NonNull<c_void>) -> bool
     // SAFETY: Guaranteed by the caller.
     let element = unsafe { prefix_of::<ElementPrefix, _>(wrappable.as_ptr()) };
     element.custom_element_state.get() == CUSTOM_ELEMENT_STATE_CUSTOM
-}
-
-/// Whether the C++ object that a wrapper wraps is a range that implements `interface`.
-///
-/// # Safety
-///
-/// `wrappable` must be the start of a live Bindings::Wrappable, such as the cell in the wrappable slot of a platform
-/// object.
-#[inline(always)]
-pub unsafe fn wrappable_is_range(wrappable: NonNull<c_void>, interface: RangeInterface) -> bool {
-    // NB: A range keeps its embedder type id where a node keeps its class id, see DOM::AbstractRange.
-    // SAFETY: Guaranteed by the caller.
-    let type_id = unsafe { node_class_id_of_wrappable(wrappable) }.index();
-    u16::try_from(type_id).is_ok_and(|type_id| interface.is_implemented_by(type_id))
 }
 
 /// Whether the C++ object that a wrapper wraps is an event target.
@@ -713,7 +534,7 @@ unsafe impl OnMainThread for OnMainThreadByContract {}
 
 /// The main thread token of a call of the bindings.
 #[inline(always)]
-fn main_thread(cx: impl OnMainThread) -> MainThread<'static> {
+pub(crate) fn main_thread(cx: impl OnMainThread) -> MainThread<'static> {
     MainThread::of(cx)
 }
 
@@ -722,13 +543,6 @@ fn main_thread(cx: impl OnMainThread) -> MainThread<'static> {
 pub(crate) fn event_target(cx: impl OnMainThread, this: &EventTargetCell) -> EventTargetRef {
     // SAFETY: The reference to the cell is valid for the call, so the event target is live.
     unsafe { EventTargetRef::from_cell(this, &main_thread(cx)) }
-}
-
-/// The event, as the steps of a member of Event hold it.
-#[inline(always)]
-fn event(cx: impl OnMainThread, this: &EventCell) -> EventRef {
-    // SAFETY: The reference to the cell is valid for the call, so the event is live.
-    unsafe { EventRef::from_cell(this, &main_thread(cx)) }
 }
 
 /// The wrapper of the Bindings::Wrappable whose cell starts at `wrappable` in the main world, or none while it has
@@ -1098,8 +912,8 @@ pub fn base_element_href(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16Str
     let document = element.document();
 
     // 2. Let url be the value of this's href content attribute, if present, or the empty string otherwise.
-    let href = ReflectedAttribute::short("href").expect("href is a short string");
-    let url = get_the_content_attribute(&mut main_thread, element, href)
+    const HREF: ReflectedAttribute = ReflectedAttribute::new("href");
+    let url = get_the_content_attribute(&mut main_thread, element, HREF)
         .map_or_else(ak::Utf16String::default, |index| attribute_value_at(element, index));
 
     // 3. Let urlRecord be the result of parsing url with document's fallback base URL, and document's character
@@ -1331,7 +1145,7 @@ pub fn input_set_type(cx: impl OnMainThread, this: &NodeCell, value: ak::Utf16St
     let (mut main_thread, input) = main_thread_and_node(cx, this);
     // The type IDL attribute must reflect the respective content attribute of the same name, limited to only known
     // values.
-    let local_name = ak::Utf16FlyString::from_utf8("type");
+    let local_name = ak::fly_string!("type");
     set_an_attribute_value(&mut main_thread, input, local_name.raw_identity(), value, 0, 0);
 }
 
@@ -1342,9 +1156,13 @@ pub fn input_set_dimension(cx: impl OnMainThread, this: &NodeCell, is_height: bo
     // On setting, they must act as if they reflected the respective content attributes of the same name.
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
     let value = if value > 2147483647 { 0 } else { value };
-    let local_name = ak::Utf16FlyString::from_utf8(if is_height { "height" } else { "width" });
+    let local_name = if is_height {
+        ak::fly_string_raw!("height")
+    } else {
+        ak::fly_string_raw!("width")
+    };
     let value = ak::Utf16String::from_utf8(&value.to_string());
-    set_an_attribute_value(&mut main_thread, input, local_name.raw_identity(), value, 0, 0);
+    set_an_attribute_value(&mut main_thread, input, local_name, value, 0, 0);
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
@@ -2510,6 +2328,53 @@ pub fn kept_collection(cx: impl OnMainThread, this: &NodeCell, filter: Collectio
     cached_collection(&mut main_thread, root, filter).cast()
 }
 
+/// The start of the cell of document.all of `this`, a document, which `this` keeps and returns each time, and which
+/// `make` makes the first time.
+#[inline(always)]
+pub fn all_collection(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    make: impl FnOnce() -> NonNull<c_void>,
+) -> NonNull<c_void> {
+    let (mut main_thread, root) = main_thread_and_node(cx, this);
+    // NB: A document keeps no other collection with this filter.
+    collection::cached_collection_made_by(&mut main_thread, root, CollectionFilter::All, |_| make().cast()).cast()
+}
+
+/// The start of the cell of the collection `which` of `this`, which `this` keeps and returns each time, and which `make`
+/// makes the first time.
+#[inline(always)]
+pub fn child_collection(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    which: ChildCollection,
+    make: impl FnOnce(CollectionRecipe) -> NonNull<c_void>,
+) -> NonNull<c_void> {
+    let (mut main_thread, node) = main_thread_and_node(cx, this);
+    collection::child_collection(&mut main_thread, node, which, |recipe| make(recipe).cast()).cast()
+}
+
+/// The start of the cell of the collection getElementsByTagName() returns with `this` as root, which `make` makes unless
+/// `this` keeps one it may return again.
+pub fn elements_by_tag_name(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    qualified_name: Utf16FlyString,
+    make: impl FnOnce(CollectionRecipe) -> NonNull<c_void>,
+) -> NonNull<c_void> {
+    let (mut main_thread, root) = main_thread_and_node(cx, this);
+    collection::elements_by_tag_name(&mut main_thread, root, qualified_name, |recipe| make(recipe).cast()).cast()
+}
+
+/// What the collection getElementsByClassName() returns with `this` as root is made with.
+pub fn elements_by_class_name_recipe(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    class_names: ak::Utf16StringUnits<'_>,
+) -> CollectionRecipe {
+    collection::elements_by_class_name_recipe(node(cx, this), class_names)
+}
+
 /// A child of a table that a member of HTMLTableElement gets, sets, creates or deletes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableChild {
@@ -2953,6 +2818,29 @@ pub unsafe fn svg_reflected_object(
 ) -> NonNull<c_void> {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
     reflected_objects::reflected_object(&mut main_thread, element, attribute, slot, synchronize, create)
+}
+
+/// The object of `this` that `which` names, which `create` makes the first time it is asked for, as the start of its
+/// cell.
+///
+/// # Safety
+///
+/// `create` must return the start of the cell of a live object of the kind that `which` names.
+#[inline(always)]
+pub unsafe fn kept_object(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    which: KeptObject,
+    create: impl FnOnce() -> NonNull<c_void>,
+) -> NonNull<c_void> {
+    let (mut main_thread, node) = main_thread_and_node(cx, this);
+    reflected_objects::kept_object(&mut main_thread, node, which, create)
+}
+
+/// The object of `this` that `which` names, if it keeps it, as the start of its cell.
+#[inline(always)]
+pub fn kept_object_if_any(cx: impl OnMainThread, this: &NodeCell, which: KeptObject) -> Option<NonNull<c_void>> {
+    reflected_objects::kept_object_if_any(node(cx, this), which)
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement
@@ -3577,14 +3465,9 @@ pub fn pre_insert(
     let reference = |cell| self::node(cx, cell);
     let (parent, node, child) = (reference(parent), reference(node), child.map(reference));
     // NB: The validity checks run no script, so the nodes are the same before and after them.
-    // SAFETY: `cx` proves the call runs on the main thread.
-    unsafe {
-        with_rooted_node_list(|list| {
-            with_nodes_to_insert(node, list, |nodes| {
-                pre_insert_nodes(&mut main_thread, node, parent, child, nodes)
-            })
-        })
-    }
+    with_nodes_to_insert(&mut main_thread, node, None, |main_thread, nodes| {
+        pre_insert_nodes(main_thread, node, parent, child, nodes)
+    })
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-replace
@@ -3597,14 +3480,9 @@ pub fn replace_child(cx: impl OnMainThread, parent: &NodeCell, node: &NodeCell, 
     let (parent, node, child) = (reference(parent), reference(node), reference(child));
     // 8. Let nodes be node’s children if node is a DocumentFragment node; otherwise « node ».
     // NB: Collected before step 1, see replace::replace().
-    // SAFETY: `cx` proves the call runs on the main thread.
-    unsafe {
-        with_rooted_node_list(|list| {
-            with_nodes_to_insert(node, list, |nodes| {
-                replace(&mut main_thread, child, node, parent, nodes)
-            })
-        })
-    }
+    with_nodes_to_insert(&mut main_thread, node, None, |main_thread, nodes| {
+        replace(main_thread, child, node, parent, nodes)
+    })
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-pre-remove
@@ -3696,6 +3574,95 @@ pub unsafe fn insert_nodes_or_strings(
     unsafe {
         with_rooted_node_list(|list| node_mixins_insert_nodes_or_strings(&mut main_thread, node, method, nodes, list))
     }
+}
+
+/// https://dom.spec.whatwg.org/#dom-element-insertadjacentelement
+///
+/// Answers whether it returns `element` rather than null, or which DOMException to throw.
+#[inline(always)]
+pub fn insert_adjacent_element(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    where_: &ak::Utf16String,
+    element: &NodeCell,
+) -> Result<bool, PreInsertValidity> {
+    // The insertAdjacentElement(where, element) method steps are to return the result of running insert adjacent, give
+    // this, where, and element.
+    let (mut main_thread, this) = main_thread_and_node(cx, this);
+    let element = node(cx, element);
+    node_mixins_insert_adjacent(&mut main_thread, this, &BorrowedString::of(where_), element)
+        .map(|inserted| inserted.is_some())
+}
+
+/// https://dom.spec.whatwg.org/#dom-element-insertadjacenttext
+///
+/// Answers which DOMException to throw, if it throws one.
+#[inline(always)]
+pub fn insert_adjacent_text(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    where_: &ak::Utf16String,
+    data: &ak::Utf16String,
+) -> Result<(), PreInsertValidity> {
+    let (mut main_thread, this) = main_thread_and_node(cx, this);
+    node_mixins_insert_adjacent_text(
+        &mut main_thread,
+        this,
+        &BorrowedString::of(where_),
+        BorrowedString::of(data),
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
+#[inline(always)]
+pub fn tab_index(cx: impl OnMainThread, this: &NodeCell) -> i32 {
+    let (main_thread, element) = main_thread_and_node(cx, this);
+    html_focus::tab_index(&main_thread, element)
+}
+
+/// Whether the directionality of `this`, an element, is 'rtl'.
+/// https://html.spec.whatwg.org/multipage/dom.html#the-directionality
+pub fn element_directionality_is_rtl(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::directionality::directionality(&mut main_thread, element) == crate::dom::hooks::DIRECTIONALITY_RTL
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
+pub fn image_complete(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    let (mut main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::complete(&mut main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
+pub fn focus(cx: impl OnMainThread, this: &NodeCell, prevent_scroll: bool, focus_visible: Option<bool>) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    let scroll_into_view = if prevent_scroll {
+        html_focus::ScrollIntoViewOnFocus::No
+    } else {
+        html_focus::ScrollIntoViewOnFocus::Yes
+    };
+    let focus_visible = match focus_visible {
+        None => html_focus::RequestedFocusVisibility::Unspecified,
+        Some(true) => html_focus::RequestedFocusVisibility::Visible,
+        Some(false) => html_focus::RequestedFocusVisibility::NotVisible,
+    };
+    html_focus::focus(&mut main_thread, element, scroll_into_view, focus_visible);
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-blur
+pub fn blur(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    // 1. The user agent should run the unfocusing steps given this.
+    //    User agents may instead selectively or uniformly do nothing, for usability reasons.
+    html_focus::run_unfocusing_steps(&mut main_thread, element);
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
+pub fn set_tab_index(cx: impl OnMainThread, this: &NodeCell, value: i32) {
+    // NB: The tabIndex IDL attribute reflects the tabindex content attribute.
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    let value = ak::Utf16String::from_ascii(value.to_string().as_bytes());
+    html_element::set_attribute_value(&mut main_thread, element, ak::fly_string_raw!("tabindex"), value);
 }
 
 /// A part of the qualified name of an element that an attribute of Element returns.
@@ -3995,20 +3962,9 @@ pub fn set_attribute_ns<E>(
 pub struct ReflectedAttribute(usize);
 
 impl ReflectedAttribute {
-    /// The content attribute of a local name that is a short string, which is its own interned string, if it is one.
-    #[inline(always)]
-    pub const fn short(local_name: &str) -> Option<Self> {
-        match ak::utf16_short_string_raw(local_name) {
-            Some(raw) => Some(Self(raw)),
-            None => None,
-        }
-    }
-
-    /// The content attribute of an interned local name, which is never released.
-    pub fn leak(local_name: ak::Utf16FlyString) -> Self {
-        let raw = local_name.raw_identity();
-        core::mem::forget(local_name);
-        Self(raw)
+    /// The content attribute of `local_name`, a constant: a short string, or a static string.
+    pub const fn new(local_name: &str) -> Self {
+        Self(ak::utf16_constant_fly_string_raw(local_name).expect("the local name is a constant fly string"))
     }
 
     /// The raw word of the interned local name.
@@ -4674,22 +4630,23 @@ pub unsafe fn create_attribute_ns<'a>(
     Ok(cell_of(this, attr))
 }
 
-/// Pushes a new element queue onto the custom element reactions stack.
-/// https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions
-///
-/// pop_element_queue_and_invoke_custom_element_reactions() must be called after it.
+/// Run the steps of a [CEReactions] construct. Pop the queue and invoke its reactions even when the steps
+/// return an exception. https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions
 #[inline(always)]
-pub fn push_element_queue(cx: impl OnMainThread) {
-    custom_element_reactions::push_element_queue(&mut main_thread(cx));
-}
+pub fn with_custom_element_reactions<R>(cx: impl OnMainThread, original_steps: impl FnOnce() -> R) -> R {
+    // 1. Push a new element queue onto this object's relevant agent's custom element reactions stack.
+    let queue = custom_element_reactions::push_element_queue(&mut main_thread(cx));
 
-/// Pops the element queue from the custom element reactions stack, and invokes the custom element reactions in it.
-/// https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions
-///
-/// The queue is the one that the last call to push_element_queue() pushed. It may run script.
-#[inline(always)]
-pub fn pop_element_queue_and_invoke_custom_element_reactions(cx: impl OnMainThread) {
-    custom_element_reactions::pop_element_queue_and_invoke_reactions(&mut main_thread(cx));
+    // 2. Run the originally-specified steps for this construct, catching any exceptions.
+    let value_or_exception = original_steps();
+
+    // 3. Let queue be the result of popping from this object's relevant agent's custom element reactions stack.
+    // 4. Invoke custom element reactions in queue.
+    custom_element_reactions::pop_element_queue_and_invoke_reactions(&mut main_thread(cx), queue);
+
+    // 5. If an exception was thrown by the original steps, rethrow exception.
+    // 6. If a value value was returned from the original steps, return value.
+    value_or_exception
 }
 
 /// Steps 1 to 5 of https://html.spec.whatwg.org/multipage/custom-elements.html#concept-upgrade-an-element
@@ -5020,29 +4977,40 @@ pub unsafe fn create_cue_fragment(cx: impl OnMainThread, document: &NodeCell, no
                 ),
                 kind => {
                     let local_name = match kind {
-                        CueNodeKind::Italic => "i",
-                        CueNodeKind::Bold => "b",
-                        CueNodeKind::Underline => "u",
-                        CueNodeKind::Ruby => "ruby",
-                        CueNodeKind::RubyText => "rt",
-                        _ => "span",
+                        CueNodeKind::Italic => ak::fly_string!("i"),
+                        CueNodeKind::Bold => ak::fly_string!("b"),
+                        CueNodeKind::Underline => ak::fly_string!("u"),
+                        CueNodeKind::Ruby => ak::fly_string!("ruby"),
+                        CueNodeKind::RubyText => ak::fly_string!("rt"),
+                        _ => ak::fly_string!("span"),
                     };
-                    let element = create_element_in_html_namespace(
-                        main_thread,
-                        document_node,
-                        &Utf16FlyString::from_utf8(local_name),
-                    );
+                    let element = create_element_in_html_namespace(main_thread, document_node, &local_name);
                     match kind {
                         CueNodeKind::Voice => {
-                            html_element::set_attribute_value(main_thread, element, "title", node.value);
+                            html_element::set_attribute_value(
+                                main_thread,
+                                element,
+                                ak::fly_string_raw!("title"),
+                                node.value,
+                            );
                         }
                         CueNodeKind::Language => {
-                            html_element::set_attribute_value(main_thread, element, "lang", node.value);
+                            html_element::set_attribute_value(
+                                main_thread,
+                                element,
+                                ak::fly_string_raw!("lang"),
+                                node.value,
+                            );
                         }
                         _ => {}
                     }
                     if !node.classes.is_empty() {
-                        html_element::set_attribute_value(main_thread, element, "class", node.classes);
+                        html_element::set_attribute_value(
+                            main_thread,
+                            element,
+                            ak::fly_string_raw!("class"),
+                            node.classes,
+                        );
                     }
                     element
                 }
@@ -5301,6 +5269,72 @@ pub unsafe fn form_element_named_item<'a>(
         form::NamedItem::Many { images: true } => FormNamedItem::Many(CollectionFilter::NamedFormImages),
         form::NamedItem::Many { images: false } => FormNamedItem::Many(CollectionFilter::NamedFormControls),
     }
+}
+
+/// What the named property of a document or a window with a name is, of the elements that it can be.
+pub enum NamedElement<'a> {
+    /// The only element with the name.
+    One(&'a NodeCell),
+    /// None or several, which an HTMLCollection rooted at the document whose filter is this finds.
+    Collection(CollectionFilter),
+}
+
+/// The named elements of the document with the name, which are in a document tree with the document as their root.
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
+///
+/// # Safety
+///
+/// As for collection_item().
+pub unsafe fn document_named_element<'a>(
+    cx: impl OnMainThread,
+    document: &'a NodeCell,
+    name: &ak::Utf16FlyString,
+) -> NamedElement<'a> {
+    let (main_thread, document_ref) = main_thread_and_node(cx, document);
+    match named_properties::document_named_elements(&main_thread, document_ref, name.as_units()) {
+        named_properties::NamedElements::One(element) => NamedElement::One(cell_of(document, element)),
+        named_properties::NamedElements::NoneOrSeveral => {
+            NamedElement::Collection(CollectionFilter::NamedElementsOfDocument)
+        }
+    }
+}
+
+/// The elements among the named objects of the window whose associated Document is the document with the name.
+/// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-nameditem-filter
+///
+/// # Safety
+///
+/// As for collection_item().
+pub unsafe fn window_named_element<'a>(
+    cx: impl OnMainThread,
+    document: &'a NodeCell,
+    name: &ak::Utf16FlyString,
+) -> NamedElement<'a> {
+    let (main_thread, document_ref) = main_thread_and_node(cx, document);
+    match named_properties::window_named_elements(&main_thread, document_ref, name) {
+        named_properties::NamedElements::One(element) => NamedElement::One(cell_of(document, element)),
+        named_properties::NamedElements::NoneOrSeveral => {
+            NamedElement::Collection(CollectionFilter::NamedElementsOfWindow)
+        }
+    }
+}
+
+/// The supported property names of the document.
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
+pub fn document_supported_property_names(cx: impl OnMainThread, document: &NodeCell) -> Vec<ak::Utf16FlyString> {
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    named_properties::supported_property_names(&main_thread, document)
+}
+
+/// Whether the name is a supported property name of the document.
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
+pub fn document_is_supported_property_name(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    name: &ak::Utf16FlyString,
+) -> bool {
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    named_properties::is_supported_property_name(&main_thread, document, name.as_units())
 }
 
 /// Whether the element has either an id attribute or a name attribute equal to `name`.

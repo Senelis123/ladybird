@@ -158,6 +158,15 @@ pub struct InstructionDefinition {
 }
 
 impl InstructionDefinition {
+    /// The fields supplied by the bytecode generator. A trailing slice carries its own count.
+    pub fn typed_fields(&self) -> impl Iterator<Item = &Field> {
+        let count = self.array.as_ref().map(|array| array.count_field_index);
+        self.fields
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, field)| (Some(index) != count).then_some(field))
+    }
+
     pub fn can_fall_through(&self) -> bool {
         !self.is_terminator || self.falls_through
     }
@@ -218,9 +227,7 @@ fn try_field_type_info(ty: &str) -> Option<FieldType> {
             "StringTableIndex" => ("StringTableIndex", 2, "u32_newtype"),
             "Optional<StringTableIndex>" => ("Option<StringTableIndex>", 2, "optional_u32_newtype"),
             "EnvironmentCoordinate" => ("EnvironmentCoordinate", 3, "env_coord"),
-            "Builtin" | "Completion::Type" | "GetIteratorMode" | "PutKind" | "ArgumentsKind" | "FunctionNamePrefix" => {
-                ("u8", 1, "u8")
-            }
+            "Builtin" | "GetIteratorMode" | "PutKind" | "ArgumentsKind" => ("u8", 1, "u8"),
             "Value" => ("u64", 8, "u64"),
             "PropertyLookupCacheIndex"
             | "ProfiledPropertyLookupCacheIndex"
@@ -417,6 +424,26 @@ handler Extended()
                 sub_opcode: 0x1234
             })
         );
+    }
+
+    #[test]
+    fn typed_instructions_get_the_count_from_their_slice() {
+        let program = parse_program(
+            "test.flap",
+            r#"
+handler Call(argument_count: u8, feedback: u16, arguments: Operand[]) { dispatch_next; }
+handler Array(element_count: u32, elements: Value[]) { dispatch_next; }
+"#,
+        )
+        .unwrap();
+        let typed_field_names = |index: usize| {
+            program.ops[index]
+                .typed_fields()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(typed_field_names(0), ["m_feedback", "m_arguments"]);
+        assert_eq!(typed_field_names(1), ["m_elements"]);
     }
 
     #[test]

@@ -22,6 +22,7 @@
 import textwrap
 
 from contextlib import ExitStack
+from contextlib import nullcontext
 from io import StringIO
 from typing import Callable
 from typing import Dict
@@ -37,6 +38,7 @@ from Generators.libweb_bindings.json_conversions import write_rust_dictionary_js
 from Generators.libweb_bindings.operations import idl_type_is_json_type
 from Generators.libweb_bindings.operations import operation_is_default_to_json
 from Generators.libweb_bindings.overload_resolution import parameter_list_length
+from Generators.libweb_bindings.property_keys import rust_property_key
 from Generators.libweb_bindings.rust_cpp_steps import SlotValue
 from Generators.libweb_bindings.rust_cpp_steps import cpp_steps_members
 from Generators.libweb_bindings.rust_cpp_steps import key_of_member
@@ -92,7 +94,6 @@ from Generators.libweb_bindings.rust_types import dictionary_holds_sequence_of_c
 from Generators.libweb_bindings.rust_types import dictionary_stores_script_values
 from Generators.libweb_bindings.rust_types import dom_node_handles
 from Generators.libweb_bindings.rust_types import dom_node_interface
-from Generators.libweb_bindings.rust_types import dom_range_interface
 from Generators.libweb_bindings.rust_types import global_scope_event_target_flag
 from Generators.libweb_bindings.rust_types import has_cpp_steps
 from Generators.libweb_bindings.rust_types import has_rust_bindings_module
@@ -103,6 +104,7 @@ from Generators.libweb_bindings.rust_types import is_branded_type
 from Generators.libweb_bindings.rust_types import is_constructor_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_cpp_getter
 from Generators.libweb_bindings.rust_types import is_dom_node_handle_union
+from Generators.libweb_bindings.rust_types import is_event_interface
 from Generators.libweb_bindings.rust_types import is_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_member_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_promise_type
@@ -110,7 +112,6 @@ from Generators.libweb_bindings.rust_types import is_sequence_of_cells
 from Generators.libweb_bindings.rust_types import is_stored_collection_type
 from Generators.libweb_bindings.rust_types import legacy_factory_function
 from Generators.libweb_bindings.rust_types import node_class_name
-from Generators.libweb_bindings.rust_types import range_interface_name
 from Generators.libweb_bindings.rust_types import rust_attribute_function
 from Generators.libweb_bindings.rust_types import rust_cpp_constructor_entry_point
 from Generators.libweb_bindings.rust_types import rust_dictionary_type
@@ -254,10 +255,6 @@ def checked_direct_getter_field(
     module = "libweb_rust::dom::direct_getters"
     result = member.type if isinstance(member, Attribute) else member.return_type
     if all(member_type.name in context.interfaces for member_type in result.flattened_member_types()):
-        if is_implemented_in_rust(interface):
-            raise RuntimeError(
-                f"[DirectGetter] on {interface.name}.{member.name} cannot return a wrapper from Rust host data"
-            )
         if cpp_offset is not None:
             return f"{module}::Field::new(unsafe {{ {cpp_offset} }}, {module}::FieldKind::Pointer)"
         pattern = "Pointer | CompressedPointer"
@@ -299,8 +296,13 @@ def direct_getter_fields(
     """The implementation describes the field. The interface determines how to check and unwrap the receiver."""
     value = checked_direct_getter_field(interface, member, context, cpp_offset)
     if is_implemented_in_rust(interface):
-        subclasses = "true" if inheriting_interfaces(interface, context) else "false"
-        descriptor = f"rust_direct_getter::<Implementation>({value}, {subclasses})"
+        inheriting = inheriting_interfaces(interface, context)
+        subclasses = " && ".join(
+            f"<{rust_interface_path(other)} as "
+            f"Inherits<{rust_interface_path(context.interfaces[other.parent_name])}>>::PARENT_IS_AT_START"
+            for other in inheriting
+        )
+        descriptor = f"rust_direct_getter::<Implementation>({value}, {subclasses or 'false'})"
     else:
         node_class = node_class_name(interface, context)
         if node_class is not None:
@@ -327,9 +329,12 @@ def rust_attribute_definition(interface: Interface, attribute: RustAttribute, co
         fields = direct_getter_fields(interface, attribute.attribute, context)
         if "LegacyUnforgeable" in extended_attributes:
             cached = "true" if "CachedAttribute" in extended_attributes else "false"
+            interface_name = (
+                "INTERFACE_NAME" if is_implemented_in_rust(interface) else cpp_interface_name_constant(interface)
+            )
             return (
                 f"crate::bindings::intrinsics::define_unforgeable_attribute(vm, realm, prototype, "
-                f'{cpp_interface_name_constant(interface)}, "{name}", {getter}, {setter}, {cached}, Some({fields}));'
+                f'{interface_name}, "{name}", {getter}, {setter}, {cached}, Some({fields}));'
             )
         return f'define_direct_getter_attribute(vm, realm, prototype, "{name}", || ({getter}, {fields}), {setter});'
     if attribute.is_cached:
@@ -407,8 +412,6 @@ def write_rust_wrapper_host_class(out: TextIO, context: GenerationContext, inter
         ]
 
     info_fields: Optional[List[Tuple[str, str]]] = None
-    hooks = "core::ptr::null()"
-    flags = "JS_HOST_CLASS_IS_PLATFORM_OBJECT"
     documentation = ""
     # NB: The hooks of a legacy platform object with indexed properties keep the C++ object that a wrapper owns as its
     #     wrappable alive, so an interface that inherits from one implemented in C++ can have its own indexed
@@ -502,10 +505,15 @@ def write_rust_wrapper_host_class(out: TextIO, context: GenerationContext, inter
         if interface.name == "HTMLAllCollection":
             flags += " | JS_HOST_CLASS_IS_HTMLDDA"
     elif not supports_indexed_properties:
-        documentation = """/// The wrappers are platform objects with ordinary internal methods: their implementation is a cell in their host
-/// data, not an implementation object in their wrappable slot, so they need none of the hooks and flags through which
-/// a wrapper keeps its implementation object alive, and the engine's own property caches apply to them.
+        documentation = """/// The wrappers are platform objects with ordinary internal methods, whose implementation is a cell in their host data.
+/// The hooks preserve the wrappers outside the main world, which their implementation does not keep alive.
 """
+        # https://webidl.spec.whatwg.org/#js-DOMException-specialness
+        if any(ancestor.name == "DOMException" for ancestor in context.inheritance_stack(interface)):
+            hooks = "(&raw const web_bindings_dom_exception_wrapper_hooks).cast()"
+        else:
+            hooks = "(&raw const web_bindings_platform_object_hooks).cast()"
+        flags = "JS_HOST_CLASS_IS_PLATFORM_OBJECT | JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY"
     else:
         if has_cpp_ancestor and has_indexed_property_setter:
             raise UnsupportedByRustBindings(
@@ -590,10 +598,22 @@ def has_unforgeable_attributes(interface: Interface) -> bool:
     return any("LegacyUnforgeable" in attribute.extended_attributes for attribute in interface.regular_attributes)
 
 
-def cpp_unforgeable_attribute_interfaces(interface: Interface, context: GenerationContext) -> list[Interface]:
-    return [
-        ancestor for ancestor in reversed(context.inheritance_stack(interface)) if has_unforgeable_attributes(ancestor)
-    ]
+def unforgeable_attributes_interface_name(interface: Interface, context: GenerationContext) -> Optional[str]:
+    """The Rust constant of the name of the interface whose unforgeable attributes the bindings define on each new
+    wrapper of an interface implemented in Rust, if any."""
+    interfaces = [ancestor for ancestor in context.inheritance_stack(interface) if has_unforgeable_attributes(ancestor)]
+    if not interfaces:
+        return None
+    if len(interfaces) > 1:
+        raise UnsupportedByRustBindings(
+            f"{interface.path}: {interface.name} has the unforgeable attributes of several interfaces, which the Rust "
+            "bindings do not handle yet"
+        )
+    if interfaces[0] is interface:
+        return "INTERFACE_NAME"
+    if is_implemented_in_rust(interfaces[0]):
+        return f"super::{rust_module_name(interfaces[0])}::INTERFACE_NAME"
+    return cpp_interface_name_constant(interfaces[0])
 
 
 # Rust side
@@ -1321,9 +1341,7 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE, EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE,
     };
     use crate::bindings::dom_node::{DomNode, this_node_of_class, to_dom_node};
-    use crate::bindings::dom_event::{DomEvent, this_event};
     use crate::bindings::location::{LocationReceiver, SecurityCheck, this_location};
-    use crate::bindings::dom_range::{DomRange, this_range, to_dom_range};
     use crate::bindings::event_target::{event_handler_attribute, set_event_handler_attribute};
     use crate::bindings::global_object::{
         is_dedicated_worker_global_scope, window_or_worker_global_scope_from_global_object,
@@ -1332,7 +1350,6 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
     use crate::bindings::reflection::define_reflected_attribute;
     use crate::bindings::{CallContext, WebIdlResult, with_custom_element_reactions};
     use libweb_rust::dom::node_class::{NodeClassId, node_classes};
-    use libweb_rust::dom::bindings::RangeInterface;
 """
 
 
@@ -1562,13 +1579,9 @@ def write_rust_interface(
         inherited_interface_name = f"Some(super::{rust_module_name(parent)}::INTERFACE_NAME)"
     else:
         inherited_interface_name = f"Some({cpp_interface_name_constant(parent)})"
-    cpp_ancestor = parent
-    while cpp_ancestor is not None and is_implemented_in_rust(cpp_ancestor):
-        cpp_ancestor = context.interfaces.get(cpp_ancestor.parent_name)
+    unforgeable_attributes_interface = unforgeable_attributes_interface_name(interface, context)
     unforgeable_attributes_interface = (
-        f"Some({cpp_interface_name_constant(cpp_ancestor)})"
-        if cpp_ancestor is not None and cpp_unforgeable_attribute_interfaces(cpp_ancestor, context)
-        else "None"
+        f"Some({unforgeable_attributes_interface})" if unforgeable_attributes_interface is not None else "None"
     )
     method_documentation = "".join(
         f"/// - `{signature}`\n" for signature in implementation_method_signatures(context, interface, members)
@@ -1599,6 +1612,8 @@ def write_rust_interface(
 
 """
     )
+    if is_event_interface(interface, context):
+        write_event_interface(out, context, interface)
     write_this_implementation(out, context, interface)
 
     defined_property_names: List[str] = []
@@ -1655,11 +1670,32 @@ def write_rust_interface(
     for operation_set in members.static_operation_sets:
         write_rust_operation_set(out, context, interface, operation_set, write_rust_static_operation)
 
+    if has_unforgeable_attributes(interface):
+        definitions = "".join(
+            f"        {rust_attribute_definition(interface, attribute, context)}\n"
+            for attribute in members.attributes
+            if "LegacyUnforgeable" in attribute.attribute.extended_attributes
+        )
+        out.write(
+            f"""
+    pub(crate) fn define_unforgeable_attributes(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
+{definitions}    }}
+"""
+        )
+
+    if interface.name == "DOMException":
+        # https://webidl.spec.whatwg.org/#js-DOMException-specialness
+        # Object.getPrototypeOf(DOMException.prototype) === Error.prototype
+        prototype_definition = "prototype.set_prototype(vm, Some(realm.intrinsics().error_prototype(vm)));"
+    else:
+        prototype_definition = (
+            f"set_interface_prototype_object_prototype(vm, realm, prototype, {inherited_interface_name});"
+        )
     out.write(
         f"""
     /// Defines the properties of the interface prototype object.
     pub(crate) fn initialize_prototype(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
-        set_interface_prototype_object_prototype(vm, realm, prototype, {inherited_interface_name});
+        {prototype_definition}
 """
     )
     # NB: The properties are defined in the order of the C++ bindings: the attributes, the operations, the operations
@@ -1668,6 +1704,8 @@ def write_rust_interface(
         if isinstance(attribute, str):
             out.write(f'        define_unimplemented_property(vm, prototype, "{attribute}");\n')
             recorded_unimplemented_names.append(attribute)
+            continue
+        if "LegacyUnforgeable" in attribute.attribute.extended_attributes:
             continue
         name = attribute.attribute.name
         if isinstance(attribute, RustReflectedAttribute):
@@ -2017,7 +2055,7 @@ def write_default_to_json(out: TextIO, context: GenerationContext, interface: In
             # NB: Only the attributes that are exposed in the realm are collected.
             definition = (
                 f"let value = {module}{attribute.getter_function}(vm)?; "
-                f'set_dictionary_member(cx, result, &PropertyKey::from_utf8("{attribute.attribute.name}"), value)?;'
+                f"set_dictionary_member(cx, result, {rust_property_key(attribute.attribute.name)}, value)?;"
             )
             values.write(
                 member_exposure_definition(
@@ -2541,6 +2579,28 @@ def write_rust_static_operation_function(
     out.write("    }\n")
 
 
+def write_event_interface(out: TextIO, context: GenerationContext, interface: Interface) -> None:
+    """The implementation of EventInterface for Event or an interface that inherits from it."""
+    parent = context.interfaces.get(interface.parent_name)
+    if parent is not None:
+        parent_path = rust_interface_path(parent)
+        out.write(
+            f"""    const _: () = assert!(
+        <Implementation as Inherits<{parent_path}>>::PARENT_IS_AT_START
+            && Wrapped::<Implementation>::IMPLEMENTATION_OFFSET_IN_CELL
+                == Wrapped::<{parent_path}>::IMPLEMENTATION_OFFSET_IN_CELL
+    );
+
+"""
+        )
+    out.write(
+        """    // SAFETY: The implementation is an Event, or starts with one, as the assertions of the interfaces it inherits from
+    //         check.
+    unsafe impl crate::dom::event::EventInterface for Implementation {}
+"""
+    )
+
+
 def write_this_implementation(out: TextIO, context: GenerationContext, interface: Interface) -> None:
     """The function that finds what an attribute or an operation of the interface runs on. For an interface that
     others inherit from, that is an object of any of them, which the implementation of each reaches the inherited
@@ -2557,6 +2617,24 @@ def write_this_implementation(out: TextIO, context: GenerationContext, interface
     ) -> ThrowCompletionOr<(Ref<Implementation>, CallContext<'vm>)> {
         let (object, realm) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, identifier, check_type)?;
         Ok((implementation_of(object), CallContext::new(vm, realm)))
+    }
+"""
+        )
+        return
+
+    if is_event_interface(interface, context):
+        out.write(
+            """
+    /// The object that an attribute or an operation runs on, and the context it runs in.
+    fn this_implementation<'vm>(
+        vm: &'vm Vm,
+        identifier: &str,
+        check_type: SecurityCheckType,
+    ) -> ThrowCompletionOr<(Ref<Implementation>, CallContext<'vm>)> {
+        let (object, realm) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, identifier, check_type)?;
+        // SAFETY: The object is a wrapper of an object of the interface or of one that inherits from it.
+        let event = unsafe { crate::dom::event::event_of_wrapper(object) };
+        Ok((event, CallContext::new(vm, realm)))
     }
 """
         )
@@ -2813,6 +2891,7 @@ def write_rust_put_forwards_setter(
 ) -> None:
     """The native function of the setter of a [PutForwards] attribute, which sets the attribute that it names on the
     value of the attribute: https://webidl.spec.whatwg.org/#dfn-attribute-setter"""
+    assert attribute.put_forwards is not None
     this_check = f'let (object, _) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, "{attribute.attribute.name}", SecurityCheckType::Setter)?;'
     if not implementation_is_rust_interface:
         # NB: The this value of a member of an interface implemented in C++, or of a node, is a wrapper that passed the
@@ -2828,13 +2907,13 @@ def write_rust_put_forwards_setter(
     fn {attribute.setter_function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
         let value = vm.argument(0);
         {this_check}
-        let receiver = object.get(vm, &PropertyKey::from_utf8("{attribute.attribute.name}"))?;
+        let receiver = object.get(vm, {rust_property_key(attribute.attribute.name)})?;
         if !receiver.is_object() {{
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObject, &[&"{attribute.attribute.name}"]);
         }}
         receiver.as_object().set(
             vm,
-            &PropertyKey::from_utf8("{attribute.put_forwards}"),
+            {rust_property_key(attribute.put_forwards)},
             value,
             ShouldThrowExceptions::No,
         )?;
@@ -2865,7 +2944,7 @@ def write_rust_replaceable_setter(
             true => vm.current_realm().expect("a native function runs in a realm").global_object(),
             false => this_value.as_object(),
         }};
-        object.create_data_property_or_throw(vm, &PropertyKey::from_utf8("{name}"), value)?;
+        object.create_data_property_or_throw(vm, {rust_property_key(name)}, value)?;
         Ok(Value::UNDEFINED)
     }}
 """
@@ -3063,13 +3142,13 @@ def write_rust_constructor(
             {call}.map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
 """
     )
-    if any(parent.name == "Event" for parent in context.inheritance_stack(interface)):
+    if is_event_interface(interface, context):
         steps.write(
             """        let implementation: crate::bindings::interface::Ref<Implementation> =
             crate::bindings::interface::ConstructedObject::into_object(implementation, vm);
         // https://dom.spec.whatwg.org/#dom-event-istrusted
         // When an event is created the attribute must be initialized to false.
-        implementation.event().set_is_trusted(false);
+        <Implementation as crate::dom::event::EventInterface>::event(&implementation).core().set_is_trusted(false);
 """
         )
     steps.write(
@@ -3266,8 +3345,6 @@ def write_rust_definitions(out: TextIO, context: GenerationContext, usage: Defin
 pub(crate) mod definitions {
     #![allow(unused_imports)]
 
-    use std::sync::LazyLock;
-
     use ak::Utf16String;
     use libjs_rust::api::{
         ErrorKind, ErrorType, Gc, JSONObject, MarkedVec, Object, PropertyKey, ThrowCompletionOr, TypedArrayBase, TypedArrayKind, Utf16View,
@@ -3369,11 +3446,8 @@ def write_generated_union(out: TextIO, context: GenerationContext, union_type: I
     what = f"the union {union_type}"
     variants = []
     for member_type in union_member_types(union_type, context):
-        if (
-            dom_node_interface(member_type, context) is not None
-            or dom_range_interface(member_type, context) is not None
-        ):
-            raise UnsupportedByRustBindings(f"{what} has a node or range member, which no generated enum holds yet")
+        if dom_node_interface(member_type, context) is not None:
+            raise UnsupportedByRustBindings(f"{what} has a node member, which no generated enum holds yet")
         variants.append(
             f"        {rust_union_variant(member_type, context)}({generated_rust_type(member_type, context, what)}),\n"
         )
@@ -3451,7 +3525,8 @@ def write_rust_bindings(
         if interface.is_namespace:
             write_rust_namespace(out, context, interface)
         else:
-            write_rust_interface(out, context, module, interface, values[interface.name])
+            with dom_node_handles() if holds_dom_node_handles(interface, context) else nullcontext():
+                write_rust_interface(out, context, module, interface, values[interface.name])
     write_rust_serializable_dispatch(out, intrinsics, values)
     write_rust_wrap_for_cpp(out, context, usage)
     write_rust_wrapper_in_realm(out, context)
@@ -3496,19 +3571,14 @@ pub(crate) mod {rust_module_name(interface)} {{
     members = rust_members(rust_members_of_interface)
     implementation = rust_module_path(interface.path)
     node_class = node_class_name(interface, context)
-    range_interface = range_interface_name(interface, context)
     is_event_target = interface.name == "EventTarget"
     global_scope_flag = global_scope_event_target_flag(interface)
     if node_class is not None:
         this_type = "DomNode"
-    elif range_interface is not None:
-        this_type = "DomRange"
     elif is_event_target or global_scope_flag is not None:
         this_type = "DomEventTarget"
     elif interface.name == "Location":
         this_type = "LocationReceiver"
-    elif interface.name == "Event":
-        this_type = "DomEvent"
     else:
         this_type = "CppInterface"
     cross_origin_methods = set()
@@ -3583,18 +3653,6 @@ pub(crate) mod {rust_module_name(interface)} {{
         Ok((global_scope, CallContext::new(vm, realm)))
     }}
 """
-    elif range_interface is not None:
-        this_implementation = f"""    /// The range that an attribute or an operation runs on, and the context it runs in.
-    #[inline(always)]
-    fn this_implementation<'vm>(
-        vm: &'vm Vm,
-        identifier: &str,
-        check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(DomRange, CallContext<'vm>)> {{
-        let (range, realm) = this_range(vm, RangeInterface::{range_interface}, "{interface.namespaced_name}", identifier, check_type)?;
-        Ok((range, CallContext::new(vm, realm)))
-    }}
-"""
     elif interface.name == "Location":
         this_implementation = """    /// The Location that an attribute or an operation runs on, which passed the security check, and the context it
     /// runs in.
@@ -3618,18 +3676,6 @@ pub(crate) mod {rust_module_name(interface)} {{
     ) -> ThrowCompletionOr<(LocationReceiver, CallContext<'vm>)> {
         let (location, realm) = this_location(vm, identifier, check_type, SecurityCheck::Deferred)?;
         Ok((location, CallContext::new(vm, realm)))
-    }
-"""
-    elif interface.name == "Event":
-        this_implementation = """    /// The event that an attribute or an operation runs on, and the context it runs in.
-    #[inline(always)]
-    fn this_implementation<'vm>(
-        vm: &'vm Vm,
-        identifier: &str,
-        check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(DomEvent, CallContext<'vm>)> {
-        let (event, realm) = this_event(vm, identifier, check_type)?;
-        Ok((event, CallContext::new(vm, realm)))
     }
 """
     elif wrapper_host_class_checks_this(interface, context):
@@ -3876,6 +3922,12 @@ def write_rust_wrap_for_cpp(out: TextIO, context: GenerationContext, usage: Defi
             return f"""        {rust_module_name(interface)}::INTERFACE_NAME => {{
             // SAFETY: The caller passes the cell of an object of the interface.
             wrap(cx, unsafe {{ cell_from_abi::<{rust_interface_path(interface)}>(cell) }})
+        }}
+"""
+        if is_event_interface(interface, context):
+            return f"""        {rust_module_name(interface)}::INTERFACE_NAME => {{
+            // SAFETY: The caller passes the live cell of an event.
+            crate::dom::event::AnyEvent::of_cell(unsafe {{ &*cell.cast() }}).wrap(cx)
         }}
 """
         # NB: C++ names an object of an interface that others inherit from by that interface, whichever of them the

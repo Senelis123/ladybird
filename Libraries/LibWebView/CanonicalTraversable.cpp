@@ -803,18 +803,18 @@ bool CanonicalTraversable::is_origin_held_by_a_document(URL::Origin const& origi
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable
-CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> environment_id)
+CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> environment_id, Web::HTML::SandboxingFlagSet popup_sandboxing_flags)
 {
     // 1. Let document be null.
     RefPtr<CanonicalDocument> document;
 
     // 2. If opener is null, then set document to the second return value of creating a new top-level browsing context and document.
     if (!opener.has_value()) {
-        document = CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document(document_id, initial_history_entry.document_state.origin, move(environment_id)).document;
+        document = CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document(document_id, initial_history_entry.document_state.origin, move(environment_id), popup_sandboxing_flags).document;
     }
     // 3. Otherwise, set document to the second return value of creating a new auxiliary browsing context and document given opener.
     else {
-        document = CanonicalBrowsingContext::create_a_new_auxiliary_browsing_context_and_document(*opener, document_id).document;
+        document = CanonicalBrowsingContext::create_a_new_auxiliary_browsing_context_and_document(*opener, document_id, popup_sandboxing_flags).document;
     }
 
     // 4. Let documentState be a new document state, with
@@ -1542,7 +1542,7 @@ void CanonicalTraversable::continue_history_navigation_population(Web::HTML::Cro
         changing_navigable->populated_document = move(document);
 
     auto population = loader->take_population();
-    ExtensionContentScripts::add_to_population(*host, changing_navigable->populated_document.ptr(), population);
+    ExtensionContentScripts::add_to_population(*host, *loader, changing_navigable->populated_document.ptr(), population);
     host->owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
     if (host == &job_page) {
         host->async_continue_history_navigation_population(operation_id, move(population));

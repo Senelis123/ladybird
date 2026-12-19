@@ -184,6 +184,7 @@ private:
     virtual void set_viewport_is_fullscreen(Web::PageId page_id, Web::ViewportIsFullscreen is_fullscreen) override;
     virtual void deny_fullscreen_window(Web::PageId page_id) override;
     virtual void answer_pointer_lock_request(Web::PageId page_id, Web::PointerLockResponse response) override;
+    virtual void end_middle_button_scroll_for_press(Web::PageId page_id, u64 input_event_id) override;
     virtual void take_pointer_lock(Web::PageId page_id) override;
     virtual void key_event(Web::PageId page_id, Web::KeyEvent) override;
     virtual void mouse_event(Web::PageId page_id, Web::MouseEvent) override;
@@ -231,7 +232,7 @@ private:
     virtual void clear_grid_highlight(Web::PageId page_id, Web::UniqueNodeID node_id) override;
     virtual void inspect_accessibility_tree(Web::PageId page_id) override;
     virtual void request_accessibility_tree(Web::PageId page_id) override;
-    virtual void perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, Optional<double> value) override;
+    virtual void perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, WebView::AccessibilityActionValue value) override;
     virtual void get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position) override;
 
     virtual void list_style_sheets(Web::PageId page_id) override;

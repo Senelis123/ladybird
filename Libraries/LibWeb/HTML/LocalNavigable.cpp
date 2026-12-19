@@ -40,7 +40,6 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/StaticRange.h>
@@ -231,6 +230,7 @@ LocalNavigable::~LocalNavigable() = default;
 
 void LocalNavigable::set_has_been_destroyed()
 {
+    m_event_handler.stop_middle_button_scroll();
     if (m_scrolling)
         web_navigable_scrolling_tear_down(*m_scrolling, ScrollingTeardown::HoverUpdate);
     m_event_handler.drop_drag_image({});
@@ -1145,6 +1145,7 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
         // And so does the hover the page reported to its client; end it.
         if (m_scrolling)
             web_navigable_scrolling_tear_down(*m_scrolling, ScrollingTeardown::DocumentReplaced);
+        m_event_handler.stop_middle_button_scroll();
         m_event_handler.reset_hover_for_document_replacement({});
         m_event_handler.drop_drag_image({});
         // NB: A composition belongs to the outgoing document, not the navigable that survives it.
@@ -1420,8 +1421,16 @@ LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View nam
             // 6. If name is not an ASCII case-insensitive match for "_blank", then set targetName to name.
             // NB: The UI process gives chosen its target name.
 
+            // 9. If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set,
+            //     then all the flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set.
+            // AD-HOC: Done as chosen is created, so that its initial about:blank document is sandboxed.
+            //         See https://github.com/whatwg/html/issues/13334
+            SandboxingFlagSet popup_sandboxing_flags {};
+            if (has_flag(sandboxing_flag_set, SandboxingFlagSet::SandboxPropagatesToAuxiliaryBrowsingContexts))
+                popup_sandboxing_flags = sandboxing_flag_set;
+
             auto create_new_traversable = [&](GC::Ptr<BrowsingContext> opener) {
-                return LocalTraversableNavigable::create_for_new_web_view(move(new_web_view), opener);
+                return LocalTraversableNavigable::create_for_new_web_view(move(new_web_view), opener, popup_sandboxing_flags);
             };
 
             // 7. If noopener is true, then set chosen to the result of creating a new top-level traversable given null and targetName.
@@ -1442,11 +1451,6 @@ LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View nam
             //         opens. See https://github.com/whatwg/html/issues/12297
             if (has_flag(sandboxing_flag_set, SandboxingFlagSet::SandboxedNavigation))
                 as<LocalNavigable>(*chosen).active_browsing_context()->set_the_one_permitted_sandboxed_navigator(active_browsing_context().ptr());
-
-            // 9. If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set,
-            //     then all the flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set.
-            if (has_flag(sandboxing_flag_set, SandboxingFlagSet::SandboxPropagatesToAuxiliaryBrowsingContexts))
-                as<LocalNavigable>(*chosen).active_browsing_context()->set_popup_sandboxing_flag_set(as<LocalNavigable>(*chosen).active_browsing_context()->popup_sandboxing_flag_set() | sandboxing_flag_set);
 
             // 10. Set chosen's is created by web content to true.
             as<LocalTraversableNavigable>(*chosen).set_is_created_by_web_content(true);
@@ -1667,12 +1671,18 @@ static GC::Ref<HTML::BrowsingContext> obtain_a_browsing_context_to_use_for_a_nav
     auto browsing_context = navigable.active_browsing_context();
 
     // NB: Steps 2 to 9 decide whether to switch browsing context groups, and return browsingContext otherwise.
-    if (!navigation_params.initialization.new_browsing_context_group_id.has_value())
+    if (!navigation_params.initialization.new_browsing_context_group_id.has_value()) {
+        // NB: This process may have created browsingContext without its popup sandboxing flag set.
+        browsing_context->set_popup_sandboxing_flag_set(navigation_params.initialization.popup_sandboxing_flags);
         return *browsing_context;
+    }
 
     // 10. Let newBrowsingContext be the first return value of creating a new top-level browsing context and document.
     auto new_browsing_context = HTML::BrowsingContext::create_a_new_browsing_context_and_document(navigable.page(), nullptr, nullptr).browsing_context;
     new_browsing_context->set_browsing_context_group_id(*navigation_params.initialization.new_browsing_context_group_id);
+
+    // NB: The UI process ran steps 13 and 14, which set newBrowsingContext's popup sandboxing flag set.
+    new_browsing_context->set_popup_sandboxing_flag_set(navigation_params.initialization.popup_sandboxing_flags);
 
     // 15. Return newBrowsingContext.
     return new_browsing_context;
@@ -1739,7 +1749,7 @@ static void add_go_back_listener(DOM::Document& document)
             .user_involvement = UserNavigationInvolvement::Activation,
         }));
     }));
-    button->add_event_listener("click"_utf16_fly_string, DOM::IDLEventListener::create(*callback), {});
+    button->add_event_listener(UIEvents::EventNames::click, *callback, {});
 }
 
 static void populate_navigation_error_document(GC::Ref<DOM::Document> document, NavigationParams const& navigation_params, URL::URL const& url, Utf16String const& error_message)
@@ -1921,10 +1931,10 @@ void LocalNavigable::navigate_to_a_javascript_url_from_ui_process(URL::URL const
     //        navigate to a javascript: URL given navigable, request, historyHandling, initiatorOriginSnapshot,
     //        userInvolvement, cspNavigationType, initialInsertion, and navigationId.
     // NB: initialInsertion is false for a navigation the UI process runs: it never inserts a container.
-    // NB: The task holds request's client until it runs.
+    // NB: sourceSnapshotParams holds request's client until the task runs.
     m_queued_javascript_url_navigations.append(navigation_id);
-    queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*window), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params->fetch_client, history_handling, initiator_origin, user_involvement, csp_navigation_type, move(navigation_id)), [](auto& self, auto& request, auto&, auto& history_handling, auto& initiator_origin, auto& user_involvement, auto& csp_navigation_type, auto& navigation_id) {
-        self.navigate_to_a_javascript_url(request, history_handling, initiator_origin, user_involvement, csp_navigation_type, InitialInsertion::No, navigation_id);
+    queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*window), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params, history_handling, initiator_origin, user_involvement, csp_navigation_type, move(navigation_id)), [](auto& self, auto& request, auto& source_snapshot_params, auto& history_handling, auto& initiator_origin, auto& user_involvement, auto& csp_navigation_type, auto& navigation_id) {
+        self.navigate_to_a_javascript_url(request, source_snapshot_params, history_handling, initiator_origin, user_involvement, csp_navigation_type, InitialInsertion::No, navigation_id);
     }));
 }
 
@@ -2095,11 +2105,11 @@ void LocalNavigable::begin_navigation(PreparedNavigation navigation)
         request->set_policy_container(source_snapshot_params->source_policy_container);
 
         // 2. Queue a global task on the navigation and traversal task source given navigable's active window to navigate to a javascript: URL given navigable, request, historyHandling, initiatorOriginSnapshot, userInvolvement, cspNavigationType, initialInsertion, and navigationId.
-        // NB: The task holds request's client until it runs.
+        // NB: sourceSnapshotParams holds request's client until the task runs.
         VERIFY(active_window());
         m_queued_javascript_url_navigations.append(navigation_id);
-        queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_settings_object(*active_window()), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params->fetch_client, history_handling, initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id), [](auto& self, auto& request, auto&, auto& history_handling, auto& initiator_origin_snapshot, auto& user_involvement, auto& csp_navigation_type, auto& initial_insertion, auto& navigation_id) {
-            self.navigate_to_a_javascript_url(request, to_history_handling_behavior(history_handling), initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id);
+        queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_settings_object(*active_window()), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params, history_handling, initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id), [](auto& self, auto& request, auto& source_snapshot_params, auto& history_handling, auto& initiator_origin_snapshot, auto& user_involvement, auto& csp_navigation_type, auto& initial_insertion, auto& navigation_id) {
+            self.navigate_to_a_javascript_url(request, source_snapshot_params, to_history_handling_behavior(history_handling), initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id);
         }));
 
         // 3. Return.
@@ -2545,6 +2555,7 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
         .active_service_worker = reuse_window ? window_settings.active_service_worker : Optional<ServiceWorker::ServiceWorkerDescriptor> {},
         .agent_cluster_is_origin_keyed = window_settings.agent_cluster_is_origin_keyed() || new_document_origin.is_opaque() || window_settings.agent_cluster_cross_origin_isolation_mode() != CrossOriginIsolationMode::None,
         .new_browsing_context_group_id = {},
+        .popup_sandboxing_flags = active_browsing_context()->popup_sandboxing_flag_set(),
         .referrer = {},
         .navigation_cache_mode = {},
     };
@@ -2565,7 +2576,7 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
-void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request> request, HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, UserNavigationInvolvement user_involvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion initial_insertion, Utf16String navigation_id)
+void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request> request, SourceSnapshotParams const& source_snapshot_params, HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, UserNavigationInvolvement user_involvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion initial_insertion, Utf16String navigation_id)
 {
     // AD-HOC: These return paths do not run finalize_a_cross_document_navigation(). Clear a child navigable's
     //         load-event delay and tell the UI that the admitted navigation produced no document.
@@ -2607,7 +2618,11 @@ void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastru
     }
 
     // 6. Let newDocument be the result of evaluating a javascript: URL given targetNavigable, request's URL, initiatorOrigin, userInvolvement, and navigationId.
-    auto new_document = evaluate_javascript_url(request->url(), initiator_origin, navigation_id);
+    // AD-HOC: The script would run in targetNavigable's active document, which can allow scripts even if the Document that
+    //         initiated the navigation does not. See https://github.com/whatwg/html/pull/13479
+    GC::Ptr<PendingDocument> new_document;
+    if (!has_flag(source_snapshot_params.sandboxing_flags, SandboxingFlagSet::SandboxedScripts))
+        new_document = evaluate_javascript_url(request->url(), initiator_origin, navigation_id);
 
     // 7. If newDocument is null:
     if (!new_document) {
@@ -3949,7 +3964,7 @@ static void dispatch_composition_beforeinput(DOM::Document& document, Utf16View 
     GC::RootVector<GC::Ref<DOM::StaticRange>> target_ranges;
     if (auto selection = document.get_selection(); selection) {
         if (auto range = selection->range())
-            target_ranges.append(GC::Heap::the().allocate<DOM::StaticRange>(range->start_container(), range->start_offset(), range->end_container(), range->end_offset()));
+            target_ranges.append(DOM::StaticRange::create(range->start_container(), range->start_offset(), range->end_container(), range->end_offset()));
     }
     auto beforeinput = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, input_event_init, target_ranges, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(document)));
     // https://w3c.github.io/input-events/#event-order-during-composition
@@ -4264,8 +4279,13 @@ void LocalNavigable::repaint_after_compositor_process_reconnect()
         presenter().forget_compositor_display_list();
     }
 
-    for (auto const& child_navigable : child_navigables())
-        child_navigable->repaint_after_compositor_process_reconnect();
+    GC::RootVector<GC::Ref<LocalNavigable>> children;
+    for (auto& navigable : all_local_navigables()) {
+        if (navigable.parent().ptr() == this)
+            children.append(navigable);
+    }
+    for (auto const& child : children)
+        child->repaint_after_compositor_process_reconnect();
 }
 
 void LocalNavigable::set_should_show_line_box_borders(bool value)

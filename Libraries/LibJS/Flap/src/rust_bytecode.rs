@@ -23,6 +23,7 @@
 use crate::metadata::Field;
 use crate::metadata::InstructionDefinition;
 use crate::metadata::OPERAND_SIZE;
+use crate::metadata::ParameterMode;
 use crate::metadata::Specialization;
 use crate::metadata::field_type_info;
 use std::error::Error;
@@ -128,9 +129,7 @@ pub fn read_expr_for_type(ty: &str, offset: &str, reader: &str) -> String {
         "EnvironmentCoordinate" => format!(
             "EnvironmentCoordinate {{ hops: u32::from(bytes[{offset}]), index: u32::from({reader}read_u16(bytes, {offset} + 1)) }}"
         ),
-        "Builtin" | "Completion::Type" | "GetIteratorMode" | "PutKind" | "ArgumentsKind" | "FunctionNamePrefix" => {
-            format!("bytes[{offset}]")
-        }
+        "Builtin" | "GetIteratorMode" | "PutKind" | "ArgumentsKind" => format!("bytes[{offset}]"),
         other => unreachable!("Unknown field type: {other}"),
     }
 }
@@ -365,7 +364,7 @@ pub fn generate_encode_method(
             }
         }
 
-        generate_encode_body(&mut w, op)?;
+        generate_encode_body(&mut w, op, None)?;
 
         writeln!(w, "            }}")?;
     }
@@ -398,7 +397,7 @@ fn name_index_fields(op: &InstructionDefinition) -> Vec<&Field> {
 }
 
 /// Emit the statements that encode `op`, whose fields are bound by reference.
-fn generate_encode_body(mut w: impl Write, op: &InstructionDefinition) -> GeneratorResult {
+fn generate_encode_body(mut w: impl Write, op: &InstructionDefinition, destination: Option<&Field>) -> GeneratorResult {
     // The fixed part of the instruction goes through one buffer of its exact size.
     let fixed_size = op.fixed_size;
     writeln!(w, "                let mut out = [0u8; {fixed_size}];")?;
@@ -436,6 +435,11 @@ fn generate_encode_body(mut w: impl Write, op: &InstructionDefinition) -> Genera
         )?;
         writeln!(w, "                    }}")?;
         writeln!(w, "                }}")?;
+    }
+
+    // The destination is relative to the instruction itself, after any WideNameIndices.
+    if let Some(field) = destination {
+        writeln!(w, "                encoder.note_destination(*dst, {});", field.offset)?;
     }
 
     // NB: Only the user fields get written; the opcode is written above.
@@ -480,7 +484,7 @@ fn generate_encode_body(mut w: impl Write, op: &InstructionDefinition) -> Genera
 }
 
 /// Emit a module with a plain struct for every instruction, for code that knows which instruction it writes. A trailing
-/// array is a slice, so writing one takes no allocation and no enum.
+/// array is a slice. Its length supplies the count field in the encoded instruction.
 pub fn generate_typed_instructions(
     mut w: impl Write,
     ops: &[InstructionDefinition],
@@ -497,10 +501,11 @@ pub fn generate_typed_instructions(
     writeln!(w, "    fn for_each_label(&self, _visit: impl FnMut(Label)) {{}}")?;
     writeln!(w, "    fn encode(&self, encoder: &mut {encoder_type});")?;
     writeln!(w, "}}")?;
+    writeln!(w, "pub trait WithDestination: TypedInstruction {{}}")?;
     writeln!(w)?;
     for op in ops {
-        let fields = &op.fields;
-        let has_array = fields.iter().any(|f| f.is_array);
+        let fields = op.typed_fields().collect::<Vec<_>>();
+        let has_array = op.array.is_some();
         let lifetime = if has_array { "<'a>" } else { "" };
         let anonymous_lifetime = if has_array { "<'_>" } else { "" };
         writeln!(w, "#[derive(Clone, Copy)]")?;
@@ -508,7 +513,7 @@ pub fn generate_typed_instructions(
             writeln!(w, "pub struct {} {{}}", op.name)?;
         } else {
             writeln!(w, "pub struct {}{lifetime} {{", op.name)?;
-            for f in fields {
+            for f in &fields {
                 let info = field_type_info(&f.ty);
                 let r_name = rust_field_name(&f.name);
                 if f.is_array {
@@ -541,14 +546,26 @@ pub fn generate_typed_instructions(
         if !fields.is_empty() {
             let bindings: Vec<String> = fields.iter().map(|f| rust_field_name(&f.name)).collect();
             writeln!(w, "                let Self {{ {} }} = self;", bindings.join(", "))?;
-            for f in fields.iter().filter(|f| f.is_array) {
-                let name = rust_field_name(&f.name);
+            if let Some(array) = &op.array {
+                let field = &op.fields[array.field_index];
+                let name = rust_field_name(&field.name);
+                let count = rust_field_name(&op.fields[array.count_field_index].name);
                 writeln!(w, "                let {name} = *{name};")?;
+                if field.ty == "Operand" {
+                    writeln!(w, "                assert!({name}.len() <= MAX_OPERAND_LIST_LENGTH);")?;
+                }
+                writeln!(w, "                let {count} = &crate::u32_from_usize({name}.len());")?;
             }
         }
-        generate_encode_body(&mut w, op)?;
+        let destination = op.fields.iter().find(|field| {
+            field.name == "m_dst" && field.ty == "Operand" && !field.is_array && field.mode == ParameterMode::Out
+        });
+        generate_encode_body(&mut w, op, destination)?;
         writeln!(w, "    }}")?;
         writeln!(w, "}}")?;
+        if destination.is_some() {
+            writeln!(w, "impl WithDestination for {}{anonymous_lifetime} {{}}", op.name)?;
+        }
     }
     writeln!(w, "}}")?;
     writeln!(w)?;

@@ -922,6 +922,7 @@ void WebContentPage::did_request_navigation_of_navigable(Web::HTML::CrossProcess
     };
     if (!source->allowed_by_sandboxing_to_navigate(*target, source_snapshot_params))
         return;
+    navigation.source_snapshot_params.sandboxing_flags = source_snapshot_params.sandboxing_flags;
 
     //    3. Set initiatorOriginSnapshot to sourceDocument's origin.
     navigation.initiator_origin_snapshot = source_document.origin();
@@ -1832,6 +1833,16 @@ void WebContentPage::did_request_exit_fullscreen()
         view().on_exit_fullscreen_window();
 }
 
+void WebContentPage::did_stop_middle_button_scroll(u64 input_event_id)
+{
+    auto* view = view_if_exists();
+    if (!view || !view->m_middle_button_scroll.has_value())
+        return;
+    auto& scroll = *view->m_middle_button_scroll;
+    if (scroll.input_event_id == input_event_id && scroll.document && scroll.document->host() == this)
+        view->m_middle_button_scroll.clear();
+}
+
 void WebContentPage::did_request_pointer_lock(Web::HTML::CrossProcessId document_id, bool has_transient_activation)
 {
     // NB: A page that lost its view, as one that is closing, has no pointer to lock.
@@ -1929,6 +1940,15 @@ void WebContentPage::did_request_extension_resource(URL::URL url, ByteString met
     //     whose content scripts, which it has already, run in one of its documents.
     if (access == ExtensionResourceAccess::WebAccessibleOnly && has_origin_of_url_unlike_client && client_document_id.has_value() && extension->manifest_version() == 2
         && extension_request_sender(*this, *client_document_id, [&](CanonicalNavigable const& navigable, CanonicalDocument const& document) { return ExtensionContentScripts::run_in(*extension, *this, navigable, document); }).has_value())
+        access = ExtensionResourceAccess::All;
+    // NB: A sandboxed document of one of the extension's pages loads the files of the extension as that page does.
+    //     Site isolation hosts it only with other sandboxed documents of the extension's pages, and what they made.
+    if (access == ExtensionResourceAccess::WebAccessibleOnly && client().extension_of_hosted_sandboxed_documents() == extension && client_document_id.has_value()
+        && extension_request_sender(*this, *client_document_id, [&](CanonicalNavigable const&, CanonicalDocument const& document) {
+               return document.origin().is_opaque() && has_flag(document.active_sandboxing_flag_set(), Web::HTML::SandboxingFlagSet::SandboxedOrigin)
+                   && Application::extension_registry().extension_for_url(document.creation_url()) == extension;
+           })
+            .has_value())
         access = ExtensionResourceAccess::All;
 
     // NB: The requester is the document that the process names, if this page hosts it or one was populated for this
@@ -2256,6 +2276,9 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         }
         async_deliver_extension_api_response(document_id, {}, request_id, {}, "true"_string);
         break;
+    case ExtensionAPIAnswer::Kind::ConnectNative:
+        ExtensionPorts::connect_to_native_application(*extension, { this, document_id, {} }, request_id, answer.value);
+        break;
     }
 }
 
@@ -2332,6 +2355,7 @@ void WebContentPage::did_send_content_script_api_request(Web::HTML::CrossProcess
     case ExtensionAPIAnswer::Kind::ResolveHost:
     case ExtensionAPIAnswer::Kind::RequestPermissions:
     case ExtensionAPIAnswer::Kind::RemovePermissions:
+    case ExtensionAPIAnswer::Kind::ConnectNative:
         respond(MUST(String::formatted("{}.{}() is not available to content scripts", namespace_name, function_name)), {});
         break;
     }
@@ -3496,22 +3520,22 @@ void WebContentPage::did_request_file_picker(Web::HTML::FileFilter accepted_file
     view().did_request_file_picker({}, *this, accepted_file_types, allow_multiple_files);
 }
 
-void WebContentPage::did_finish_handling_input_event(u64 event_id, Web::EventResult event_result)
+void WebContentPage::did_finish_handling_input_event(u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id)
 {
-    relay_finished_input_event(*this, event_id, event_result);
+    relay_finished_input_event(*this, event_id, event_result, scrolling_navigable_id);
 }
 
-void WebContentPage::relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result)
+void WebContentPage::relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id)
 {
     if (displays_tab()) {
-        view().did_finish_handling_input_event({}, reporting_page, event_id, event_result);
+        view().did_finish_handling_input_event({}, reporting_page, event_id, event_result, scrolling_navigable_id);
         return;
     }
 
     // The view displaying the tab handed the event down; it hears the result.
     if (auto display_page = traversable().display_page(); display_page) {
         if (display_page->is_open() && display_page.ptr() != this)
-            display_page->relay_finished_input_event(reporting_page, event_id, event_result);
+            display_page->relay_finished_input_event(reporting_page, event_id, event_result, scrolling_navigable_id);
     }
 }
 
@@ -4305,6 +4329,7 @@ Optional<WebContentPage::SourceOfNavigation> WebContentPage::source_of_navigatio
     return SourceOfNavigation {
         .page = page,
         .client_context = navigation_source_client_context(navigable, fetch_client),
+        .content_script_precursor = navigable.active_document().content_script_precursor(),
         .allows_downloading = navigable.active_document().allows_downloading(),
         .embedder_policy = navigable.active_document().embedder_policy(),
     };
@@ -4545,7 +4570,7 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
             //    run these steps:
             // NB: The UI process ran the task's checks, and the page to host the document runs the rest.
             auto population = weak_loader->take_population();
-            ExtensionContentScripts::add_to_population(*host, weak_loader->populated_document(), population);
+            ExtensionContentScripts::add_to_population(*host, *weak_loader, weak_loader->populated_document(), population);
             host->async_populate_navigation(move(population));
         });
 
@@ -4705,7 +4730,7 @@ void WebContentPage::did_forward_mouse_event_to_child_frame(Web::HTML::CrossProc
 {
     auto child_frame = traversable().find(frame_id);
     if (!child_frame.has_value() || !holds_container_of(*child_frame, "did_forward_mouse_event_to_child_frame"sv) || !child_frame->has_remote_host()) {
-        did_finish_handling_input_event(event.id, Web::EventResult::Dropped);
+        did_finish_handling_input_event(event.id, Web::EventResult::Dropped, {});
         return;
     }
 
@@ -4719,7 +4744,7 @@ void WebContentPage::did_forward_pinch_event_to_child_frame(Web::HTML::CrossProc
 {
     auto child_frame = traversable().find(frame_id);
     if (!child_frame.has_value() || !holds_container_of(*child_frame, "did_forward_pinch_event_to_child_frame"sv) || !child_frame->has_remote_host()) {
-        did_finish_handling_input_event(event.id, Web::EventResult::Dropped);
+        did_finish_handling_input_event(event.id, Web::EventResult::Dropped, {});
         return;
     }
 
@@ -6001,14 +6026,14 @@ Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentPage
 Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentPage::did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry)
 {
     // 3. Let entry be a new blob URL entry consisting of object and the current settings object.
-    auto environment = hosted_environment(environment_id);
-    if (!environment.has_value())
+    auto document = document_with_hosted_environment(environment_id);
+    if (!document.has_value())
         return URL::BlobURLEntry::Token { 0 };
-    entry.origin = environment->origin();
+    entry.origin = document->origin();
 
     // 4. Set store[url] to entry.
     auto added_by_local_file_content = client().may_read_local_files() ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
-    return client().session().blob_url_store->add_entry(move(url), move(entry), WeakPtr<WebContentClient> { client() }, added_by_local_file_content);
+    return client().session().blob_url_store->add_entry(move(url), move(entry), WeakPtr<WebContentClient> { client() }, added_by_local_file_content, document->content_script_precursor());
 }
 
 // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL

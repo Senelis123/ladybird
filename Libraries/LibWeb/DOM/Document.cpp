@@ -44,7 +44,6 @@
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/CSS/Angle.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CustomPropertyRegistration.h>
@@ -64,7 +63,6 @@
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
-#include <LibWeb/CSS/StyleSheetList.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ComputationContext.h>
@@ -84,7 +82,6 @@
 #include <LibWeb/DOM/Comment.h>
 #include <LibWeb/DOM/CommitMessages.h>
 #include <LibWeb/DOM/CustomEvent.h>
-#include <LibWeb/DOM/DOMImplementation.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/DocumentObserver.h>
@@ -94,8 +91,6 @@
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventDispatcher.h>
-#include <LibWeb/DOM/FragmentDirective.h>
-#include <LibWeb/DOM/HTMLCollection.h>
 #include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/DOM/MutationType.h>
 #include <LibWeb/DOM/NodeList.h>
@@ -123,7 +118,6 @@
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/HTMLAllCollection.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLBaseElement.h>
@@ -266,10 +260,6 @@ bool web_rust_paint_timing_has_reported_paint(Document const&, bool contentful);
 void web_html_window_timers_document_visibility_state_changed(HTML::Window&);
 void web_html_window_timers_document_audio_play_state_changed(HTML::Window&);
 
-// Called by Bindings/Rust/src/html/preload_entry.rs.
-GC::ForeignCell* web_dom_document_map_of_preloaded_resources(Document const&);
-void web_dom_document_set_map_of_preloaded_resources(Document&, GC::ForeignCell& preloads);
-
 // Defined in Bindings/Rust/src/css/image_resources.rs.
 void* web_rust_css_image_resources_create(Document&);
 void web_rust_css_image_resources_remove_unused(GC::ForeignCell&);
@@ -289,8 +279,8 @@ void web_rust_document_resize_observers_document_was_destroyed(GC::ForeignCell*)
 // Defined in Bindings/Rust/src/intersection_observer/document_intersection_observers.rs.
 bool web_rust_document_intersection_observers_has_observers(GC::ForeignCell*);
 bool web_rust_document_intersection_observers_has_observation_targets(GC::ForeignCell*);
-bool web_rust_document_intersection_observers_run_update_steps(void* document, GC::ForeignCell*, double time, MonotonicTime const* visual_animation_sample_time);
-void web_rust_document_intersection_observers_visit(GC::ForeignCell*, void* context, void (*on_observer)(void*, Web::IntersectionObserver::ObserverView const*), void (*on_target)(void*, void*));
+bool web_rust_document_intersection_observers_run_update_steps(void* document, GC::ForeignCell*, double time, i64 visual_animation_sample_time_ns);
+void web_rust_document_intersection_observers_collect(void* observers, void* collector);
 
 // Defined in Bindings/Rust/src/view_transition/document_view_transitions.rs.
 bool web_rust_document_has_active_view_transition(Document const&);
@@ -1082,7 +1072,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     m_commit_messages->visit_edges(visitor);
-    m_live_ranges.visit_edges(visitor);
     visitor.visit(m_web_extension_contexts);
     for (auto& frame : m_pending_marquee_frames)
         visitor.visit(frame.marquee);
@@ -1090,7 +1079,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
         import->visit_edges(visitor);
     visitor.visit(m_page);
     visitor.visit(m_relevant_global_event_target);
-    visitor.visit(m_style_sheets);
     visitor.visit(m_hovered_node);
     visitor.visit(m_inspected_node);
     visitor.visit(m_highlighted_node);
@@ -1106,18 +1094,14 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_focus_visibility_request_target);
     visitor.visit(m_target_element);
     visitor.visit(m_accessibility_focus_target);
-    visitor.visit(m_implementation);
-    visitor.visit(m_fragment_directive);
     visitor.visit(m_text_fragment_ranges);
     visitor.visit(m_associated_inert_template_document);
-    visitor.visit(m_appropriate_template_contents_owner_document);
     visitor.visit(m_history);
     visitor.visit(m_navigation_timing_entry);
     visitor.visit(m_style_computer);
     visitor.visit(m_font_computer);
     visitor.visit(m_browsing_context);
 
-    visitor.visit(m_all);
     visitor.visit(m_fonts);
     visitor.visit(m_highlight_registry);
     visitor.visit(m_find_in_page_active_match);
@@ -1147,9 +1131,7 @@ void Document::visit_edges(Cell::Visitor& visitor)
             static_cast<Cell::Visitor*>(visitor)->visit(static_cast<HTML::DecodedImageData*>(image_data));
         });
     }
-    visitor.visit(m_map_of_preloaded_resources);
 
-    visitor.visit(m_potentially_named_elements);
     m_anchor_name_map.visit_edges(visitor);
     visitor.visit(m_query_selector_result_cache);
     if (m_layout_node_arena)
@@ -3686,24 +3668,6 @@ void Document::dispatch_boundary_events(GC::Ptr<Node> old_hovered_node, GC::Ptr<
     }
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-getelementsbyname
-GC::Ref<NodeList> Document::get_elements_by_name(Utf16View name)
-{
-    // The getElementsByName(elementName) method steps are to return a live NodeList containing all the HTML elements in
-    // that document that have a name attribute whose value is identical to the elementName argument, in tree order.
-    return NodeList::create_live(*this, RustFFI::CollectionScope::Descendants, RustFFI::CollectionFilter::ElementsByName, Utf16FlyString::from_utf16(name));
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-all
-GC::Ref<HTML::HTMLAllCollection> Document::all()
-{
-    if (!m_all) {
-        // The all attribute must return an HTMLAllCollection rooted at the Document node, whose filter matches all elements.
-        m_all = HTML::HTMLAllCollection::create(*this);
-    }
-    return *m_all;
-}
-
 // https://drafts.csswg.org/css-font-loading/#font-source
 GC::Ref<CSS::FontFaceSet> Document::fonts()
 {
@@ -3757,31 +3721,14 @@ bool RustFFI::web_dom_document_content_type_is_xhtml(Node* document)
     return as<Document>(*document).content_type() == u"application/xhtml+xml"sv;
 }
 
+bool RustFFI::web_dom_document_is_temporary_for_fragment_parsing(Node* document)
+{
+    return as<Document>(*document).is_temporary_document_for_fragment_parsing();
+}
+
 GC::Ref<Text> Document::create_text_node(Utf16String data)
 {
     return Text::create(*this, move(data));
-}
-
-GC::Ref<Range> Document::create_range()
-{
-    return Range::create(*this);
-}
-
-void Document::take_over_live_ranges(Document& old_document)
-{
-    GC::RootVector<GC::Ref<Range>> ranges_to_transfer;
-    old_document.m_live_ranges.for_each([&](Range& range) {
-        if (&range.start_container()->document() == this)
-            ranges_to_transfer.append(range);
-    });
-    for (auto range : ranges_to_transfer)
-        range->update_owner_document({});
-}
-
-// NB: What adopting a node asks of documents, see Rust/src/dom/adopt.rs.
-void RustFFI::web_dom_document_take_over_live_ranges(Node* document, Node* old_document)
-{
-    as<Document>(*document).take_over_live_ranges(as<Document>(*old_document));
 }
 
 bool RustFFI::web_dom_documents_have_same_relevant_settings_object(Node* a, Node* b)
@@ -5157,21 +5104,6 @@ void Document::evaluate_media_rules()
     invalidate_dark_color_scheme_query_cache();
 }
 
-DOMImplementation* Document::implementation()
-{
-    if (!m_implementation)
-        m_implementation = DOMImplementation::create(*this);
-    return m_implementation.ptr();
-}
-
-// https://wicg.github.io/scroll-to-text-fragment/#feature-detectability
-GC::Ref<FragmentDirective> Document::fragment_directive()
-{
-    if (!m_fragment_directive)
-        m_fragment_directive = FragmentDirective::create();
-    return *m_fragment_directive;
-}
-
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-hasfocus
 bool Document::has_focus_for_bindings() const
 {
@@ -5260,34 +5192,6 @@ bool Document::allow_focus() const
 
     // 3. Return false.
     return false;
-}
-
-void Document::attach_range(Badge<Range>, Range& range)
-{
-    m_live_ranges.add(*this, m_document_core.live_ranges, range);
-}
-
-void Document::detach_range(Badge<Range>, Range& range)
-{
-    m_live_ranges.remove(range);
-}
-
-void Document::live_range_boundary_points_set()
-{
-    // NB: Updating a selection or highlight can allocate, and so collect garbage, which takes dead ranges out of the
-    //     registry, so the ranges whose boundary points were set are gathered before any is updated.
-    GC::RootVector<GC::Ref<Range>> ranges;
-    m_live_ranges.for_each([&](Range& range) {
-        if (!(range.m_range_core.flags & RustFFI::RANGE_BOUNDARY_POINT_SET_BY_MUTATION))
-            return;
-        range.m_range_core.flags &= ~RustFFI::RANGE_BOUNDARY_POINT_SET_BY_MUTATION;
-        ranges.append(range);
-    });
-    for (auto& range : ranges) {
-        // NB: The range's start and end stay in its owner document, so only its selection and highlights hear of it.
-        range->update_associated_selection();
-        range->update_associated_highlights(range->m_owner_document);
-    }
 }
 
 void Document::register_document_observer(Badge<DocumentObserver>, DocumentObserver& document_observer)
@@ -5518,18 +5422,6 @@ void Document::update_favicon(HTML::FaviconChangeCause cause)
 void Document::set_window(HTML::Window& window)
 {
     m_document_core.window = &window;
-}
-
-CSS::StyleSheetList& Document::style_sheets()
-{
-    if (!m_style_sheets)
-        m_style_sheets = CSS::StyleSheetList::create(*this);
-    return *m_style_sheets;
-}
-
-CSS::StyleSheetList const& Document::style_sheets() const
-{
-    return const_cast<Document*>(this)->style_sheets();
 }
 
 GC::Ref<HTML::History> Document::history()
@@ -6794,6 +6686,10 @@ Vector<String> Document::cached_accessibility_record_mismatches()
         data.caret_offset = -1;
         data.selection_start = -1;
         data.selection_end = -1;
+        if (data.details->text_control_selection_utf16.has_value()) {
+            data.details.ensure().text_control_selection_utf16.clear();
+            data.details.ensure().text_control_origin = {};
+        }
         return data;
     };
 
@@ -7032,7 +6928,7 @@ void Document::run_the_update_intersection_observations_steps(HighResolutionTime
     // NB: The steps run in Bindings/Rust/src/intersection_observer, which reads the geometry of the observers through
     //     IntersectionObserver/IntersectionObserver.cpp. A document whose intersection observers are all gone lets go
     //     of their cell, so that its rendering updates make no call into Rust until another observer is registered.
-    if (!web_rust_document_intersection_observers_run_update_steps(static_cast<GC::Cell*>(this), m_intersection_observers.ptr(), time, &visual_animation_sample_time))
+    if (!web_rust_document_intersection_observers_run_update_steps(static_cast<GC::Cell*>(this), m_intersection_observers.ptr(), time, visual_animation_sample_time.nanoseconds()))
         m_intersection_observers = nullptr;
 }
 
@@ -7468,16 +7364,6 @@ HashMap<HTML::SharedResourceRequest::Key, GC::Ptr<HTML::SharedResourceRequest>> 
     return m_shared_resource_requests;
 }
 
-GC::ForeignCell* web_dom_document_map_of_preloaded_resources(Document const& document)
-{
-    return document.map_of_preloaded_resources().ptr();
-}
-
-void web_dom_document_set_map_of_preloaded_resources(Document& document, GC::ForeignCell& preloads)
-{
-    document.set_map_of_preloaded_resources(preloads);
-}
-
 GC::ForeignCell& Document::css_image_resources()
 {
     if (!m_css_image_resources)
@@ -7597,40 +7483,6 @@ struct CompositorAnimationUpdatePass {
     Layout::BegunRead const& read;
     Layout::RustFFI::FfiViewportMapping viewport_mapping {};
     GC::RootVector<Animations::AnimationRef> animations;
-    GC::RootHashMap<GC::Ptr<Element>, CSSPixelRect> observation_target_rect_cache;
-    // The intersection observers of the document that have observation targets, with their intersection roots and
-    // the ranges of their live targets in intersection_observation_targets.
-    struct ObserverWithTargets {
-        IntersectionObserver::ObserverView view;
-        size_t first_target { 0 };
-        size_t target_count { 0 };
-    };
-    Vector<ObserverWithTargets> intersection_observers;
-    GC::RootVector<GC::Ref<Node>> intersection_roots;
-    GC::RootVector<GC::Ref<Element>> intersection_observation_targets;
-    bool is_collecting_intersection_observer { false };
-
-    static void collect_intersection_observer(void* context, IntersectionObserver::ObserverView const* view)
-    {
-        auto& pass = of(context);
-        auto root = IntersectionObserver::intersection_root_node(*view);
-        pass.is_collecting_intersection_observer = !!root;
-        if (!root)
-            return;
-        pass.intersection_observers.append({ .view = *view, .first_target = pass.intersection_observation_targets.size(), .target_count = 0 });
-        pass.intersection_roots.append(*root);
-    }
-
-    static void collect_intersection_observation_target(void* context, void* target)
-    {
-        auto& pass = of(context);
-        if (!pass.is_collecting_intersection_observer)
-            return;
-        pass.intersection_observation_targets.append(*static_cast<Element*>(target));
-        ++pass.intersection_observers.last().target_count;
-    }
-    GC::RootHashTable<GC::Ref<Element>> elements_with_intersection_observation_descendants;
-    GC::RootHashTable<GC::Ref<Element>> elements_with_visibility_observation_descendants;
     // The target the keyframes of the compositor animation being built resolve their values against.
     Optional<AbstractElement> keyframe_target;
 
@@ -7646,16 +7498,6 @@ struct CompositorAnimationUpdatePass {
 
     Layout::Node* node(Compositing::RustFFI::NodeSlotId slot) const { return document->layout_node_arena().node_if_live(read, slot); }
 
-    bool transform_subtree_is_clipped_outside(Element const& animated_target, CSSPixelRect const& root_bounds, IntersectionObserver::ObserverView const* observer = nullptr, Layout::Node const* intersection_root = nullptr) const
-    {
-        auto const* layout_node = animated_target.unsafe_layout_node(read);
-        if (!layout_node)
-            return false;
-        return Layout::RustFFI::layout_script_transform_subtree_is_clipped_outside(
-            layout_node->document_host(), Layout::Node::slot_id(layout_node), Layout::Node::slot_id(intersection_root), root_bounds,
-            viewport_mapping, observer, observer ? IntersectionObserver::apply_observer_scroll_margin : nullptr);
-    }
-
     static Compositing::RustFFI::NodeSlotId layout_node(void* context, Animations::RustFFI::FfiCompositorTarget target)
     {
         return Layout::Node::slot_id(target_of(target).unsafe_layout_node(of(context).read));
@@ -7670,21 +7512,8 @@ struct CompositorAnimationUpdatePass {
         Painting::set_needs_repaint(*layout_node, InvalidateDisplayList::PaintCommandsAndHitTestList);
     }
 
-    static bool visibility_is_observed(void* context, void* element)
-    {
-        return of(context).elements_with_visibility_observation_descendants.contains(*static_cast<Element*>(element));
-    }
-
     static void const* resolved_keyframe_value(void* context, u16 property_id, void const* declared_value);
     static bool prepare_compositor_animation(void* context, Animations::RustFFI::FfiCompositorAnimationPreparation const* preparation, void* request, void* keyframe_host);
-    static bool transform_affects_intersection_observation(void* context, void* animated_target, Animations::RustFFI::FfiTransformObservationQuery const* query, bool* requires_main_thread_sampling);
-
-    static bool transform_subtree_is_clipped_outside_viewport(void* context, void* element)
-    {
-        auto& pass = of(context);
-        auto viewport_bounds = CSSPixelRect { { 0, 0 }, pass.document->viewport_rect().size() };
-        return pass.transform_subtree_is_clipped_outside(*static_cast<Element*>(element), viewport_bounds);
-    }
 
     static void set_needs_frame(Layout::Node& layout_node, Animations::RustFFI::FfiCompositorFrameKind kind, bool needs_frame)
     {
@@ -7829,59 +7658,6 @@ bool CompositorAnimationUpdatePass::prepare_compositor_animation(void* context, 
     return true;
 }
 
-bool CompositorAnimationUpdatePass::transform_affects_intersection_observation(void* context, void* animated_target_pointer, Animations::RustFFI::FfiTransformObservationQuery const* query, bool* requires_main_thread_sampling)
-{
-    auto& pass = of(context);
-    auto& animated_target = *static_cast<Element*>(animated_target_pointer);
-    if (!pass.elements_with_intersection_observation_descendants.contains(animated_target))
-        return false;
-
-    auto observation_has_another_transform_animation = [&](Element const& observation_target) {
-        for (size_t index = 0; index < query->transform_target_count; ++index) {
-            auto const& transform_target = query->transform_targets[index];
-            if (transform_target.effect == query->effect)
-                continue;
-            auto& effect_target = *static_cast<Element*>(transform_target.element);
-            if (animated_target.is_shadow_including_inclusive_ancestor_of(effect_target)
-                && effect_target.is_shadow_including_inclusive_ancestor_of(observation_target))
-                return true;
-        }
-        return false;
-    };
-
-    for (size_t observer_index = 0; observer_index < pass.intersection_observers.size(); ++observer_index) {
-        auto const& observer = pass.intersection_observers[observer_index];
-        auto root = pass.intersection_roots[observer_index];
-        if (root->is_element() && animated_target.is_shadow_including_inclusive_ancestor_of(*root))
-            return true;
-        bool is_implicit_root = !observer.view.root;
-        auto const* root_layout_node = !is_implicit_root && &root->document() == &animated_target.document()
-            ? root->unsafe_layout_node(pass.read)
-            : nullptr;
-        bool subtree_is_clipped_outside_root = pass.transform_subtree_is_clipped_outside(animated_target, IntersectionObserver::root_intersection_rectangle(observer.view, *root, pass.read).value_or({}), &observer.view, root_layout_node);
-        for (size_t target_index = 0; target_index < observer.target_count; ++target_index) {
-            auto target = pass.intersection_observation_targets[observer.first_target + target_index];
-            if (!animated_target.is_shadow_including_inclusive_ancestor_of(*target) || subtree_is_clipped_outside_root)
-                continue;
-            if (query->only_translates_horizontally && query->ancestor_transform_can_map_horizontal_motion_to_vertical(query->context, &animated_target, root.ptr())) {
-                *requires_main_thread_sampling = true;
-                return true;
-            }
-            if (query->only_translates_horizontally && !observation_has_another_transform_animation(*target)) {
-                auto const& target_rect = pass.observation_target_rect_cache.ensure(target, [&] {
-                    return target->bounding_client_rect_assuming_layout_clean();
-                });
-                auto root_rect = IntersectionObserver::root_intersection_rectangle(observer.view, *root, pass.read).value_or({});
-                bool vertical_bands_are_disjoint = target_rect.bottom() < root_rect.top() || target_rect.top() > root_rect.bottom();
-                if (vertical_bands_are_disjoint)
-                    continue;
-            }
-            return true;
-        }
-    }
-    return false;
-}
-
 void Document::schedule_compositor_animation_wakeup(double delay_ms)
 {
     auto timer_delay_ms = static_cast<int>(ceil(clamp(delay_ms, 1.0, static_cast<double>(NumericLimits<int>::max()))));
@@ -7941,30 +7717,6 @@ void Document::update_compositor_animations(Layout::BegunRead const& read)
     pass.viewport_mapping = Painting::viewport_mapping(*this);
     Layout::RustFFI::render_state_begin_compositor_animation_update(layout_node_arena().host());
 
-    auto index_shadow_including_element_ancestors = [](Node& node, GC::RootHashTable<GC::Ref<Element>>& index) {
-        for (auto* ancestor = &node; ancestor; ancestor = ancestor->parent_or_shadow_host()) {
-            if (auto* element = as_if<Element>(*ancestor))
-                index.set(*element);
-        }
-    };
-    if (m_intersection_observers) {
-        web_rust_document_intersection_observers_visit(m_intersection_observers.ptr(), &pass,
-            CompositorAnimationUpdatePass::collect_intersection_observer,
-            CompositorAnimationUpdatePass::collect_intersection_observation_target);
-    }
-    for (size_t observer_index = 0; observer_index < pass.intersection_observers.size(); ++observer_index) {
-        auto const& observer = pass.intersection_observers[observer_index];
-        auto root = pass.intersection_roots[observer_index];
-        if (root->is_element())
-            index_shadow_including_element_ancestors(*root, pass.elements_with_intersection_observation_descendants);
-        for (size_t target_index = 0; target_index < observer.target_count; ++target_index) {
-            auto target = pass.intersection_observation_targets[observer.first_target + target_index];
-            index_shadow_including_element_ancestors(*target, pass.elements_with_intersection_observation_descendants);
-            if (observer.view.track_visibility)
-                index_shadow_including_element_ancestors(*target, pass.elements_with_visibility_observation_descendants);
-        }
-    }
-
     // Force-dark resolves colors when the display list is recorded, on the main thread. A compositor-driven
     // background color is sampled at play time instead, and would paint as authored. While force-dark applies,
     // background-color animations stay on the main thread, where every tick re-records the darkened color.
@@ -7984,16 +7736,13 @@ void Document::update_compositor_animations(Layout::BegunRead const& read)
         .keep_alive = CompositorAnimationUpdatePass::keep_alive,
         .layout_node = CompositorAnimationUpdatePass::layout_node,
         .set_retains_animated_content = CompositorAnimationUpdatePass::set_retains_animated_content,
-        .visibility_is_observed = CompositorAnimationUpdatePass::visibility_is_observed,
         .prepare_compositor_animation = CompositorAnimationUpdatePass::prepare_compositor_animation,
-        .transform_affects_intersection_observation = CompositorAnimationUpdatePass::transform_affects_intersection_observation,
-        .transform_subtree_is_clipped_outside_viewport = CompositorAnimationUpdatePass::transform_subtree_is_clipped_outside_viewport,
         .request_frame = CompositorAnimationUpdatePass::request_frame,
         .release_frame = CompositorAnimationUpdatePass::release_frame,
         .refresh_viewport_mapping = CompositorAnimationUpdatePass::refresh_viewport_mapping,
         .note_throttled_animation_style_update = CompositorAnimationUpdatePass::note_throttled_animation_style_update,
     };
-    auto outcome = Animations::RustFFI::animations_document_update_compositor_animations(m_animations, &host);
+    auto outcome = Animations::RustFFI::animations_document_update_compositor_animations(m_animations, &host, m_intersection_observers.ptr(), web_rust_document_intersection_observers_collect);
 
     if (m_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing) {
         m_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing = false;
@@ -8148,96 +7897,22 @@ void Document::remove_replaced_animations()
         m_animations, this, Animations::keep_animation_alive_in, &removed_animations, Animations::web_animation_perform_host_effect);
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem-filter
-static bool is_potentially_named_element(DOM::Element const& element)
-{
-    return is<HTML::HTMLEmbedElement>(element) || is<HTML::HTMLFormElement>(element) || is<HTML::HTMLIFrameElement>(element) || is<HTML::HTMLImageElement>(element) || is<HTML::HTMLObjectElement>(element);
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem-filter
-static bool is_potentially_named_element_by_id(DOM::Element const& element)
-{
-    return is<HTML::HTMLObjectElement>(element) || is<HTML::HTMLImageElement>(element);
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem-filter
-static bool is_named_element_by_id(DOM::Element const& element)
-{
-    return is<HTML::HTMLObjectElement>(element) || (is<HTML::HTMLImageElement>(element) && element.name().has_value());
-}
-
-// NB: The potentially named elements are the only elements whose id or name can contribute a named property of
-//     Document, or a named property by name of Window. Window looks up every other element by id in the element by id
-//     map. Keeping any other element out of the list keeps the tree order insertions below cheap, which matters for
-//     documents with thousands of elements with an id, such as SVG icon sprites.
-//     Only elements in a document tree with the document as their root contribute, so an element in a shadow tree is
-//     kept out as well.
-static bool should_be_in_potentially_named_elements(DOM::Element const& element)
-{
-    return ((element.name().has_value() && is_potentially_named_element(element))
-               || (element.id().has_value() && is_potentially_named_element_by_id(element)))
-        && element.root().is_document();
-}
-
-static void insert_in_tree_order(Vector<GC::Ref<DOM::Element>>& elements, DOM::Element& element)
-{
-    for (auto& el : elements) {
-        if (el.ptr() == &element)
-            return;
-    }
-
-    auto index = elements.find_first_index_if([&](auto& existing_element) {
-        return element.compare_document_position(existing_element) & Node::DOCUMENT_POSITION_FOLLOWING;
-    });
-    if (index.has_value())
-        elements.insert(index.value(), element);
-    else
-        elements.append(element);
-}
-
 void Document::subtree_was_moved(Badge<DOM::Node>, DOM::Node& subtree, DOM::Node& old_root)
 {
     if (!subtree.is_connected())
         return;
 
     auto& new_root = subtree.root();
+    // NB: libweb_rust has moved the elements between the maps of elements by ID, see Rust/src/dom/id_map.rs, and among
+    //     the potentially named elements, see Rust/src/html/named_properties.rs.
     bool moved_ids = false;
-    bool named_elements_changed = false;
-    GC::RootVector<GC::Ref<Element>> moved_named_elements;
     subtree.for_each_shadow_including_inclusive_descendant([&](Node& node) {
-        auto* element = as_if<Element>(node);
-        if (!element)
-            return TraversalDecision::Continue;
-
-        auto id = element->id();
-        auto name = element->name();
-        if (!id.has_value() && !name.has_value())
-            return TraversalDecision::Continue;
-
-        auto& scope_root = element->root();
-        // NB: libweb_rust has moved the element between the maps of elements by ID, see Rust/src/dom/id_map.rs.
-        if (id.has_value())
+        if (auto* element = as_if<Element>(node); element && element->id().has_value()) {
             moved_ids = true;
-
-        if (m_potentially_named_elements.remove_first_matching([&](auto& existing) { return existing.ptr() == element; }))
-            named_elements_changed = true;
-        if (scope_root.is_document()
-            && ((name.has_value() && is_potentially_named_element(*element))
-                || (id.has_value() && is_potentially_named_element_by_id(*element)))) {
-            moved_named_elements.append(*element);
+            return TraversalDecision::Break;
         }
         return TraversalDecision::Continue;
     });
-
-    // NB: Remove every moved entry before reinserting any of them, so stale positions of later descendants cannot
-    //     affect where earlier descendants are inserted.
-    for (auto& element : moved_named_elements) {
-        insert_in_tree_order(m_potentially_named_elements, element);
-        named_elements_changed = true;
-    }
-
-    if (named_elements_changed)
-        did_add_supported_property_name();
 
     // NB: Form owners and SVG references must observe all of the subtree's IDs in their final scopes and order.
     // NB: libweb_rust keeps the elements with a form attribute, see Rust/src/html/form_owner.rs.
@@ -8258,16 +7933,8 @@ void Document::element_id_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> ele
     // NB: libweb_rust keeps the elements with a form attribute, see Rust/src/html/form_owner.rs.
     RustFFI::rust_html_reset_form_owners_of_elements_with_form_attribute(this);
 
-    if (should_be_in_potentially_named_elements(*element)) {
-        insert_in_tree_order(m_potentially_named_elements, element);
-        if (element->id().has_value() && is_named_element_by_id(*element))
-            did_add_supported_property_name();
-    } else {
-        (void)m_potentially_named_elements.remove_first_matching([element](auto& e) { return e == element; });
-    }
-
     // NB: libweb_rust has moved the element between the entries of the map of elements by ID, see
-    //     Rust/src/dom/id_map.rs.
+    //     Rust/src/dom/id_map.rs, and among the potentially named elements, see Rust/src/html/named_properties.rs.
     auto new_id = element->id();
     note_svg_paint_resources_changed();
     if (old_id.has_value()) {
@@ -8283,13 +7950,8 @@ void Document::element_with_id_was_added(Badge<DOM::Element>, GC::Ref<DOM::Eleme
     // NB: libweb_rust keeps the elements with a form attribute, see Rust/src/html/form_owner.rs.
     RustFFI::rust_html_reset_form_owners_of_elements_with_form_attribute(this);
 
-    if (is_potentially_named_element_by_id(*element) && element->root().is_document()) {
-        insert_in_tree_order(m_potentially_named_elements, element);
-        if (is_named_element_by_id(*element))
-            did_add_supported_property_name();
-    }
-
-    // NB: libweb_rust has put the element in the map of elements by ID, see Rust/src/dom/id_map.rs.
+    // NB: libweb_rust has put the element in the map of elements by ID, see Rust/src/dom/id_map.rs, and among the
+    //     potentially named elements, see Rust/src/html/named_properties.rs.
     if (auto id = element->id(); id.has_value()) {
         note_svg_paint_resources_changed();
         svg_resource_id_changed(*id);
@@ -8301,45 +7963,11 @@ void Document::element_with_id_was_removed(Badge<DOM::Element>, GC::Ref<DOM::Ele
     // NB: libweb_rust keeps the elements with a form attribute, see Rust/src/html/form_owner.rs.
     RustFFI::rust_html_reset_form_owners_of_elements_with_form_attribute(this);
 
-    (void)m_potentially_named_elements.remove_first_matching([element](auto& e) { return e == element; });
-
-    // NB: libweb_rust has taken the element out of the map of elements by ID, see Rust/src/dom/id_map.rs.
+    // NB: libweb_rust has taken the element out of the map of elements by ID, see Rust/src/dom/id_map.rs, and out of
+    //     the potentially named elements, see Rust/src/html/named_properties.rs.
     if (auto id = element->id(); id.has_value()) {
         note_svg_paint_resources_changed();
         svg_resource_id_changed(*id);
-    }
-}
-
-void Document::element_name_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> element)
-{
-    if (should_be_in_potentially_named_elements(*element)) {
-        insert_in_tree_order(m_potentially_named_elements, element);
-        if (element->name().has_value() && is_potentially_named_element(element))
-            did_add_supported_property_name();
-    } else {
-        (void)m_potentially_named_elements.remove_first_matching([element](auto& e) { return e == element; });
-    }
-}
-
-void Document::element_with_name_was_added(Badge<DOM::Element>, GC::Ref<DOM::Element> element)
-{
-    if (is_potentially_named_element(element) && element->root().is_document()) {
-        insert_in_tree_order(m_potentially_named_elements, element);
-        did_add_supported_property_name();
-    }
-}
-
-void Document::did_add_supported_property_name()
-{
-    Bindings::web_bindings_invalidate_property_lookup_caches_of_main_world_wrapper(this);
-}
-
-void Document::element_with_name_was_removed(Badge<DOM::Element>, GC::Ref<DOM::Element> element)
-{
-    if (is_potentially_named_element(element)) {
-        if (is_potentially_named_element_by_id(element) && element->id().has_value())
-            return;
-        (void)m_potentially_named_elements.remove_first_matching([element](auto& e) { return e == element; });
     }
 }
 
@@ -8421,37 +8049,6 @@ GC::Ptr<Element const> Document::scrolling_element() const
 
     // 3. Return null.
     return nullptr;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
-// NB: libweb_rust works out the names, see Rust/src/html/named_properties.rs.
-Vector<Utf16FlyString> Document::supported_property_names() const
-{
-    Vector<Utf16FlyString> names;
-    static_assert(sizeof(GC::Ref<Element>) == sizeof(Node const*));
-    RustFFI::rust_html_document_supported_property_names(reinterpret_cast<Node const* const*>(m_potentially_named_elements.data()), m_potentially_named_elements.size(), &names, [](void* names, size_t name) {
-        static_cast<Vector<Utf16FlyString>*>(names)->append(Utf16FlyString::from_raw(name));
-    });
-    return names;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem-filter
-// NB: libweb_rust matches the element, see Rust/src/html/named_properties.rs.
-bool Document::is_named_element_with_name(Element const& element, Utf16FlyString const& name)
-{
-    return RustFFI::rust_html_is_named_element_with_name(&element, name.raw_identity());
-}
-
-GC::RootVector<GC::Ref<DOM::Element>> Document::named_elements_with_name(Utf16FlyString const& name) const
-{
-    GC::RootVector<GC::Ref<DOM::Element>> named_elements;
-
-    for (auto const& element : potentially_named_elements()) {
-        if (is_named_element_with_name(element, name))
-            named_elements.append(element);
-    }
-
-    return named_elements;
 }
 
 // NB: The steps of the rendering update that gather and broadcast the resize observations are in
@@ -8688,63 +8285,25 @@ Vector<GC::Root<Range>> Document::find_matching_text(Utf16View query, CaseSensit
     if (!layout_node(read))
         return {};
 
-    struct Search {
-        GC::Ref<Document> document;
-        Optional<BoundaryPoint> const& search_start;
-        Vector<GC::Root<Range>> matches;
+    // NB: The search compares positions in the flat tree, which reads the assigned nodes of slots.
+    if (search_start.has_value())
+        assign_slottables_if_needed();
 
-        DOM::Text* text_node(u32 identity) const
-        {
-            return as_if<DOM::Text>(document->style_computer().node_for_style_node(CSS::StyleNodeID { identity }).ptr());
-        }
-    };
-    Search search { *this, search_start, {} };
-    auto compare_to_search_start = [](void* context, u32 identity, size_t offset) -> i8 {
-        auto& search = *static_cast<Search*>(context);
-        auto* text = search.text_node(identity);
-        if (!text)
-            return 1;
-        auto position = position_of_boundary_point_relative_to_other_boundary_point_in_flat_tree({ *text, static_cast<WebIDL::UnsignedLong>(offset) }, *search.search_start);
-        if (!position.has_value())
-            return 1;
-        switch (*position) {
-        case RelativeBoundaryPointPosition::Before:
-            return -1;
-        case RelativeBoundaryPointPosition::Equal:
-            return 0;
-        case RelativeBoundaryPointPosition::After:
-            return 1;
-        }
-        VERIFY_NOT_REACHED();
-    };
     auto query_view = Layout::RustFFI::FfiUtf16View {
         .latin1 = query.has_latin1_storage() ? query.latin1_span().data() : nullptr,
         .utf16 = query.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(query.utf16_span().data()),
         .length = query.length_in_code_units(),
     };
+    // NB: libweb_rust finds the matches and the text nodes they lie in, see Rust/src/layout/script_entries.rs.
+    Vector<GC::Root<Range>> matches;
     Layout::RustFFI::layout_script_find_matching_text(
-        layout_node(read)->document_host(), Layout::Node::slot_id(layout_node(read)), query_view,
+        layout_node(read)->document_host(), Layout::Node::slot_id(layout_node(read)), this, query_view,
         case_sensitivity == CaseSensitivity::CaseSensitive,
-        [](void* context, u32 identity) {
-            // Inert text is excluded from find-in-page.
-            auto const* text = static_cast<Search*>(context)->text_node(identity);
-            return text && !text->is_inert();
-        },
-        search_start.has_value() ? +compare_to_search_start : nullptr, first_match_only,
-        &search, [](void* context, Layout::RustFFI::FfiDomTextRange match) {
-            auto& search = *static_cast<Search*>(context);
-            auto* start = search.text_node(match.start_text_node);
-            auto* end = search.text_node(match.end_text_node);
-            if (!start || !end || &start->root() != &end->root()
-                || !start->is_connected() || !end->is_connected()
-                || match.start_offset > start->length() || match.end_offset > end->length())
-                return false;
-            if (start != end && !end->is_following(*start))
-                return false;
-            search.matches.append(Range::create(*start, match.start_offset, *end, match.end_offset));
-            return true; });
-
-    return move(search.matches);
+        search_start.has_value() ? search_start->node.ptr() : nullptr, search_start.has_value() ? search_start->offset : 0,
+        first_match_only, &matches, [](void* context, Node const* start, size_t start_offset, Node const* end, size_t end_offset) {
+            static_cast<Vector<GC::Root<Range>>*>(context)->append(Range::create(const_cast<Node&>(*start), start_offset, const_cast<Node&>(*end), end_offset));
+        });
+    return matches;
 }
 
 // https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots
@@ -10229,57 +9788,6 @@ bool Document::tree_references_element_from_aria(Node const& root, Element const
     return result;
 }
 
-}
-
-namespace Web::Bindings {
-
-GC::Ref<CSS::StyleSheetList> style_sheets(DOM::Document& document)
-{
-    return document.style_sheets();
-}
-
-}
-
-extern "C" {
-
-// Called by the Rust bindings of Document, see Bindings/Rust/src/html/named_items.rs. Writes the named item of the
-// document to `out_item`, and returns its kind.
-WEB_API u8 web_dom_document_named_item(Web::DOM::Document const&, FlatPtr name, void** out_item);
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
-u8 web_dom_document_named_item(Web::DOM::Document const& document, FlatPtr name, void** out_item)
-{
-    using namespace Web;
-    Bindings::LentUtf16FlyString lent_name { name };
-
-    // 1. Let elements be the list of named elements with the name name that are in a document tree with the Document as their root.
-    // NOTE: There will be at least one such element, since the algorithm would otherwise not have been invoked by Web IDL.
-    auto elements = document.named_elements_with_name(*lent_name);
-
-    // 2. If elements has only one element, and that element is an iframe element, and that iframe element's content navigable is not null,
-    //    then return the active WindowProxy of the element's content navigable.
-    if (elements.size() == 1 && is<HTML::HTMLIFrameElement>(*elements.first())) {
-        auto& iframe_element = static_cast<HTML::HTMLIFrameElement&>(*elements.first());
-        if (iframe_element.content_navigable() != nullptr) {
-            auto window_proxy = iframe_element.content_navigable()->active_window_proxy();
-            if (!window_proxy)
-                return to_underlying(HTML::NamedItemKind::None);
-            *out_item = window_proxy.ptr();
-            return to_underlying(HTML::NamedItemKind::WindowProxy);
-        }
-    }
-
-    // 3. Otherwise, if elements has only one element, return that element.
-    if (elements.size() == 1) {
-        *out_item = static_cast<Bindings::Wrappable*>(elements.first().ptr());
-        return to_underlying(HTML::NamedItemKind::Wrappable);
-    }
-
-    // 4. Otherwise return an HTMLCollection rooted at the Document node, whose filter matches only named elements with the name name.
-    auto collection = DOM::HTMLCollection::create(*const_cast<DOM::Document*>(&document), DOM::HTMLCollection::Scope::Descendants, { .filter = DOM::RustFFI::CollectionFilter::NamedElementsOfDocument, .name = *lent_name });
-    *out_item = static_cast<Bindings::RustInterfaceCell*>(collection.ptr());
-    return to_underlying(HTML::NamedItemKind::HTMLCollection);
-}
 }
 
 namespace Web::DOM {

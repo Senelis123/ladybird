@@ -26,7 +26,7 @@ use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::hook_exception_in_realm;
 use crate::bindings::environment_settings_object::relevant_settings_object;
-use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
@@ -39,7 +39,9 @@ use crate::bindings::world::{StoredPromise, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::abort_controller::AbortController;
 use crate::dom::document::CppDocument;
+use crate::dom::event::Event;
 use crate::dom::event::EventInit;
+use crate::dom::event::EventInterface;
 use crate::html::exception_reporting::extract_error_information;
 use crate::html::navigate_event::{InterceptionState, NavigateEvent, NavigateEventFields, dom_exception};
 use crate::html::navigation_activation::NavigationActivation;
@@ -51,8 +53,7 @@ use crate::html::navigation_transition::NavigationTransition;
 use crate::html::navigation_type::NavigationType;
 use crate::html::session_history_entry::SessionHistoryEntry;
 use crate::html::structured_serialize::structured_serialize_for_storage;
-use crate::webidl::dom_exception::DOMExceptionFields;
-use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
+use crate::webidl::quota_exceeded_error;
 use crate::xhr::form_data::FormData;
 
 unsafe extern "C" {
@@ -354,18 +355,11 @@ pub(crate) fn structured_serialize_session_history_state(
 
     let serialized = structured_serialize_for_storage(cx, value)?;
     if serialized.len() > MAXIMUM_SIZE {
-        let fields = QuotaExceededErrorFields {
-            dom_exception: DOMExceptionFields {
-                name: Utf16String::from_utf8("QuotaExceededError"),
-                message: Utf16String::from_utf8(&format!(
-                    "Serialized state is {} bytes, more than the {MAXIMUM_SIZE} bytes a session history entry can hold",
-                    serialized.len()
-                )),
-            },
-            quota: None,
-            requested: None,
-        };
-        let error = quota_exceeded_error::create(cx.realm(), &fields);
+        let message = Utf16String::from_utf8(&format!(
+            "Serialized state is {} bytes, more than the {MAXIMUM_SIZE} bytes a session history entry can hold",
+            serialized.len()
+        ));
+        let error = quota_exceeded_error::create(cx.realm(), message);
         return Err(Exception::Thrown(Throw::new(Value::from_object(error))));
     }
     Ok(serialized)
@@ -543,7 +537,7 @@ impl Navigation {
             navigation_type,
             from,
         );
-        self.event_target.dispatch_event(event.event());
+        self.event_target.dispatch_event(event);
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-transition
@@ -1159,8 +1153,8 @@ impl Navigation {
 
         // 6. If event's dispatch flag is set, then set event's canceled flag to true.
         // AD-HOC: Only when event's cancelable attribute value is true. See https://github.com/whatwg/html/pull/13321
-        if event.event().dispatched() && event.event().cancelable() {
-            event.event().set_canceled();
+        if event.event().core().dispatch() && event.event().core().cancelable() {
+            event.event().core().set_canceled();
         }
 
         // 7. Abort event given error.
@@ -1203,7 +1197,7 @@ impl Navigation {
             //    according to errorInfo.
             let error_info = extract_error_information(vm, reason);
             let event = error_info.create_error_event(vm, realm, "navigateerror", false);
-            self.event_target.dispatch_event(event.event());
+            self.event_target.dispatch_event(event);
 
             // 8. If navigation's transition is null, then return.
             let Some(transition) = self.transition.get() else {
@@ -1372,8 +1366,8 @@ impl Navigation {
                 event.finish(vm, true);
 
                 // 7. Fire an event named navigatesuccess at navigation.
-                let navigatesuccess = CppEvent::create(navigation.realm(), "navigatesuccess", false, false, false);
-                navigation.event_target.dispatch_event(&navigatesuccess);
+                let navigatesuccess = Event::create(navigation.realm(), "navigatesuccess", false, false, false);
+                navigation.event_target.dispatch_event(navigatesuccess);
 
                 // 8. If navigation's transition is not null, then resolve navigation's transition's finished promise with undefined.
                 if let Some(transition) = navigation.transition.get() {
@@ -1622,7 +1616,7 @@ impl Navigation {
             .set(false);
 
         // 27. Let dispatchResult be the result of dispatching event at navigation.
-        let dispatch_result = self.event_target.dispatch_event(event.event());
+        let dispatch_result = self.event_target.dispatch_event(event);
 
         // 28. If dispatchResult is false:
         if !dispatch_result {
@@ -2214,8 +2208,8 @@ impl Navigation {
             for index in 0..disposed_nhes.len() {
                 let disposed_nhe = disposed_nhes.get(index).expect("the index is in bounds");
                 // 1. Fire an event named dispose at disposedNHE.
-                let dispose = CppEvent::create(realm, "dispose", false, false, false);
-                disposed_nhe.event_target().dispatch_event(&dispose);
+                let dispose = Event::create(realm, "dispose", false, false, false);
+                disposed_nhe.event_target().dispatch_event(dispose);
             }
 
             // 14. Run the navigate event intercept commit handler steps given navigation, navigateEvent, and apiMethodTracker.

@@ -49,7 +49,6 @@
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/ViewportClient.h>
-#include <LibWeb/DOM/WeakCellRegistry.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/DocumentReadyState.h>
@@ -457,9 +456,6 @@ public:
     CSS::FontComputer& font_computer() { return *m_font_computer; }
     CSS::FontComputer const& font_computer() const { return *m_font_computer; }
 
-    CSS::StyleSheetList& style_sheets();
-    CSS::StyleSheetList const& style_sheets() const;
-
     Optional<Utf16String> get_style_sheet_source(CSS::StyleSheetIdentifier const&) const;
 
     virtual Utf16FlyString node_name() const override { return "#document"_utf16_fly_string; }
@@ -678,10 +674,6 @@ public:
     // Whether the last layout committed a box whose `content-visibility` is `auto`.
     bool has_boxes_with_auto_content_visibility() const;
 
-    GC::Ref<NodeList> get_elements_by_name(Utf16View);
-
-    GC::Ref<HTML::HTMLAllCollection> all();
-
     // https://drafts.csswg.org/css-font-loading/#font-source
     GC::Ref<CSS::FontFaceSet> fonts();
     GC::Ref<CSS::HighlightRegistry> highlight_registry();
@@ -695,8 +687,6 @@ public:
     HTML::EnvironmentSettingsObject& relevant_settings_object() const;
 
     GC::Ref<Text> create_text_node(Utf16String data);
-
-    GC::Ref<Range> create_range();
 
     HTML::ScriptRegistry& script_registry() { return m_script_registry; }
     HTML::ScriptRegistry const& script_registry() const { return m_script_registry; }
@@ -754,9 +744,6 @@ public:
 
     // https://dom.spec.whatwg.org/#xml-document
     bool is_xml_document() const { return document_type() == Type::XML; }
-
-    // Registers the live ranges of old_document whose start node is in this document with this document.
-    void take_over_live_ranges(Document& old_document);
 
     DocumentType const* doctype() const;
 
@@ -870,10 +857,6 @@ public:
     bool completely_loaded_deferred() const { return m_completely_loaded_deferred; }
     void queue_navigation_timing_entry();
 
-    DOMImplementation* implementation();
-
-    // https://wicg.github.io/scroll-to-text-fragment/#feature-detectability
-    GC::Ref<FragmentDirective> fragment_directive();
     // NB: The fragment directive whose text directives are pending, or the empty string where it holds none.
     Optional<String> const& pending_text_directives() const { return m_pending_text_directives; }
     void clear_pending_text_directives();
@@ -1017,13 +1000,6 @@ public:
     u64 parser_generation() const { return m_document_core.parser_generation; }
 
     [[nodiscard]] bool is_temporary_document_for_fragment_parsing() const { return m_temporary_document_for_fragment_parsing; }
-
-    void attach_range(Badge<Range>, Range&);
-    void detach_range(Badge<Range>, Range&);
-
-    // Tells the selection and the highlights of each live range whose boundary point libweb_rust set while running the
-    // live range pre-remove steps of the change.
-    void live_range_boundary_points_set();
 
     void register_document_observer(Badge<DocumentObserver>, DocumentObserver&);
     void unregister_document_observer(Badge<DocumentObserver>, DocumentObserver&);
@@ -1296,10 +1272,6 @@ public:
     // https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
     DOM::RustFFI::AvailableImages const& list_of_available_images() const { return *m_list_of_available_images; }
 
-    // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
-    GC::Ptr<GC::ForeignCell> map_of_preloaded_resources() const { return m_map_of_preloaded_resources; }
-    void set_map_of_preloaded_resources(GC::ForeignCell& preloads) { m_map_of_preloaded_resources = preloads; }
-
     bool has_intersection_observation_targets() const;
 
     bool has_resize_observers() const;
@@ -1396,9 +1368,6 @@ public:
     void element_id_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> element, Optional<Utf16FlyString> old_id);
     void element_with_id_was_added(Badge<DOM::Element>, GC::Ref<DOM::Element> element);
     void element_with_id_was_removed(Badge<DOM::Element>, GC::Ref<DOM::Element> element);
-    void element_name_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> element);
-    void element_with_name_was_added(Badge<DOM::Element>, GC::Ref<DOM::Element> element);
-    void element_with_name_was_removed(Badge<DOM::Element>, GC::Ref<DOM::Element> element);
 
     // https://drafts.csswg.org/css-anchor-position-1/#determining
     AnchorNameMap& anchor_name_map() { return m_anchor_name_map; }
@@ -1473,11 +1442,6 @@ public:
     [[nodiscard]] bool may_have_dom_paint_facts() const { return m_may_have_dom_paint_facts; }
 
     [[nodiscard]] Vector<Compositing::RustFFI::NodeSlotId> collect_scroll_snap_containers(Layout::BegunRead const& read);
-
-    virtual Vector<Utf16FlyString> supported_property_names() const override;
-    Vector<GC::Ref<DOM::Element>> const& potentially_named_elements() const { return m_potentially_named_elements; }
-    GC::RootVector<GC::Ref<DOM::Element>> named_elements_with_name(Utf16FlyString const&) const;
-    static bool is_named_element_with_name(Element const&, Utf16FlyString const&);
 
     void gather_active_resize_observations_at_depth(size_t depth, u64 rendering_update_serial);
     [[nodiscard]] size_t broadcast_active_resize_observations();
@@ -1796,7 +1760,6 @@ private:
     [[nodiscard]] LayoutForGeometryRead prepare_geometry_read(Element const&, Layout::BegunRead const&);
     [[nodiscard]] Optional<Compositing::RustFFI::NodeSlotId> committed_box_of_element(Element const&, UpdateLayoutReason, Layout::BegunRead const&, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in);
 
-    void did_add_supported_property_name();
     friend struct AdoptedStyleSheetsAccess;
     friend class CSS::StyleScope;
     friend struct CompositorAnimationUpdatePass;
@@ -1893,7 +1856,6 @@ private:
     GC::Ref<Page> m_page;
     GC::Ptr<CSS::StyleComputer> m_style_computer;
     GC::Ptr<CSS::FontComputer> m_font_computer;
-    GC::Ptr<CSS::StyleSheetList> m_style_sheets;
     GC::Ptr<Node> m_active_favicon;
     struct FallbackSVGFavicon {
         GC::Ref<HTML::DecodedImageData> image;
@@ -2001,7 +1963,6 @@ private:
     u64 m_animated_custom_property_moves_in_stabilization_epoch { 0 };
     HashMap<CSS::StyleNodeID, u64> m_size_container_moves_in_stabilization_epoch;
     GC::Ptr<Document> m_associated_inert_template_document;
-    GC::Ptr<Document> m_appropriate_template_contents_owner_document;
 
     bool m_has_service_worker_jobs_waiting_for_dom_content_loaded { false };
     Utf16FlyString m_content_type { "application/xml"_utf16_fly_string };
@@ -2010,8 +1971,6 @@ private:
     bool m_ready_for_post_load_tasks { false };
     bool m_opened_contents_still_loading { false };
 
-    GC::Ptr<DOMImplementation> m_implementation;
-    GC::Ptr<FragmentDirective> m_fragment_directive;
     Optional<String> m_pending_text_directives;
     Vector<GC::Ref<Range>> m_text_fragment_ranges;
     bool m_pending_text_directive_scroll_allowed { false };
@@ -2096,11 +2055,6 @@ private:
     // The inputs the style update that flew was sealed with, which its drain takes its reactions in against.
     Optional<CSS::StyleUpdateInputs> m_flown_style_update_inputs;
 
-    // https://dom.spec.whatwg.org/#concept-live-range
-    // NB: A live range keeps its owner document alive, and this keeps the live ranges weakly, so that libweb_rust can
-    //     walk them in place, see Rust/src/dom/weak_cells.rs.
-    LazyWeakCellRegistry<Range> m_live_ranges;
-
     // Document should not visit DocumentObserver to avoid leaks.
     // It's responsibility of object that requires DocumentObserver to keep it alive.
     GC::WeakHashSet<DocumentObserver> m_document_observers;
@@ -2123,8 +2077,6 @@ private:
 
     // https://dom.spec.whatwg.org/#concept-document-origin
     URL::Origin m_origin { URL::Origin::create_opaque() };
-
-    GC::Ptr<HTML::HTMLAllCollection> m_all;
 
     // https://drafts.csswg.org/css-font-loading/#font-source
     GC::Ref<CSS::FontFaceSet> m_fonts;
@@ -2210,9 +2162,6 @@ private:
     // NB: libweb_rust keeps the list, which the document owns.
     DOM::RustFFI::AvailableImages* m_list_of_available_images { nullptr };
 
-    // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
-    GC::Ptr<GC::ForeignCell> m_map_of_preloaded_resources;
-
     GC::Ptr<CSS::VisualViewport> m_visual_viewport;
 
     GC::Ptr<GC::ForeignCell> m_intersection_observers;
@@ -2278,8 +2227,6 @@ private:
     };
     ParserStartHold m_parser_start_hold { ParserStartHold::None };
     GC::Ptr<Platform::Timer> m_parser_start_hold_cap;
-
-    Vector<GC::Ref<DOM::Element>> m_potentially_named_elements;
 
     // The elements whose CSS box's `clip-path` named each id when their style was last published.
     HashMap<Utf16FlyString, GC::WeakHashSet<Element>> m_css_box_svg_resource_referrers;

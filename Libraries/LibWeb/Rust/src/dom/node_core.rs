@@ -21,11 +21,11 @@ use super::element_tree_positions::ElementTreePositionsField;
 use super::event_target::EventTargetMember;
 use super::id_map::IdMapField;
 use super::node_ref::NodeRef;
+use super::slots::NodeListField;
 use super::strings::FlyStringField;
 use super::strings::OptionalStringField;
 use super::strings::StringField;
 use super::trace::WrappableMember;
-use super::weak_cells::WeakCellRegistryField;
 use super::weak_cells::WeakCoreListField;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style::tree::TreeScopeID;
@@ -320,7 +320,7 @@ pub struct TextCore {
 pub const TEXT_NO_MAX_LENGTH: u32 = u32::MAX;
 
 /// Where DOM::Text::RareData keeps its TextCore, in bytes from its start, which Text.cpp asserts.
-pub const TEXT_RARE_DATA_CORE_OFFSET: usize = 88;
+pub const TEXT_RARE_DATA_CORE_OFFSET: usize = 80;
 
 impl TextCore {
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot
@@ -615,11 +615,10 @@ pub struct DocumentCore {
     /// How many registered observers were appended to the registered observer lists of nodes whose node document is
     /// the document, wrapping, in what was padding before the live ranges, see mutation_observers.rs.
     registered_observer_appends: Cell<u32>,
-    /// The live ranges whose start node's node document is the document, as its DOM::WeakCellRegistry of them mirrors
-    /// them, see weak_cells.rs.
+    /// The live ranges whose start node's node document is the document, see range.rs.
     /// https://dom.spec.whatwg.org/#concept-live-range
     #[gc(untraced = "the document holds its live ranges weakly")]
-    live_ranges: WeakCellRegistryField,
+    live_ranges: WeakCoreListField,
     /// The NodeIterator objects whose root's node document is the document, see traversal.rs.
     /// https://dom.spec.whatwg.org/#nodeiterator
     #[gc(untraced = "the document holds its NodeIterators weakly")]
@@ -704,6 +703,8 @@ pub struct DocumentCore {
     /// The Picture-in-Picture element of the document, which C++ sets.
     /// https://w3c.github.io/picture-in-picture/#picture-in-picture-element
     picture_in_picture_element: ElementMember,
+    /// The potentially named elements of the document, in tree order, see html/named_properties.rs.
+    potentially_named_elements: NodeListField,
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
@@ -717,7 +718,7 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags and the visibility state take what was
 //     padding.
-const _: () = assert!(size_of::<DocumentCore>() == 264);
+const _: () = assert!(size_of::<DocumentCore>() == 280);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -738,7 +739,7 @@ impl DocumentCore {
             window: WindowMember(EventTargetMember::null()),
             current_script: ElementMember::new(None),
             registered_observer_appends: Cell::new(0),
-            live_ranges: WeakCellRegistryField::empty(),
+            live_ranges: WeakCoreListField::empty(),
             node_iterators: WeakCoreListField::empty(),
             node_tree_version: Cell::new(0),
             element_tree_version: Cell::new(0),
@@ -778,6 +779,7 @@ impl DocumentCore {
             style_environment_version: Cell::new(0),
             style_scope: StyleScopeField::new(),
             picture_in_picture_element: ElementMember::new(None),
+            potentially_named_elements: NodeListField::new(),
         }
     }
 
@@ -805,16 +807,24 @@ impl DocumentCore {
     ///
     /// # Safety
     ///
-    /// The core must be that of a document that is being destroyed, and nothing may read the map or the NodeIterators
-    /// after.
+    /// The core must be that of a document that is being destroyed, and nothing may read the map, the live ranges or the
+    /// NodeIterators after.
     pub(super) unsafe fn release(&self, main_thread: &mut MainThread<'_>) {
         self.style_scope.release();
         self.ids.release(main_thread);
+        self.live_ranges.release();
         self.node_iterators.release();
         self.element_tree_positions.release();
         // SAFETY: Nothing reads the editing state of a document that is being destroyed.
         unsafe { self.editing.release() };
         self.parser_end_state.set(None);
+        self.potentially_named_elements.free();
+    }
+
+    /// The potentially named elements of the document, see html/named_properties.rs.
+    #[inline(always)]
+    pub(crate) fn potentially_named_elements(&self) -> &NodeListField {
+        &self.potentially_named_elements
     }
 
     /// The cell of the selection associated with the document, whatever its browsing context.
@@ -1255,7 +1265,7 @@ impl DocumentCore {
     }
 
     #[inline(always)]
-    pub fn live_ranges(&self) -> &WeakCellRegistryField {
+    pub fn live_ranges(&self) -> &WeakCoreListField {
         &self.live_ranges
     }
 
@@ -1378,6 +1388,8 @@ impl CppNodeFlags {
     }
 }
 
+/// Whether an element or Text node holds an assigned slot, see DOM::SlottableMixin::set_assigned_slot().
+pub(crate) const CPP_NODE_HAS_ASSIGNED_SLOT: u8 = 1 << 2;
 /// Whether the node and its subtree wait to arrive in the style engine, see DOM::Node::style_arrival_pending().
 pub(crate) const CPP_NODE_STYLE_ARRIVAL_PENDING: u8 = 1 << 4;
 /// Whether a shadow-including descendant waits to arrive, see DOM::Node::descendant_style_arrival_pending().
@@ -1738,13 +1750,6 @@ impl TreeVersions {
     #[inline(always)]
     pub(super) fn set_character_data_version(&self, version: u64) {
         self.character_data_version.set(version);
-    }
-}
-
-#[cfg(test)]
-impl NodeMember {
-    pub(crate) fn null_for_test() -> Self {
-        Self(Cell::new(0))
     }
 }
 

@@ -65,8 +65,7 @@ fn generate_specializations(
 ) -> GeneratorResult {
     let mut emit = |form: &InstructionDefinition, condition: &str, constants: &[String]| -> GeneratorResult {
         let values = form
-            .fields
-            .iter()
+            .typed_fields()
             .map(|field| rust_field_name(&field.name))
             .map(|name| {
                 if constants.contains(&name) {
@@ -155,6 +154,12 @@ fn generate_instruction_dump_from_bytes(
                 continue;
             }
 
+            if ty == "EnvironmentCoordinate" || rname == "import_index" {
+                writeln!(
+                    w,
+                    "            dumper.append_piece(|dumper| dumper.append_binding_name_quoted());"
+                )?;
+            }
             match ty {
                 "Operand" => writeln!(
                     w,
@@ -191,6 +196,10 @@ fn generate_instruction_dump_from_bytes(
                     writeln!(w, "                dumper.append(\")\\u{{1b}}[0m\");")?;
                     writeln!(w, "            }}")?;
                 }
+                "TemplateObjectCacheIndex" => writeln!(
+                    w,
+                    "            dumper.append_piece(|dumper| dumper.append_template_strings({rname}));"
+                )?,
                 "StringTableIndex" => writeln!(
                     w,
                     "            dumper.append_piece(|dumper| dumper.append_string({rname}.0));"
@@ -203,10 +212,6 @@ fn generate_instruction_dump_from_bytes(
                     )?;
                     writeln!(w, "            }}")?;
                 }
-                "EnvironmentCoordinate" => writeln!(
-                    w,
-                    "            dumper.append_piece(|dumper| dumper.append_binding_name_quoted());"
-                )?,
                 "bool" => writeln!(
                     w,
                     "            dumper.append_piece(|dumper| dumper.append_bool(\"{rname}\", {rname}));"

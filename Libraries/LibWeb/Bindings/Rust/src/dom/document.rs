@@ -15,8 +15,8 @@ use liburl_rust::origin::{Host, Origin};
 use liburl_rust::{FfiOrigin, FfiUrlHost, Url};
 use libweb_rust::dom::bindings::{
     self as dom_bindings, AdoptNodeError, CollectionFilter, CreateCDATASectionError, CreateElementError,
-    CreateProcessingInstructionError, DocumentBodyColor, DocumentParser, HookException, ImportNodeError,
-    OnMainThreadByContract, RangeCell, SetBodyError,
+    CreateProcessingInstructionError, DocumentBodyColor, DocumentParser, HookException, ImportNodeError, KeptObject,
+    OnMainThreadByContract, SetBodyError,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::node_classes;
@@ -25,7 +25,7 @@ use libweb_rust::editing::exec_command::{self, ExecCommandError, QueryCommand};
 use libweb_rust::html::custom_element_registry::RawCustomElementRegistry;
 use libweb_rust::web_animations::TimelineRecordRef;
 
-use super::document_or_shadow_root::{NodeCollection, node_collection};
+use super::collection::new_collection;
 use super::dom_implementation::DOMImplementation;
 use super::fragment_directive::FragmentDirective;
 use super::node::node_of;
@@ -44,12 +44,11 @@ use crate::bindings::conversions::{
 };
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class, vm_of_cell};
 use crate::bindings::dom_node::{
-    DomNode, check_validity, dom_exception, hook_exception, kept_collection, validate_and_extract_exception,
-    validity_exception, wrapped_cpp_object,
+    DomNode, check_validity, dom_exception, hook_exception, kept_collection, kept_object,
+    validate_and_extract_exception, validity_exception,
 };
-use crate::bindings::dom_range::DomRange;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, on_url, relevant_settings_object};
-use crate::bindings::event_target::{CppEvent, UIEventKind, current_high_resolution_time_of_node_document};
+use crate::bindings::event_target::current_high_resolution_time_of_node_document;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
@@ -58,12 +57,13 @@ use crate::bindings::world::StoredPromise;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::css::font_face_set::FontFaceSet;
 use crate::dom::custom_event::create_custom_event_for_create_event;
-use crate::dom::event::create_event_for_create_event;
+use crate::dom::event::{AnyEvent, Event};
 use crate::dom::html_collection::HTMLCollection;
 use crate::dom::node_list::NodeList;
+use crate::dom::range::Range;
 use crate::html::before_unload_event::create_before_unload_event_for_create_event;
 use crate::html::custom_element_registry::CustomElementRegistry;
-use crate::html::drag_event::initialize_drag_event_for_create_event;
+use crate::html::drag_event::DragEvent;
 use crate::html::exports::create_storage_event_for_create_event;
 use crate::html::hash_change_event::create_hash_change_event_for_create_event;
 use crate::html::html_all_collection::HTMLAllCollection;
@@ -88,13 +88,13 @@ use crate::trusted_types::trusted_type_policy::{
     DocumentType, TrustedTypeName, TrustedTypeOrString, get_trusted_type_compliant_input,
     get_trusted_type_compliant_string_for_script,
 };
-use crate::ui_events::composition_event::initialize_composition_event_for_create_event;
-use crate::ui_events::focus_event::initialize_focus_event;
-use crate::ui_events::keyboard_event::initialize_keyboard_event_for_create_event;
-use crate::ui_events::mouse_event::initialize_mouse_event_for_create_event;
-use crate::ui_events::text_event::initialize_text_event_for_create_event;
-use crate::ui_events::touch_event::initialize_touch_event_for_create_event;
-use crate::ui_events::ui_event::create_ui_event_for_create_event;
+use crate::ui_events::composition_event::CompositionEvent;
+use crate::ui_events::focus_event::FocusEvent;
+use crate::ui_events::keyboard_event::create_keyboard_event_for_create_event;
+use crate::ui_events::mouse_event::MouseEvent;
+use crate::ui_events::text_event::TextEvent;
+use crate::ui_events::touch_event::create_touch_event_for_create_event;
+use crate::ui_events::ui_event::UIEvent;
 use crate::x_path::x_path_expression::XPathExpression;
 use crate::x_path::x_path_result::XPathResult;
 use crate::x_path::{self, XPathNSResolver};
@@ -948,12 +948,8 @@ enum DocumentSetString {
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum DocumentObject {
-    Implementation = 0,
-    FragmentDirective = 1,
-    All = 2,
-    Fonts = 3,
-    Selection = 4,
-    Range = 5,
+    Fonts = 0,
+    Selection = 1,
 }
 
 /// The steps of a document without arguments that web_dom_document_run() runs.
@@ -1187,11 +1183,11 @@ fn set_document_string(this: &DomNode, which: DocumentSetString, value: &Utf16St
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-implementation
-pub(crate) fn implementation(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMImplementation>> {
-    // SAFETY: The node is a live document, which keeps its DOMImplementation.
-    let implementation = unsafe { web_dom_document_object(document_ptr(this), DocumentObject::Implementation) };
-    // SAFETY: LibWeb returns the cell of a live DOMImplementation.
-    Ok(unsafe { cell_from_abi(implementation) })
+pub(crate) fn implementation(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMImplementation>> {
+    Ok(kept_object(this, cx, KeptObject::Implementation, |vm| {
+        // SAFETY: The node is a live document.
+        DOMImplementation::create(vm, unsafe { CppDocument::from_raw(document_ptr(this)) })
+    }))
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-compatmode
@@ -1203,11 +1199,13 @@ pub(crate) fn compat_mode(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdl
 }
 
 /// https://wicg.github.io/scroll-to-text-fragment/#dom-document-fragmentdirective
-pub(crate) fn fragment_directive(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<FragmentDirective>> {
-    // SAFETY: The node is a live document, which keeps its FragmentDirective.
-    let fragment_directive = unsafe { web_dom_document_object(document_ptr(this), DocumentObject::FragmentDirective) };
-    // SAFETY: LibWeb returns the cell of a live FragmentDirective.
-    Ok(unsafe { cell_from_abi(fragment_directive) })
+pub(crate) fn fragment_directive(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<FragmentDirective>> {
+    Ok(kept_object(
+        this,
+        cx,
+        KeptObject::FragmentDirective,
+        FragmentDirective::create,
+    ))
 }
 
 /// https://html.spec.whatwg.org/multipage/browsers.html#dom-document-domain
@@ -1276,11 +1274,8 @@ pub(crate) fn visibility_state(this: &DomNode, cx: &BrandedCallContext<'_>) -> W
 }
 
 /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-all
-pub(crate) fn all(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLAllCollection>> {
-    // SAFETY: The node is a live document, which keeps its HTMLAllCollection.
-    let all = unsafe { web_dom_document_object(document_ptr(this), DocumentObject::All) };
-    // SAFETY: LibWeb returns the cell of a live HTMLAllCollection.
-    Ok(unsafe { cell_from_abi(all) })
+pub(crate) fn all(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLAllCollection>> {
+    Ok(crate::html::html_all_collection::all(this, cx))
 }
 
 /// https://w3c.github.io/picture-in-picture/#dom-document-pictureinpictureenabled
@@ -1409,91 +1404,68 @@ pub(crate) fn create_event(
     this: &DomNode,
     cx: &BrandedCallContext<'_>,
     interface: Utf16String,
-) -> WebIdlResult<CppInterface> {
+) -> WebIdlResult<AnyEvent> {
     let vm = cx.vm();
     // SAFETY: The node is a live document.
     let time_stamp = unsafe { current_high_resolution_time_of_node_document(document_ptr(this)) };
 
-    // NB: A RustUIEvent whose type is the empty string, for an object of an interface that inherits from UIEvent to own.
-    let ui_event = |kind| {
-        // SAFETY: The view is null.
-        unsafe {
-            CppEvent::create_ui_event_for_owner_at(
-                time_stamp,
-                &Utf16String::default(),
-                false,
-                false,
-                false,
-                core::ptr::null_mut(),
-                0,
-                kind,
-            )
-        }
-    };
-    let owned_by = |initialize: fn(&Vm, CppEvent), kind| {
-        let event = ui_event(kind);
-        let cell = event.as_ptr();
-        initialize(vm, event);
-        cell
-    };
-
     // NB: This is named event here, since we do step 5 and 6 as soon as possible for each case.
     // 1. Let constructor be null.
-    let mut event = core::ptr::null_mut();
+    let mut event: Option<AnyEvent> = None;
 
     // 2. If interface is an ASCII case-insensitive match for any of the strings in the first column in the following
     //    table, then set constructor to the interface in the second column on the same row as the matching string:
     if let Utf16StringUnits::Ascii(interface) = interface.as_units() {
         let is = |name: &str| interface.eq_ignore_ascii_case(name.as_bytes());
         if is("beforeunloadevent") {
-            event = create_before_unload_event_for_create_event(vm, time_stamp);
+            event = Some(create_before_unload_event_for_create_event(vm, time_stamp).into());
         } else if is("compositionevent") {
-            event = owned_by(initialize_composition_event_for_create_event, UIEventKind::UIEvent);
+            event = Some(CompositionEvent::create_for_create_event(vm, time_stamp).into());
         } else if is("customevent") {
-            event = create_custom_event_for_create_event(vm, time_stamp);
+            event = Some(create_custom_event_for_create_event(vm, time_stamp).into());
         } else if is("devicemotionevent") {
             // FIXME: Create DeviceMotionEvent
-            event = create_event_for_create_event(time_stamp);
+            event = Some(Event::create_for_create_event(vm, time_stamp).into());
         } else if is("deviceorientationevent") {
             // FIXME: Create DeviceOrientationEvent
-            event = create_event_for_create_event(time_stamp);
+            event = Some(Event::create_for_create_event(vm, time_stamp).into());
         } else if is("dragevent") {
-            event = owned_by(initialize_drag_event_for_create_event, UIEventKind::MouseEvent);
+            event = Some(DragEvent::create_for_create_event(vm, time_stamp).into());
         } else if is("event") || is("events") {
-            event = create_event_for_create_event(time_stamp);
+            event = Some(Event::create_for_create_event(vm, time_stamp).into());
         } else if is("focusevent") {
-            event = owned_by(initialize_focus_event, UIEventKind::UIEvent);
+            event = Some(FocusEvent::create_for_create_event(vm, time_stamp).into());
         } else if is("hashchangeevent") {
-            event = create_hash_change_event_for_create_event(vm, time_stamp);
+            event = Some(create_hash_change_event_for_create_event(vm, time_stamp).into());
         } else if is("htmlevents") {
-            event = create_event_for_create_event(time_stamp);
+            event = Some(Event::create_for_create_event(vm, time_stamp).into());
         } else if is("keyboardevent") {
-            event = owned_by(initialize_keyboard_event_for_create_event, UIEventKind::UIEvent);
+            event = Some(create_keyboard_event_for_create_event(vm, time_stamp).into());
         } else if is("messageevent") {
-            event = MessageEvent::create_for_create_event(vm, time_stamp).event().as_ptr();
+            event = Some(MessageEvent::create_for_create_event(vm, time_stamp).into());
         } else if is("mouseevent") || is("mouseevents") {
-            event = owned_by(initialize_mouse_event_for_create_event, UIEventKind::MouseEvent);
+            event = Some(MouseEvent::create_for_create_event(vm, time_stamp).into());
         } else if is("storageevent") {
-            event = create_storage_event_for_create_event(vm, time_stamp);
+            event = Some(create_storage_event_for_create_event(vm, time_stamp).into());
         } else if is("svgevents") {
-            event = create_event_for_create_event(time_stamp);
+            event = Some(Event::create_for_create_event(vm, time_stamp).into());
         } else if is("textevent") {
-            event = owned_by(initialize_text_event_for_create_event, UIEventKind::UIEvent);
+            event = Some(TextEvent::create_for_create_event(vm, time_stamp).into());
         } else if is("touchevent") {
             // INTEROP: Blink gates this legacy factory on touch feature detection even though its constructor is
             //          exposed.
             if maximum_touch_points() > 0 {
-                event = owned_by(initialize_touch_event_for_create_event, UIEventKind::UIEvent);
+                event = Some(create_touch_event_for_create_event(vm, time_stamp).into());
             }
         } else if is("uievent") || is("uievents") {
-            event = create_ui_event_for_create_event(time_stamp);
+            event = Some(UIEvent::create_for_create_event(vm, time_stamp).into());
         }
     }
 
     // 3. If constructor is null, then throw a "NotSupportedError" DOMException.
-    if event.is_null() {
+    let Some(event) = event else {
         return Err(dom_exception("NotSupportedError", "No constructor for interface found"));
-    }
+    };
 
     // FIXME: 4. If the interface indicated by constructor is not exposed on the relevant global object of this, then
     //           throw a "NotSupportedError" DOMException.
@@ -1505,26 +1477,20 @@ pub(crate) fn create_event(
     //    relevant global object.
     // NOTE: This is handled by each constructor.
 
-    // SAFETY: The event is a new live event.
-    let event = unsafe { CppEvent::from_raw(event) };
-
     // 8. Initialize event’s isTrusted attribute to false.
-    event.set_is_trusted(false);
+    event.core().set_is_trusted(false);
 
     // 9. Unset event’s initialized flag.
-    event.set_initialized(false);
+    event.core().set_initialized(false);
 
     // 10. Return event.
-    // SAFETY: The event is live.
-    Ok(unsafe { wrapped_cpp_object(cx, event.as_ptr()) }.expect("the event is not null"))
+    Ok(event)
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-createrange
-pub(crate) fn create_range(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<DomRange> {
-    // SAFETY: The node is a live document, and LibWeb returns a live range.
-    let range = unsafe { web_dom_document_object(document_ptr(this), DocumentObject::Range) };
-    // SAFETY: LibWeb returns the cell of a new live Range.
-    Ok(unsafe { DomRange::from_cell(&*range.cast::<RangeCell>()) })
+pub(crate) fn create_range(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Range>> {
+    // The createRange() method steps are to return a new Range object with (this, 0) as its start and end.
+    Ok(Range::create(cx.vm(), cx, (this.cell(), 0), (this.cell(), 0)))
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-getelementsbyname
@@ -1533,7 +1499,11 @@ pub(crate) fn get_elements_by_name(
     _: &BrandedCallContext<'_>,
     element_name: Utf16String,
 ) -> WebIdlResult<Ref<NodeList>> {
-    node_collection(this, NodeCollection::Name, Some(&element_name), None)
+    let recipe = dom_bindings::elements_by_name_recipe(Utf16FlyString::from_utf16_string(&element_name));
+    // SAFETY: The document is live, and the bindings run on the main thread.
+    let collection = unsafe { new_collection(this.cell(), recipe) };
+    // SAFETY: The cell is that of a new NodeList, which nothing else holds before it is wrapped.
+    Ok(unsafe { cell_from_abi(collection.as_ptr()) })
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-open
