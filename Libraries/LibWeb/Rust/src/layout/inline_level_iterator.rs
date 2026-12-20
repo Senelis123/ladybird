@@ -251,12 +251,12 @@ pub(crate) fn hyphen_inline_size_after(
     CssPixels::nearest_value_for_f32(run.width)
 }
 
-/// Whether text in the given writing mode and text orientation that starts with `code_point` is set with its glyphs
-/// upright, stacked along the vertical inline axis, rather than turned sideways like a horizontal line of text.
+/// Whether the text starts with a character set upright, stacked along the vertical inline axis,
+/// rather than turned sideways like a horizontal line of text.
 /// https://drafts.csswg.org/css-writing-modes-4/#text-orientation
-pub(crate) fn text_is_set_upright(writing_mode: u8, text_orientation: u8, code_point: u32) -> bool {
+fn text_is_set_upright(writing_mode: u8, text_orientation: u8, text: &[u16]) -> bool {
     // NB: The sideways writing modes set all text sideways, whatever its text orientation.
-    if !matches!(writing_mode, writing_mode::VERTICAL_RL | writing_mode::VERTICAL_LR) {
+    if text.is_empty() || !matches!(writing_mode, writing_mode::VERTICAL_RL | writing_mode::VERTICAL_LR) {
         return false;
     }
     match text_orientation {
@@ -267,7 +267,9 @@ pub(crate) fn text_is_set_upright(writing_mode: u8, text_orientation: u8, code_p
         // mixed: Typographic character units from horizontal-only scripts are typeset sideways, i.e. 90° clockwise
         // from their standard orientation in horizontal text. Typographic character units from vertical scripts are
         // typeset with their intrinsic orientation.
-        text_orientation::MIXED => text_chunker::code_point_is_upright_in_mixed_orientation(code_point),
+        text_orientation::MIXED => {
+            text_chunker::code_point_is_upright_in_mixed_orientation(ak::unicode_utils::code_point_at(text, 0))
+        }
         _ => false,
     }
 }
@@ -1375,16 +1377,47 @@ pub(crate) struct EmptyInlineBox {
     pub(crate) leading_edges: CssPixels,
 }
 
-struct TextNodeContext<'pass> {
-    chunks: std::sync::Arc<super::rendered_text::CachedTextChunks>,
+#[derive(Default)]
+struct TextChunkCursor {
+    index: usize,
+    /// Letters already taken from a run whose chunks have to be measured separately.
+    offset: u32,
+}
+
+impl TextChunkCursor {
+    fn take_one(&mut self, chunk: &mut text_chunker::TextChunk) {
+        use text_chunker::{GraphemeContinuation, SoftWraps};
+
+        if chunk.wraps != SoftWraps::AfterEach {
+            return;
+        }
+        // Only the first letter can continue the preceding grapheme.
+        if self.offset != 0 {
+            chunk.grapheme_continuation = GraphemeContinuation::None;
+        } else if chunk.grapheme_continuation == GraphemeContinuation::StartsInside {
+            chunk.grapheme_continuation = GraphemeContinuation::EntireChunk;
+        }
+        chunk.start += self.offset;
+        self.offset += 1;
+        if self.offset < chunk.length {
+            self.index -= 1;
+        } else {
+            self.offset = 0;
+        }
+        chunk.length = 1;
+        chunk.wraps = SoftWraps::After;
+    }
+}
+
+struct TextNodeContext<'pass, 'chunks> {
+    chunks: &'chunks text_chunker::ChunkedText,
+    chunk_style: text_chunker::TextChunkStyle,
     text: &'pass [u16],
-    next_chunk_index: usize,
+    cursor: TextChunkCursor,
     space_shape: Option<(u16, u8, libgfx_rust::text_layout::SharedShape)>,
     independent_chunks_until: usize,
     can_memoize_independent_chunks: bool,
     style: StyleValues<'pass>,
-    letter_spacing: f32,
-    word_spacing: f32,
     writing_mode: u8,
     text_orientation: u8,
     should_collapse_whitespace: bool,
@@ -1615,7 +1648,7 @@ impl<'pass> InlineContentPreparer<'pass> {
     ///     order. Out-of-flow boxes aren't in the flow of the text, so spaces collapse across them.
     fn collapse_into_preceding_space(
         item: &mut PreparedItem,
-        context: &TextNodeContext<'_>,
+        context: &TextNodeContext<'_, '_>,
         follows_collapsible_space: &mut bool,
     ) {
         if item.type_() == ItemType::ForcedBreak {
@@ -1805,44 +1838,45 @@ impl<'pass> InlineContentPreparer<'pass> {
         self.walks_within_item = false;
     }
 
-    fn enter_text_node(&mut self, text_node: Node, facts: NodeFacts<'pass>) -> TextNodeContext<'pass> {
+    fn enter_text_node<'chunks>(
+        &mut self,
+        text_node: Node,
+        facts: NodeFacts<'pass>,
+        chunks: &'chunks mut text_chunker::ChunkedText,
+    ) -> TextNodeContext<'pass, 'chunks> {
         let style = self.style(self.pass.parent(text_node));
         let content = self.pass.text_content(text_node);
         let should_collapse_whitespace = matches!(
             style.white_space_collapse(),
             white_space_collapse::COLLAPSE | white_space_collapse::PRESERVE_BREAKS
         );
-        let chunks = text_chunker::text_chunks(
-            self.pass,
-            text_node,
-            content,
-            &style,
+        let chunk_style = text_chunker::TextChunkStyle::for_node(self.pass, text_node, &style);
+        chunks.collect(
+            &content.text,
+            &chunk_style,
             self.bidi.levels_for_node(text_node).as_deref(),
         );
-        let letter_spacing = style.letter_spacing().to_double() as f32;
-        let word_spacing = style.word_spacing().to_double() as f32;
         let can_memoize_independent_chunks =
             self.is_unidirectional_left_to_right && style.writing_mode() == writing_mode::HORIZONTAL_TB;
-        let independent_chunks_until = if can_memoize_independent_chunks
-            && chunks.has_independent_chunks_for_spacing(letter_spacing, word_spacing)
-        {
-            usize::MAX
-        } else {
-            0
-        };
+        let independent_chunks_until =
+            if can_memoize_independent_chunks && self.pass.has_independent_chunks(text_node, &chunk_style) {
+                usize::MAX
+            } else {
+                0
+            };
         // Where no text node in the paragraph holds a soft hyphen, line breaking
         // needn't look up the text again to check for one at the end of each word.
         self.buffers.has_soft_hyphen |= content.features.has_soft_hyphen;
+        self.buffers.note_language(text_node, chunk_style.shaping_language);
         TextNodeContext {
             chunks,
+            chunk_style,
             text: &content.text,
-            next_chunk_index: 0,
+            cursor: TextChunkCursor::default(),
             space_shape: None,
             independent_chunks_until,
             can_memoize_independent_chunks,
             style,
-            letter_spacing,
-            word_spacing,
             writing_mode: style.writing_mode(),
             text_orientation: style.text_orientation(),
             should_collapse_whitespace,
@@ -1856,17 +1890,20 @@ impl<'pass> InlineContentPreparer<'pass> {
     fn prepare_text_item(
         &mut self,
         text_node: Node,
-        text_context: &mut TextNodeContext<'pass>,
+        text_context: &mut TextNodeContext<'pass, '_>,
     ) -> Option<PreparedItem> {
-        use text_chunker::GraphemeContinuation;
+        use text_chunker::{GraphemeContinuation, SoftWraps};
 
-        let chunks = &text_context.chunks;
-        let is_first_chunk = text_context.next_chunk_index == 0;
-        let chunk = chunks.get(text_context.next_chunk_index);
+        let cursor = &mut text_context.cursor;
+
+        let chunks = text_context.chunks;
+        let chunk_style = &text_context.chunk_style;
+        let is_first_chunk = cursor.index == 0 && cursor.offset == 0;
+        let chunk = chunks.get(cursor.index);
         if chunk.is_some() {
-            text_context.next_chunk_index += 1;
+            cursor.index += 1;
         }
-        let mut is_last_chunk = text_context.next_chunk_index >= chunks.len();
+        let mut is_last_chunk = cursor.index >= chunks.len();
         let synthesize_zero_length_chunk = chunk.is_none()
             && is_first_chunk
             && is_last_chunk
@@ -1875,14 +1912,14 @@ impl<'pass> InlineContentPreparer<'pass> {
         // INTEROP: A text control's text that ends in a preserved newline keeps the empty line after it, which gives
         //          that line its height and the caret on it a fragment.
         let synthesize_chunk_after_trailing_newline = chunk.is_none()
-            && text_context.next_chunk_index == chunks.len()
-            && chunks.key.should_respect_linebreaks
+            && cursor.index == chunks.len()
+            && chunk_style.should_respect_linebreaks
             && chunks.last().is_some_and(|last| last.has_breaking_newline)
             && text_context.is_text_control_text;
         let (mut chunk, font) = if let Some(chunk) = chunk {
             (*chunk, chunks.font_of(chunk))
         } else if synthesize_zero_length_chunk || synthesize_chunk_after_trailing_newline {
-            text_context.next_chunk_index = chunks.len() + 1;
+            cursor.index = chunks.len() + 1;
             let chunk = text_chunker::TextChunk {
                 start: text_chunker::TextChunk::code_units(text_context.text.len()),
                 length: 0,
@@ -1890,7 +1927,7 @@ impl<'pass> InlineContentPreparer<'pass> {
                 has_breaking_newline: false,
                 has_breaking_tab: false,
                 is_all_whitespace: true,
-                can_break_after: false,
+                wraps: SoftWraps::None,
                 grapheme_continuation: GraphemeContinuation::None,
                 bidi_level: 0,
             };
@@ -1901,9 +1938,6 @@ impl<'pass> InlineContentPreparer<'pass> {
                 .expect("layout read a font group that never received a frozen font list");
             (chunk, first_available_font)
         } else {
-            if text_context.can_memoize_independent_chunks {
-                chunks.note_independent_chunks_for_spacing(text_context.letter_spacing, text_context.word_spacing);
-            }
             if !text_context.text.is_empty() {
                 let regional_indicators = text_chunker::trailing_regional_indicator_count(text_context.text);
                 // NB: Each regional indicator is a surrogate pair.
@@ -1916,63 +1950,65 @@ impl<'pass> InlineContentPreparer<'pass> {
                 self.previous_text = Some(text_context.text);
                 self.previous_node = Some(text_node);
                 self.previous_text_breaks_all =
-                    chunks.key.should_wrap_lines && text_context.style.word_break() == word_break::BREAK_ALL;
+                    chunk_style.should_wrap_lines && text_context.style.word_break() == word_break::BREAK_ALL;
             }
             self.previous_chunk_can_break_after = false;
             self.skip_to_next();
             return None;
         };
 
+        let is_set_upright =
+            |text: &[u16]| text_is_set_upright(text_context.writing_mode, text_context.text_orientation, text);
+
         // A possible line break doesn't end the shaping context. Keep compatible non-whitespace chunks together,
         // and retain their break offsets so that line fitting can reshape the text at a break it actually takes.
         let first_chunk = chunk;
-        let next_chunk_index = text_context.next_chunk_index;
+        let next_chunk_index = cursor.index;
         let first_soft_wrap = self.buffers.soft_wraps.len();
-        let mut has_soft_wraps = false;
-        while next_chunk_index >= text_context.independent_chunks_until
+        let combine = cursor.index >= text_context.independent_chunks_until
+            && cursor.offset == 0
             && !chunk.is_all_whitespace
             && !chunk.has_breaking_newline
             && !chunk.has_breaking_tab
-        {
-            let Some(next) = chunks.get(text_context.next_chunk_index) else {
-                break;
-            };
-            if next.is_all_whitespace
-                || next.has_breaking_newline
-                || next.has_breaking_tab
-                || next.font_index != chunk.font_index
-                || next.bidi_level != chunk.bidi_level
-                || next.start != chunk.start + chunk.length
-                || text_is_set_upright(
-                    text_context.writing_mode,
-                    text_context.text_orientation,
-                    ak::unicode_utils::code_point_at(text_context.text, chunk.start()),
-                )
-                || text_is_set_upright(
-                    text_context.writing_mode,
-                    text_context.text_orientation,
-                    ak::unicode_utils::code_point_at(text_context.text, next.start()),
-                )
-            {
-                break;
+            && !is_set_upright(&text_context.text[chunk.start()..]);
+        if !combine {
+            cursor.take_one(&mut chunk);
+        } else {
+            if chunk.wraps == SoftWraps::AfterEach {
+                self.buffers
+                    .note_soft_wraps(chunk.start + 1..chunk.start + chunk.length);
             }
-            if chunk.can_break_after {
-                self.buffers.soft_wraps.push((
-                    u32::try_from(self.buffers.items.len()).expect("item indices fit in 32 bits"),
-                    next.start,
-                ));
-                has_soft_wraps = true;
+            while let Some(next) = chunks.get(cursor.index) {
+                if next.is_all_whitespace
+                    || next.has_breaking_newline
+                    || next.has_breaking_tab
+                    || next.font_index != chunk.font_index
+                    || next.bidi_level != chunk.bidi_level
+                    || next.start != chunk.start + chunk.length
+                    || is_set_upright(&text_context.text[next.start()..])
+                {
+                    break;
+                }
+                let first = next.start + u32::from(chunk.wraps == SoftWraps::None);
+                let end = next.start
+                    + if next.wraps == SoftWraps::AfterEach {
+                        next.length
+                    } else {
+                        1
+                    };
+                self.buffers.note_soft_wraps(first..end);
+                chunk.length += next.length;
+                chunk.wraps = next.wraps;
+                if chunk.grapheme_continuation == GraphemeContinuation::EntireChunk
+                    && next.grapheme_continuation != GraphemeContinuation::EntireChunk
+                {
+                    chunk.grapheme_continuation = GraphemeContinuation::StartsInside;
+                }
+                cursor.index += 1;
             }
-            chunk.length += next.length;
-            chunk.can_break_after = next.can_break_after;
-            if chunk.grapheme_continuation == GraphemeContinuation::EntireChunk
-                && next.grapheme_continuation != GraphemeContinuation::EntireChunk
-            {
-                chunk.grapheme_continuation = GraphemeContinuation::StartsInside;
-            }
-            text_context.next_chunk_index += 1;
         }
-        is_last_chunk = text_context.next_chunk_index >= chunks.len();
+        let mut has_soft_wraps = self.buffers.soft_wraps.len() != first_soft_wrap;
+        is_last_chunk = cursor.index >= chunks.len();
 
         if chunk.has_breaking_newline {
             return Some(PreparedItem::newline(text_node, chunk.start()));
@@ -2003,7 +2039,7 @@ impl<'pass> InlineContentPreparer<'pass> {
             let tab_inline_size = if style.tab_size_is_number() {
                 let space = text_font.glyph_width(b' ' as u32);
                 CssPixels::nearest_value_for(
-                    style.tab_size_number() * (space + text_context.word_spacing + text_context.letter_spacing) as f64,
+                    style.tab_size_number() * (space + chunk_style.word_spacing + chunk_style.letter_spacing) as f64,
                 )
             } else {
                 style.tab_size()
@@ -2024,24 +2060,16 @@ impl<'pass> InlineContentPreparer<'pass> {
         }
         let shaped_range = shaped_start..shaped_start + shaped_length;
         let mut shaped_text = &full_text[shaped_range.clone()];
-        let is_set_upright = |text: &[u16]| {
-            !text.is_empty()
-                && text_is_set_upright(
-                    text_context.writing_mode,
-                    text_context.text_orientation,
-                    ak::unicode_utils::code_point_at(text, 0),
-                )
-        };
         let shape_chunk = |text, range| {
             libgfx_rust::text_layout::shape_text_shared(
                 font,
                 text,
                 libgfx_rust::text_layout::TextType::try_from(text_type).expect("invalid Gfx::GlyphRun::TextType"),
-                text_context.letter_spacing,
-                text_context.word_spacing,
+                chunk_style.letter_spacing,
+                chunk_style.word_spacing,
                 text_chunker::joining_context(full_text, range),
                 is_set_upright(text),
-                chunks.key.shaping_language,
+                chunk_style.shaping_language,
             )
         };
         // A space doesn't join its neighbors. Within one text node only the font and
@@ -2068,22 +2096,22 @@ impl<'pass> InlineContentPreparer<'pass> {
             && !(shaped_length <= 16
                 && self.is_unidirectional_left_to_right
                 && text_context.writing_mode == writing_mode::HORIZONTAL_TB
-                && text_context.letter_spacing == 0.0
+                && chunk_style.letter_spacing == 0.0
                 && shaped_text
                     .iter()
                     .all(|&unit| unit <= 0x7f && (unit as u8).is_ascii_alphanumeric()));
-        // Remember the decision only if every combined run is restored to its original chunks. Text, font, and break-rule
-        // changes replace the chunk memo, while spacing is checked separately.
-        if text_context.next_chunk_index != next_chunk_index && !split_into_chunks {
+        // Only remember that chunks can be shaped independently if every combined run was split back up.
+        if combine && (cursor.index != next_chunk_index || has_soft_wraps) && !split_into_chunks {
             text_context.can_memoize_independent_chunks = false;
         }
         if split_into_chunks {
             // Independent glyphs can keep their small, separately measured chunks. Remember the end of this run so
             // that preparing each following chunk doesn't shape the same suffix again.
-            text_context.independent_chunks_until = text_context.next_chunk_index;
-            text_context.next_chunk_index = next_chunk_index;
+            text_context.independent_chunks_until = cursor.index;
+            cursor.index = next_chunk_index;
             chunk = first_chunk;
-            is_last_chunk = next_chunk_index >= chunks.len();
+            cursor.take_one(&mut chunk);
+            is_last_chunk = cursor.index >= chunks.len();
             self.buffers.soft_wraps.truncate(first_soft_wrap);
             has_soft_wraps = false;
             shaped_text = &full_text[chunk.start()..chunk.start() + chunk.length()];
@@ -2098,7 +2126,7 @@ impl<'pass> InlineContentPreparer<'pass> {
         }
         if is_set_upright(shaped_text) {
             // NB: The font's own size takes any font-size-adjust into account.
-            let advance = font.facts().pixel_size + text_context.letter_spacing;
+            let advance = font.facts().pixel_size + chunk_style.letter_spacing;
             match &mut tab_stop {
                 Some(tab_stop) => tab_stop.upright_advance = Some(advance),
                 None => shape = shape_set_upright(&shape, advance),
@@ -2146,7 +2174,7 @@ impl<'pass> InlineContentPreparer<'pass> {
                     .text_wrap_mode()
                     == text_wrap_mode::WRAP
             }
-            _ => chunks.key.should_wrap_lines,
+            _ => chunk_style.should_wrap_lines,
         };
         if is_first_chunk
             && !can_break_before
@@ -2196,7 +2224,7 @@ impl<'pass> InlineContentPreparer<'pass> {
         }
         if !keeps_boundary {
             self.previous_text = None;
-            self.previous_chunk_can_break_after = chunk.can_break_after;
+            self.previous_chunk_can_break_after = chunk.wraps != SoftWraps::None;
         }
         if can_break_before {
             flags |= PreparedItem::CAN_BREAK_BEFORE;
@@ -2211,8 +2239,7 @@ impl<'pass> InlineContentPreparer<'pass> {
             flags |= PreparedItem::TAB_STOP;
             self.buffers.tab_stops.push(tab_stop);
         }
-        let font_index = self.buffers.index_of_font(font);
-        self.buffers.note_language(text_node, chunks.key.shaping_language);
+        let font_index = text_chunker::index_of_font(&mut self.buffers.fonts, std::borrow::Cow::Borrowed(font));
         Some(PreparedItem::text(
             text_node,
             chunk.start()..chunk.start() + chunk.length(),
@@ -2224,15 +2251,21 @@ impl<'pass> InlineContentPreparer<'pass> {
     }
 
     fn prepare_items(&mut self) {
+        let mut chunks = text_chunker::ChunkedText::default();
         let mut follows_collapsible_space = false;
         while !self.current_node.is_invalid() {
             let node = self.current_node;
             let facts = self.facts(node);
             if facts.is_text_node() {
-                let mut context = self.enter_text_node(node, facts);
+                let mut context = self.enter_text_node(node, facts, &mut chunks);
                 while let Some(mut item) = self.prepare_text_item(node, &mut context) {
                     Self::collapse_into_preceding_space(&mut item, &context, &mut follows_collapsible_space);
                     self.buffers.items.push(item);
+                }
+                // A node with no combined runs has no shaping work to save on the next preparation.
+                if context.can_memoize_independent_chunks && (1..usize::MAX).contains(&context.independent_chunks_until)
+                {
+                    self.pass.note_independent_chunks(node, context.chunk_style);
                 }
             } else if let Some(item) = self.prepare_non_text_item(node, facts) {
                 if !matches!(

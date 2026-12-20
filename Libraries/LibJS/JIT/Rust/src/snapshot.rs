@@ -1284,6 +1284,12 @@ pub struct RuntimeInfo {
     /// interpreter as needed, and returns a slow path control word for the
     /// call, whose result is in its destination slot.
     pub finish_direct_call: u64,
+    /// `i64 libjs_jit_finish_async_call(VM*, ExecutionContext* frame, ExecutionContext* callee_frame, u64 value)`:
+    /// finishes a call of an async function from `frame`, whose JIT code returned `value` from `callee_frame`, the
+    /// frame the call stub pushed for it: the function returned the value or awaits it. Pops the callee's frame, and
+    /// returns a slow path control word for the call, whose result, the function's promise, is in its destination
+    /// slot.
+    pub finish_async_call: u64,
     /// `PreparedConstruct libjs_jit_prepare_construct(VM*, ExecutionContext*
     /// frame, u32 pc)`: starts the `CallConstruct`, `SuperCall` or
     /// `SuperCallWithForwardedArguments` instruction at `pc` of `frame`. In
@@ -1404,6 +1410,10 @@ pub struct RuntimeInfo {
     pub heap_region_base: u64,
     /// `GC::HEAP_REGION_OFFSET_MASK`.
     pub heap_region_offset_mask: u64,
+    /// LibGC's card table, one byte for each 1 << card_shift bytes of the heap region. Both are fixed
+    /// for the lifetime of the code. Zero in tests that use fake cells outside LibGC.
+    pub card_table: u64,
+    pub card_shift: u8,
     /// `js_primitive_storage_cage_base`: the base of the primitive storage cage, which LibGC reserves once per
     /// process, and which the cached data offsets of typed arrays are relative to.
     pub primitive_storage_cage_base: u64,
@@ -1458,6 +1468,12 @@ pub struct DynamicCallLayout {
     /// byte offset from its entries.
     pub jit_entry_table_owners: u32,
     pub metadata_can_inline_call: u64,
+    /// The flag of async functions whose calls run in an inline frame that returns the function's promise (see
+    /// `RuntimeOffsets::execution_context_returns_promise_to_caller`). The call stub leaves the calls of async
+    /// functions to the runtime if it is 0 (the default).
+    pub metadata_can_inline_async_call: u64,
+    /// `ExecutionContext::NO_YIELD_CONTINUATION`: the `yield_continuation` of a frame that is not suspended.
+    pub no_yield_continuation: u32,
     pub metadata_needs_environment_or_this_value_resolution: u64,
     pub metadata_uses_this: u64,
     pub metadata_strict: u64,
@@ -1840,6 +1856,8 @@ pub struct RuntimeOffsets {
     pub execution_context_runs_jit_code: u32,
     /// `ExecutionContext::caller_is_derived_construct` (bool).
     pub execution_context_caller_is_derived_construct: u32,
+    /// `ExecutionContext::returns_promise_to_caller` (bool).
+    pub execution_context_returns_promise_to_caller: u32,
     /// `ExecutionContext::new_target` (a value).
     pub execution_context_new_target: u32,
     /// `EcmascriptFunctionObject::environment` (cell pointer).

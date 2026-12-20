@@ -212,7 +212,6 @@ impl RenderState {
         Owed {
             work: std::mem::take(&mut self.owed),
             deferred_inputs: self.engine_mut().take_moved_deferred_element_style_inputs(),
-            released_animation_overlay_records: self.engine_mut().take_released_animation_overlay_records(),
             released_style_nodes: self.engine_mut().take_released_style_nodes(),
             facts,
             selector_value_text_names,
@@ -233,31 +232,25 @@ impl RenderState {
         unsafe { self.engine.get_mut() }
     }
 
-    /// Installs the style records of `answer`, what a style job on this state answered, in the boxes of their
-    /// elements where the render side styles them as the host's install would, and notes in `answer` what it installed
-    /// and which boxes only the host styles.
-    pub(crate) fn install_styles(&mut self, answer: &mut crate::css::style::style_job::StyleJobAnswer) {
+    /// Install the style update in the boxes the render side styles. Mark the effects
+    /// that still need the host to style the boxes and return what was installed.
+    pub(crate) fn install_styles(
+        &mut self,
+        rows: &[crate::css::style::bridge::FfiStyleDelta],
+        effects: &mut [crate::css::style::pipeline::main_effects::InstalledElementEffects],
+    ) -> crate::layout::StyledRows {
         use crate::layout::tree_mutation::{HostCalls, OwedHostWork};
         self.engine_mut().begin_reinheriting_for_install();
         let arena = self.arena.arena_mut();
-        answer.note_host_styled_boxes(arena);
         let work = OwedHostWork::default();
         arena.queue_box_presence();
-        let next_effects = std::cell::Cell::new(0);
-        let styled = arena.install_styles(HostCalls(&work), answer.rows(), |node| {
-            answer.element_install(node, &next_effects)
-        });
-        assert_eq!(
-            next_effects.get(),
-            answer.effects_count(),
-            "the rows and the effects of an installation stand in one order"
-        );
+        let styled = arena.install_styles(HostCalls(&work), rows, effects);
         let host_work = work.resolve(arena);
         self.engine_mut().end_reinheriting_for_install();
         if !host_work.is_empty() {
             self.owed.push(host_work);
         }
-        answer.note_styled(styled, self.arena.arena());
+        styled
     }
 
     /// The style engine, and the layout arena beside it.
@@ -323,7 +316,6 @@ pub(crate) struct Landing {
 pub(crate) struct Owed {
     work: Vec<crate::layout::tree_mutation::HostWorkDue>,
     deferred_inputs: Option<Vec<crate::css::style::engine_calls::DeferredInput>>,
-    released_animation_overlay_records: crate::css::style::ReleasedAnimationOverlayRecords,
     /// The style node identities the end of a transaction released, for the host to mint again.
     released_style_nodes: Vec<u32>,
     facts: StateFacts,
@@ -1008,11 +1000,7 @@ pub(crate) fn fly(host: &DocumentHost, job: FrameJob, _license: &crate::painting
                 let ((style, round), marks) = state.with_marks(marks, |state| {
                     state.apply(changes.drain(..));
                     match job {
-                        FrameJob::Style(job) => {
-                            let mut answer = job.run(state.engine_mut());
-                            state.install_styles(&mut answer);
-                            (Some(answer), None)
-                        }
+                        FrameJob::Style(job) => (Some(job.run(state)), None),
                         FrameJob::Round(round) if !stop.is_said() => (None, state.run_round(round)),
                         FrameJob::Round(_) => (None, None),
                     }
