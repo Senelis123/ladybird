@@ -18,12 +18,14 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ExtensionInstall.h>
 #include <UI/Qt/ExtensionPopover.h>
 #include <UI/Qt/ExtensionSidePanel.h>
 #include <UI/Qt/ExtensionWindow.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/JavaScriptDialog.h>
+#include <UI/Qt/LadybirdButton.h>
 #include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/RemoteDownloads.h>
@@ -40,6 +42,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QMoveEvent>
@@ -50,11 +53,16 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QShortcut>
+#include <QStyle>
 #include <QTimer>
 #include <QToolButton>
 #include <QtCore/qtestsupport_core.h>
 
 using namespace Ladybird;
+
+#if defined(AK_OS_MACOS)
+void qt_set_sequence_auto_mnemonic(bool);
+#endif
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
@@ -788,6 +796,151 @@ TEST_CASE(escape_does_not_close_a_find_bar_opened_after_keydown)
     send_key_event(view, QEvent::KeyRelease, Qt::Key_Escape);
     VERIFY(QTest::qWaitFor([&] { return view.title() == "2"_utf16; }));
     EXPECT(bar->isVisible());
+}
+
+TEST_CASE(alt_mnemonics_in_open_menus)
+{
+#if defined(AK_OS_MACOS)
+    qt_set_sequence_auto_mnemonic(true);
+#endif
+    auto const previous_style = QApplication::style()->name();
+    ChromeStyle::install_application_style();
+    QPointer window = &Application::the().new_window({ URL::about_blank() });
+    window->view().load_html("<title>Ready</title>"sv);
+    VERIFY(QTest::qWaitFor([&] { return window->view().title() == "Ready"_utf16 && !window->view().is_loading(); }));
+    auto* menu = window->ladybird_button().menu();
+    VERIFY(menu);
+    auto* bookmarks = Application::the().bookmarks_menu();
+
+    for (auto modifier : { Qt::NoModifier, Qt::AltModifier }) {
+        QTimer::singleShot(0, menu, [menu, bookmarks, modifier] {
+            VERIFY(QApplication::activePopupWidget() == menu);
+            if (modifier == Qt::AltModifier) {
+                send_key_event(*menu, QEvent::KeyPress, Qt::Key_Alt);
+                EXPECT_EQ(QApplication::activePopupWidget(), menu);
+            }
+            send_key_event(*menu, QEvent::KeyPress, Qt::Key_B, modifier, "b");
+            EXPECT_EQ(QApplication::activePopupWidget(), bookmarks);
+            if (modifier == Qt::NoModifier) {
+                send_key_event(*bookmarks, QEvent::KeyPress, Qt::Key_Alt);
+                EXPECT_EQ(QApplication::activePopupWidget(), bookmarks);
+                send_key_event(*bookmarks, QEvent::KeyRelease, Qt::Key_Alt, Qt::AltModifier);
+
+                auto* new_tab = Application::the().new_tab_action();
+                auto global_position = menu->mapToGlobal(menu->actionGeometry(new_tab).center());
+                QMouseEvent move(QEvent::MouseMove, bookmarks->mapFromGlobal(global_position), global_position, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                send_input_from_user(*bookmarks, move);
+                EXPECT_EQ(menu->activeAction(), new_tab);
+                EXPECT_EQ(QApplication::activePopupWidget(), bookmarks);
+                send_key_event(*bookmarks, QEvent::KeyPress, Qt::Key_Alt);
+                EXPECT_EQ(QApplication::activePopupWidget(), bookmarks);
+            }
+            bookmarks->close();
+            menu->close();
+        });
+        send_mouse_event(window->ladybird_button(), QEvent::MouseButtonPress, Qt::LeftButton);
+    }
+
+    auto* bar = window->menuBar();
+#if defined(AK_OS_MACOS)
+    bar->show();
+#endif
+    window->activateWindow();
+    VERIFY(QTest::qWaitFor([&] { return window->isActiveWindow(); }));
+    send_key_event(*window, QEvent::ShortcutOverride, Qt::Key_Alt);
+    send_key_event(*window, QEvent::KeyPress, Qt::Key_Alt);
+    send_key_event(*window, QEvent::KeyRelease, Qt::Key_Alt, Qt::AltModifier);
+    EXPECT(bar->hasFocus());
+
+    auto expect_alt_to_close = [](QMenu& popup) {
+        VERIFY(QApplication::activePopupWidget() == &popup);
+        send_key_event(popup, QEvent::KeyPress, Qt::Key_Alt);
+        EXPECT(!popup.isVisible());
+        popup.close();
+    };
+
+    auto* file = bar->actions().first()->menu();
+    send_key_event(*bar, QEvent::KeyPress, Qt::Key_Down);
+    expect_alt_to_close(*file);
+
+    bar->setActiveAction(bookmarks->menuAction());
+    expect_alt_to_close(*bookmarks);
+
+    QMenu context_menu;
+    context_menu.addAction("Copy");
+    context_menu.popup(window->pos());
+    expect_alt_to_close(context_menu);
+
+    window->close();
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+    VERIFY(QApplication::setStyle(previous_style));
+#if defined(AK_OS_MACOS)
+    qt_set_sequence_auto_mnemonic(false);
+#endif
+}
+
+TEST_CASE(location_bar_drag_after_double_click_selects_whole_words)
+{
+    auto& window = Application::the().new_window({ URL::Parser::basic_parse("data:text/html,<title>Ready</title>"sv).release_value() });
+    window.resize(1200, 720);
+    VERIFY(QTest::qWaitFor([&] { return QApplication::activeWindow() == &window && window.view().title() == "Ready"_utf16 && !window.view().is_loading(); }));
+    auto& field = window.current_tab()->location_edit();
+    window.view().setFocus();
+    field.set_url(URL::Parser::basic_parse("https://github.com/LadybirdBrowser/ladybird/issues/19210"sv).release_value());
+    send_mouse_event(field, QEvent::MouseButtonPress, Qt::LeftButton);
+    send_mouse_event(field, QEvent::MouseButtonRelease, Qt::NoButton);
+    EXPECT(field.selectedText() == "https://github.com/LadybirdBrowser/ladybird/issues/19210");
+
+    auto mouse = [&](QEvent::Type type, QString const& word, int offset) {
+        auto index = field.text().indexOf(word);
+        VERIFY(index >= 0);
+        QPoint position { 0, field.rect().center().y() };
+        while (position.x() < field.width() && field.cursorPositionAt(position) != index + offset)
+            position.rx()++;
+        VERIFY(position.x() < field.width());
+        auto button = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+        auto buttons = type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton;
+        QMouseEvent event(type, position, field.mapToGlobal(position), button, buttons, Qt::NoModifier);
+        send_input_from_user(field, event);
+    };
+
+    mouse(QEvent::MouseButtonDblClick, "ladybird", 4);
+    EXPECT(field.selectedText() == "ladybird");
+    mouse(QEvent::MouseMove, "/issues", 0);
+    EXPECT(field.selectedText() == "ladybird/");
+    mouse(QEvent::MouseMove, "issues", 2);
+    EXPECT(field.selectedText() == "ladybird/issues");
+    mouse(QEvent::MouseMove, "19210", 2);
+    EXPECT(field.selectedText() == "ladybird/issues/19210");
+    mouse(QEvent::MouseMove, "issues", 4);
+    EXPECT(field.selectedText() == "ladybird/issues");
+    mouse(QEvent::MouseMove, "github", 3);
+    EXPECT(field.selectedText() == "github.com/LadybirdBrowser/ladybird");
+    EXPECT_EQ(field.cursorPosition(), field.selectionStart());
+    mouse(QEvent::MouseMove, "://", 1);
+    EXPECT(field.selectedText() == "://github.com/LadybirdBrowser/ladybird");
+    mouse(QEvent::MouseMove, "ladybird", 2);
+    EXPECT(field.selectedText() == "ladybird");
+    mouse(QEvent::MouseButtonRelease, "ladybird", 2);
+    EXPECT(field.selectedText() == "ladybird");
+
+    mouse(QEvent::MouseButtonPress, "github", 2);
+    mouse(QEvent::MouseMove, "github", 5);
+    mouse(QEvent::MouseButtonRelease, "github", 5);
+    EXPECT(field.selectedText() == "thu");
+
+    field.setText("one two three");
+    mouse(QEvent::MouseButtonDblClick, "two", 1);
+    mouse(QEvent::MouseButtonRelease, "two", 1);
+    EXPECT(field.selectedText() == "two");
+    mouse(QEvent::MouseButtonDblClick, "one", 1);
+    mouse(QEvent::MouseMove, "two", 1);
+    EXPECT(field.selectedText() == "one two");
+
+    mouse(QEvent::MouseButtonPress, "three", 1);
+    mouse(QEvent::MouseMove, "three", 4);
+    mouse(QEvent::MouseButtonRelease, "three", 4);
+    EXPECT(field.selectedText() == "hre");
 }
 
 TEST_CASE(extension_popup_that_is_not_shown_yet_closes_once_the_user_goes_on)

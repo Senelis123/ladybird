@@ -12,13 +12,29 @@
 use libjs_jit::snapshot::Intrinsic;
 use libjs_runtime_macros::{jit_abi, jit_function_address};
 
+use crate::gc::class::{Extends, GcCell};
 use crate::interpreter::vm::Vm;
+use crate::layout::cell::Gc;
+use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::abstract_operations::{can_be_held_weakly, preserve_identity_of_value_held_weakly};
 use crate::runtime::completion::Must;
+use crate::runtime::function_prototype::FunctionPrototype;
+use crate::runtime::global_object::GlobalObject;
+use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::keyed_collections::canonicalize_keyed_collection_key;
 use crate::runtime::map::Map;
+use crate::runtime::map_iterator::MapIterator;
+use crate::runtime::number_prototype::NumberPrototype;
+use crate::runtime::realm_watchpoints;
 use crate::runtime::regexp_prototype::{RegExpPrototype, regexp_builtin_exec_running_no_code};
+use crate::runtime::set::Set;
+use crate::runtime::set_iterator::SetIterator;
+use crate::runtime::string_constructor::StringConstructor;
+use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::string_prototype::{StringPrototype, trim_primitive_string};
+use crate::runtime::weak_map::WeakMap;
+use crate::runtime::weak_set::WeakSet;
 use crate::utf16::TrimMode;
 
 /// The address of the runtime helper of `intrinsic`, or 0 if JIT code calls it in another way. Every intrinsic with a
@@ -32,6 +48,7 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         Intrinsic::StringPrototypeEndsWith => jit_function_address!(string_ends_with),
         Intrinsic::StringPrototypeSlice => jit_function_address!(string_slice),
         Intrinsic::StringPrototypeSubstring => jit_function_address!(string_substring),
+        Intrinsic::StringPrototypeSubstr => jit_function_address!(string_substr),
         Intrinsic::StringPrototypeToLowerCase => jit_function_address!(string_to_lowercase),
         Intrinsic::StringPrototypeToUpperCase => jit_function_address!(string_to_uppercase),
         Intrinsic::StringPrototypeTrim => jit_function_address!(string_trim),
@@ -39,21 +56,50 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         Intrinsic::StringPrototypeTrimEnd => jit_function_address!(string_trim_end),
         Intrinsic::RegExpPrototypeTest => jit_function_address!(regexp_test),
         Intrinsic::RegExpPrototypeExec => jit_function_address!(regexp_exec),
+        Intrinsic::ArrayPrototypeConcat => jit_function_address!(array_concat),
         Intrinsic::ArrayPrototypeShift => jit_function_address!(array_shift),
         Intrinsic::MapPrototypeGet => jit_function_address!(map_get),
         Intrinsic::NumberConstructor => jit_function_address!(number_constructor),
+        Intrinsic::NumberPrototypeToString => jit_function_address!(number_to_string),
         Intrinsic::ObjectIs => jit_function_address!(object_is),
+        Intrinsic::ParseIntOfString => jit_function_address!(parse_int_of_string),
+        Intrinsic::NewStringObject => jit_function_address!(new_string_object),
+        Intrinsic::GetStringIterator => jit_function_address!(get_string_iterator),
         Intrinsic::ObjectKeys => jit_function_address!(object_keys),
+        Intrinsic::GetPrototypeOf => jit_function_address!(get_prototype_of),
         Intrinsic::ObjectKeysLength => jit_function_address!(object_keys_length),
+        Intrinsic::ObjectCreate => jit_function_address!(object_create),
+        Intrinsic::FunctionPrototypeBind => jit_function_address!(function_bind),
         Intrinsic::MapPrototypeHas => jit_function_address!(map_has),
+        Intrinsic::MapPrototypeSet => jit_function_address!(map_set),
+        Intrinsic::MapPrototypeDelete => jit_function_address!(map_delete),
+        Intrinsic::SetPrototypeHas => jit_function_address!(set_has),
+        Intrinsic::SetPrototypeAdd => jit_function_address!(set_add),
+        Intrinsic::SetPrototypeDelete => jit_function_address!(set_delete),
+        Intrinsic::WeakMapPrototypeGet => jit_function_address!(weak_map_get),
+        Intrinsic::WeakMapPrototypeHas => jit_function_address!(weak_map_has),
+        Intrinsic::WeakMapPrototypeSet => jit_function_address!(weak_map_set),
+        Intrinsic::WeakSetPrototypeHas => jit_function_address!(weak_set_has),
+        Intrinsic::WeakSetPrototypeAdd => jit_function_address!(weak_set_add),
+        Intrinsic::MapPrototypeSize => jit_function_address!(map_size),
+        Intrinsic::SetPrototypeSize => jit_function_address!(set_size),
+        Intrinsic::MapIteratorPrototypeNext => jit_function_address!(map_iterator_next),
+        Intrinsic::SetIteratorPrototypeNext => jit_function_address!(set_iterator_next),
+        Intrinsic::StringIteratorPrototypeNext => jit_function_address!(string_iterator_next),
+        Intrinsic::MapIteratorStep => jit_function_address!(map_iterator_step),
+        Intrinsic::SetIteratorStep => jit_function_address!(set_iterator_step),
+        Intrinsic::StringIteratorStep => jit_function_address!(string_iterator_step),
         Intrinsic::FunctionPrototypeApply
         | Intrinsic::FunctionPrototypeCall
         | Intrinsic::ArrayIsArray
         | Intrinsic::ArrayPrototypePush
+        | Intrinsic::ArrayPrototypePop
         | Intrinsic::ArrayPrototypeSlice
         | Intrinsic::ArrayPrototypeSplice
         | Intrinsic::ObjectPrototypeHasOwnProperty
+        | Intrinsic::ObjectPrototypeIsPrototypeOf
         | Intrinsic::StringFromCharCode
+        | Intrinsic::StringFromCodePoint
         | Intrinsic::StringConstructor
         | Intrinsic::ArrayConstructor
         | Intrinsic::ObjectConstructor
@@ -62,8 +108,16 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         | Intrinsic::MathMax
         | Intrinsic::MathMin
         | Intrinsic::GlobalIsNaN
+        | Intrinsic::GlobalIsFinite
+        | Intrinsic::NumberIsFinite
+        | Intrinsic::NumberIsInteger
+        | Intrinsic::NumberIsSafeInteger
         | Intrinsic::NumberIsNaN
-        | Intrinsic::MathImul => 0,
+        | Intrinsic::GlobalParseInt
+        | Intrinsic::MathImul
+        | Intrinsic::DateNow
+        | Intrinsic::DatePrototypeGetTime
+        | Intrinsic::DatePrototypeGetter(_) => 0,
     }
 }
 
@@ -90,6 +144,55 @@ extern "C" fn object_keys(vm: &Vm, _receiver: u64, argument: u64) -> u64 {
     crate::runtime::object_constructor::try_keys_from_shape(vm, realm, argument.as_object())
         .unwrap_or(Value::EMPTY)
         .0
+}
+
+/// Object.getPrototypeOf(value) and Reflect.getPrototypeOf(value), for an object with the ordinary [[GetPrototypeOf]],
+/// or the empty value.
+#[jit_abi]
+extern "C" fn get_prototype_of(_vm: &Vm, _receiver: u64, value: u64) -> u64 {
+    let value = Value::from_bits(value);
+    if !value.is_object() || !value.as_object().has_ordinary_get_prototype_of() {
+        return Value::EMPTY.0;
+    }
+    value.as_object().prototype().map_or(Value::NULL, Value::from_object).0
+}
+
+/// `Object.create(prototype, properties)` where `properties` is absent or undefined, or the empty value. The object is
+/// that of step 2 of the builtin, of the calling realm, whose builtin the builder checked it is.
+#[jit_abi]
+extern "C" fn object_create(vm: &Vm, _receiver: u64, prototype: u64, properties: u64) -> u64 {
+    let prototype = Value::from_bits(prototype);
+    let properties = Value::from_bits(properties);
+    // NB: The builtin throws for other prototypes, and defines the properties.
+    if !(prototype.is_object() || prototype.is_null()) || !(properties.is_empty() || properties.is_undefined()) {
+        return Value::EMPTY.0;
+    }
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    let prototype = prototype.is_object().then(|| prototype.as_object());
+    Value::from_object(Object::create(vm, realm, prototype)).0
+}
+
+/// `target.bind(thisArgument, ...arguments)` with at most three arguments, or the empty value where binding may run
+/// other code. The bound function is that of the builtin, of the calling realm, whose builtin the builder checked it
+/// is.
+#[jit_abi]
+extern "C" fn function_bind(vm: &Vm, target: u64, this_argument: u64, first: u64, second: u64, third: u64) -> u64 {
+    let target = Value::from_bits(target);
+    // NB: The builtin throws for targets that are not callable.
+    if !target.is_function() {
+        return Value::EMPTY.0;
+    }
+    let this_argument = Value::from_bits(this_argument);
+    let this_argument = if this_argument.is_empty() {
+        Value::UNDEFINED
+    } else {
+        this_argument
+    };
+    let arguments = [first, second, third].map(Value::from_bits);
+    let count = arguments.iter().take_while(|argument| !argument.is_empty()).count();
+    let (target, arguments) = (target.as_function(), &arguments[..count]);
+    let function = FunctionPrototype::bind_function(vm, target, this_argument, arguments, false).must();
+    function.map_or(Value::EMPTY, Value::from_object).0
 }
 
 /// Object.keys(argument).length, or -1 to resume at the call without running any user code.
@@ -142,6 +245,36 @@ extern "C" fn string_index_of(_vm: &Vm, string_value: u64, search_string: u64, p
         search_string.as_string(),
         position,
     ))
+}
+
+/// Steps 2 to 16 of `parseInt(string, radix)`, which parse the string.
+#[jit_abi]
+extern "C" fn parse_int_of_string(_vm: &Vm, string_value: u64, radix: i32) -> u64 {
+    GlobalObject::parse_int_string(string(string_value).as_string().utf16_string_view(), radix).0
+}
+
+/// `new String(string)` of the String constructor `constructor`, which runs in its realm and is its own NewTarget.
+#[jit_abi]
+extern "C" fn new_string_object(vm: &Vm, constructor: u64, string_value: u64) -> u64 {
+    let constructor = Value::from_bits(constructor).as_function();
+    let realm = constructor.realm().expect("the String constructor has a realm");
+    // NB: The "prototype" property of the String constructor is a data property that cannot change.
+    let object =
+        StringConstructor::create_string_object(vm, realm, string(string_value).as_string(), constructor).must();
+    Value::from_object(object).0
+}
+
+/// The String iterator that GetIterator gets for `string`: what %String.prototype%[@@iterator] of the realm returns for
+/// it. Or the empty value, where strings are not iterated with the builtin iterators of the realm, or not without
+/// running code.
+#[jit_abi]
+extern "C" fn get_string_iterator(vm: &Vm, string_value: u64) -> u64 {
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    if !realm_watchpoints::strings_are_iterated_with_builtin_iterators(vm, realm) {
+        return Value::EMPTY.0;
+    }
+    let string = string(string_value).as_string().utf16_string();
+    Value::from_object(StringIterator::create(vm, realm, string).upcast::<Object>()).0
 }
 
 /// `string.toLowerCase()`.
@@ -212,6 +345,18 @@ extern "C" fn string_substring(vm: &Vm, string_value: u64, start: i32, end: i32)
     StringPrototype::substring_string(vm, string(string_value).as_string(), start, end).0
 }
 
+/// `string.substr(start, length)`.
+#[jit_abi]
+extern "C" fn string_substr(vm: &Vm, string_value: u64, start: i32, length: i32) -> u64 {
+    StringPrototype::substr_string(
+        vm,
+        string(string_value).as_string(),
+        f64::from(start),
+        Some(f64::from(length)),
+    )
+    .0
+}
+
 /// `string.trim()`.
 #[jit_abi]
 extern "C" fn string_trim(vm: &Vm, string_value: u64) -> u64 {
@@ -252,6 +397,14 @@ extern "C" fn regexp_exec(vm: &Vm, regexp: u64, string_value: u64) -> u64 {
         .map_or(Value::EMPTY.0, |result| result.0)
 }
 
+/// `array.concat(argument)`, or the empty value where the call needs the ordinary path.
+#[jit_abi]
+extern "C" fn array_concat(vm: &Vm, receiver: u64, argument: u64) -> u64 {
+    crate::runtime::array_prototype::try_concat_arrays(vm, Value::from_bits(receiver), Value::from_bits(argument))
+        .unwrap_or(Value::EMPTY)
+        .0
+}
+
 /// `array.shift()`, or the empty value where the call needs the ordinary path.
 #[jit_abi]
 extern "C" fn array_shift(_vm: &Vm, receiver: u64) -> u64 {
@@ -264,13 +417,29 @@ extern "C" fn array_shift(_vm: &Vm, receiver: u64) -> u64 {
         .0
 }
 
-/// The Map a `this` value is, if it is one.
-fn map(value: u64) -> Option<crate::layout::cell::Gc<Map>> {
+/// Number.prototype.toString on a primitive number. Leave unboxing, coercion and errors to the builtin.
+#[jit_abi]
+extern "C" fn number_to_string(vm: &Vm, receiver: u64, radix: i32) -> u64 {
+    let number = Value::from_bits(receiver);
+    if !number.is_number() || !(2..=36).contains(&radix) {
+        return Value::EMPTY.0;
+    }
+    NumberPrototype::to_string_with_radix(vm, number, radix as u32).0
+}
+
+/// The object of class `T` (a Map, a Set, ...) a `this` value is, if it is one. The builtins throw for other `this`
+/// values.
+fn this_object<T: GcCell + Extends<Object>>(value: u64) -> Option<Gc<T>> {
     let value = Value::from_bits(value);
     if !value.is_object() {
         return None;
     }
-    value.as_object().downcast::<Map>()
+    value.as_object().downcast::<T>()
+}
+
+/// The Map a `this` value is, if it is one.
+fn map(value: u64) -> Option<Gc<Map>> {
+    this_object::<Map>(value)
 }
 
 /// `map.get(key)`, or the empty value if the `this` value is no Map.
@@ -291,4 +460,207 @@ extern "C" fn map_has(_vm: &Vm, map_value: u64, key: u64) -> u64 {
         return Value::EMPTY.0;
     };
     Value::from_bool(map.map_has(canonicalize_keyed_collection_key(Value::from_bits(key)))).0
+}
+
+/// `map.set(key, value)`, or the empty value for an incompatible receiver.
+#[jit_abi]
+extern "C" fn map_set(vm: &Vm, map_value: u64, key: u64, value: u64) -> u64 {
+    let Some(map) = map(map_value) else {
+        return Value::EMPTY.0;
+    };
+    map.map_set(
+        vm,
+        canonicalize_keyed_collection_key(Value::from_bits(key)),
+        Value::from_bits(value),
+    );
+    map_value
+}
+
+/// `map.delete(key)`, or the empty value if the `this` value is no Map.
+#[jit_abi]
+extern "C" fn map_delete(vm: &Vm, map_value: u64, key: u64) -> u64 {
+    let Some(map) = map(map_value) else {
+        return Value::EMPTY.0;
+    };
+    Value::from_bool(map.map_remove(vm, canonicalize_keyed_collection_key(Value::from_bits(key)))).0
+}
+
+/// `set.has(value)`, or the empty value if the `this` value is no Set.
+#[jit_abi]
+extern "C" fn set_has(_vm: &Vm, set_value: u64, value: u64) -> u64 {
+    let Some(set) = this_object::<Set>(set_value) else {
+        return Value::EMPTY.0;
+    };
+    Value::from_bool(set.set_has(canonicalize_keyed_collection_key(Value::from_bits(value)))).0
+}
+
+/// `set.add(value)`, or the empty value if the `this` value is no Set.
+#[jit_abi]
+extern "C" fn set_add(vm: &Vm, set_value: u64, value: u64) -> u64 {
+    let Some(set) = this_object::<Set>(set_value) else {
+        return Value::EMPTY.0;
+    };
+    set.set_add(vm, canonicalize_keyed_collection_key(Value::from_bits(value)));
+    set_value
+}
+
+/// `set.delete(value)`, or the empty value if the `this` value is no Set.
+#[jit_abi]
+extern "C" fn set_delete(vm: &Vm, set_value: u64, value: u64) -> u64 {
+    let Some(set) = this_object::<Set>(set_value) else {
+        return Value::EMPTY.0;
+    };
+    Value::from_bool(set.set_remove(vm, canonicalize_keyed_collection_key(Value::from_bits(value)))).0
+}
+
+/// `weak_map.get(key)`, or the empty value if the `this` value is no WeakMap.
+#[jit_abi]
+extern "C" fn weak_map_get(_vm: &Vm, weak_map_value: u64, key: u64) -> u64 {
+    let Some(weak_map) = this_object::<WeakMap>(weak_map_value) else {
+        return Value::EMPTY.0;
+    };
+    let key = Value::from_bits(key);
+    if !can_be_held_weakly(key) {
+        return Value::UNDEFINED.0;
+    }
+    weak_map.weak_map_get(key.as_cell()).unwrap_or(Value::UNDEFINED).0
+}
+
+/// `weak_map.has(key)`, or the empty value if the `this` value is no WeakMap.
+#[jit_abi]
+extern "C" fn weak_map_has(_vm: &Vm, weak_map_value: u64, key: u64) -> u64 {
+    let Some(weak_map) = this_object::<WeakMap>(weak_map_value) else {
+        return Value::EMPTY.0;
+    };
+    let key = Value::from_bits(key);
+    Value::from_bool(can_be_held_weakly(key) && weak_map.weak_map_has(key.as_cell())).0
+}
+
+/// `weak_map.set(key, value)`, or the empty value if the `this` value is no WeakMap or the key cannot be held weakly,
+/// which the builtin throws for.
+#[jit_abi]
+extern "C" fn weak_map_set(vm: &Vm, weak_map_value: u64, key: u64, value: u64) -> u64 {
+    let Some(weak_map) = this_object::<WeakMap>(weak_map_value) else {
+        return Value::EMPTY.0;
+    };
+    let key = Value::from_bits(key);
+    if !can_be_held_weakly(key) {
+        return Value::EMPTY.0;
+    }
+    preserve_identity_of_value_held_weakly(key);
+    weak_map.weak_map_set(vm, key.as_cell(), Value::from_bits(value));
+    weak_map_value
+}
+
+/// `weak_set.has(value)`, or the empty value if the `this` value is no WeakSet.
+#[jit_abi]
+extern "C" fn weak_set_has(_vm: &Vm, weak_set_value: u64, value: u64) -> u64 {
+    let Some(weak_set) = this_object::<WeakSet>(weak_set_value) else {
+        return Value::EMPTY.0;
+    };
+    let value = Value::from_bits(value);
+    Value::from_bool(can_be_held_weakly(value) && weak_set.weak_set_has(value.as_cell())).0
+}
+
+/// `weak_set.add(value)`, or the empty value if the `this` value is no WeakSet or the value cannot be held weakly, which
+/// the builtin throws for.
+#[jit_abi]
+extern "C" fn weak_set_add(vm: &Vm, weak_set_value: u64, value: u64) -> u64 {
+    let Some(weak_set) = this_object::<WeakSet>(weak_set_value) else {
+        return Value::EMPTY.0;
+    };
+    let value = Value::from_bits(value);
+    if !can_be_held_weakly(value) {
+        return Value::EMPTY.0;
+    }
+    preserve_identity_of_value_held_weakly(value);
+    weak_set.weak_set_add(vm, value.as_cell());
+    weak_set_value
+}
+
+/// `map.size`, or the empty value if the `this` value is no Map.
+#[jit_abi]
+extern "C" fn map_size(_vm: &Vm, map_value: u64) -> u64 {
+    let Some(map) = map(map_value) else {
+        return Value::EMPTY.0;
+    };
+    Value::from_f64(map.map_size() as f64).0
+}
+
+/// `set.size`, or the empty value if the `this` value is no Set.
+#[jit_abi]
+extern "C" fn set_size(_vm: &Vm, set_value: u64) -> u64 {
+    let Some(set) = this_object::<Set>(set_value) else {
+        return Value::EMPTY.0;
+    };
+    Value::from_f64(set.set_size() as f64).0
+}
+
+/// The iterator result object that the builtin `next` of Map, Set and String iterators makes of a step.
+fn iterator_next_result(vm: &Vm, done: bool, value: Value) -> u64 {
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    Value::from_object(create_iterator_result_object(vm, realm, value, done)).0
+}
+
+/// `map_iterator.next()`, or the empty value if the `this` value is no Map iterator.
+#[jit_abi]
+extern "C" fn map_iterator_next(vm: &Vm, iterator: u64) -> u64 {
+    let Some(iterator) = this_object::<MapIterator>(iterator) else {
+        return Value::EMPTY.0;
+    };
+    let (mut done, mut value) = (false, Value::UNDEFINED);
+    iterator.next(vm, &mut done, &mut value).must();
+    iterator_next_result(vm, done, value)
+}
+
+/// `set_iterator.next()`, or the empty value if the `this` value is no Set iterator.
+#[jit_abi]
+extern "C" fn set_iterator_next(vm: &Vm, iterator: u64) -> u64 {
+    let Some(iterator) = this_object::<SetIterator>(iterator) else {
+        return Value::EMPTY.0;
+    };
+    let (mut done, mut value) = (false, Value::UNDEFINED);
+    iterator.next(vm, &mut done, &mut value).must();
+    iterator_next_result(vm, done, value)
+}
+
+/// `string_iterator.next()`, or the empty value if the `this` value is no String iterator.
+#[jit_abi]
+extern "C" fn string_iterator_next(vm: &Vm, iterator: u64) -> u64 {
+    let Some(iterator) = this_object::<StringIterator>(iterator) else {
+        return Value::EMPTY.0;
+    };
+    let (mut done, mut value) = (false, Value::UNDEFINED);
+    iterator.next(vm, &mut done, &mut value).must();
+    iterator_next_result(vm, done, value)
+}
+
+/// The value of the next step of a Map iterator, whose builtin next method the runtime does not call to take it (see
+/// `iterator_step_impl()`), or the empty value if the `this` value is no Map iterator, having done nothing, or if the
+/// iterator has no entry left, having made it done, which next() does too: the slow path then takes the step, or
+/// finishes the iteration.
+#[jit_abi]
+extern "C" fn map_iterator_step(vm: &Vm, iterator: u64) -> u64 {
+    this_object::<MapIterator>(iterator)
+        .and_then(|iterator| iterator.step(vm))
+        .unwrap_or(Value::EMPTY)
+        .0
+}
+
+/// The value of the next step of a Set iterator, like `map_iterator_step()`.
+#[jit_abi]
+extern "C" fn set_iterator_step(vm: &Vm, iterator: u64) -> u64 {
+    this_object::<SetIterator>(iterator)
+        .and_then(|iterator| iterator.step(vm))
+        .unwrap_or(Value::EMPTY)
+        .0
+}
+
+/// The value of the next step of a String iterator, like `map_iterator_step()`.
+#[jit_abi]
+extern "C" fn string_iterator_step(vm: &Vm, iterator: u64) -> u64 {
+    this_object::<StringIterator>(iterator)
+        .and_then(|iterator| iterator.step(vm))
+        .unwrap_or(Value::EMPTY)
+        .0
 }

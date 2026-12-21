@@ -56,6 +56,20 @@ impl Locations {
     /// Fields of wrapped host objects and their cached wrappers. Only code
     /// outside the JIT can change them.
     pub const HOST_FIELDS: Self = Self(1 << 12);
+    /// The system clock of the host, which changes without the code. No node
+    /// names it but `Float64Function::DateNow`, which reads and writes it:
+    /// every call reads the time when it runs, and stays in its loop. Like
+    /// `RANDOM_GENERATOR`, it is part of `ALL`.
+    pub const HOST_TIME: Self = Self(1 << 13);
+    /// The time values of Date objects, and the system time zone their local
+    /// fields depend on. Only native functions change them, which compiled
+    /// code calls like any native function. Another thread may change the
+    /// time zone at any time, but without an order to the steps of the
+    /// script: only native functions (`Atomics`, the event loop) make the
+    /// script synchronize with other threads. So code that calls none may
+    /// read the time zone once for all of it, as if the change came after
+    /// it.
+    pub const DATES: Self = Self(1 << 14);
     /// Every location.
     pub const ALL: Self = Self(u16::MAX);
 

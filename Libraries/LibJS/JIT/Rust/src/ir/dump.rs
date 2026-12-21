@@ -122,6 +122,7 @@ impl fmt::Display for ConditionText {
             BranchCondition::HoleFillableArray => "HoleFillableArray",
             BranchCondition::ArrayIterator => "ArrayIterator",
             BranchCondition::ProxyObject => "ProxyObject",
+            BranchCondition::Date => "Date",
             BranchCondition::PlainArrayPrototypeChain => "PlainArrayPrototypeChain",
             BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => {
                 "ArrayWithRealmArrayPrototypeAndNoNamedProperties"
@@ -142,7 +143,7 @@ impl fmt::Display for ConditionText {
             BranchCondition::String => "String",
             BranchCondition::IdentityComparable => "IdentityComparable",
             BranchCondition::ResolvedString => "ResolvedString",
-            BranchCondition::Builtin(id) => return write!(f, "Builtin {id}"),
+            BranchCondition::Builtin(builtin) => return write!(f, "Builtin {builtin:?}"),
             BranchCondition::PropertyIteratorCacheValid => "PropertyIteratorCacheValid",
         };
         f.write_str(name)
@@ -446,6 +447,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         Op::SlowPathOutput { index } => inputs.after(f, format_args!("SlowPathOutput {index}")),
         Op::UnboxInt32
         | Op::Int32Abs
+        | Op::Int32CountLeadingZeros
         | Op::Int32Min
         | Op::Uint32Min
         | Op::Int32Max
@@ -470,6 +472,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         | Op::LoadElementsLength
         | Op::LoadElementsCapacity
         | Op::AppendElement
+        | Op::PopElement
         | Op::CallArrayPush
         | Op::CallArraySplice
         | Op::CallStoreHoleyElement
@@ -486,6 +489,8 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         | Op::CheckInitialized
         | Op::CheckTypedArray
         | Op::CheckArray
+        | Op::CheckDate
+        | Op::LoadDateValue
         | Op::CheckPropertyAbsenceCacheable
         | Op::CheckNonNegativeInt32
         | Op::CheckUint32IsInt32

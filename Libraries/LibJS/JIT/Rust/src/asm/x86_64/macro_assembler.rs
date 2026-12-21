@@ -769,6 +769,11 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.neg(W32, dst);
     }
 
+    fn count_leading_zeros32(&mut self, dst: Gpr, src: Gpr) {
+        // NB: Without lzcnt, the assembler counts with bsr.
+        self.assembler.bit_count(BitCount::Lzcnt, W32, dst, src);
+    }
+
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
         self.shift_register(ShiftOp::Shl, W32, dst, src, amount);
     }
@@ -1102,6 +1107,15 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn ceil_double(&mut self, dst: Fpr, src: Fpr) {
         self.assembler.roundsd(dst, src, 0b1010);
+    }
+
+    fn trunc_double(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.roundsd(dst, src, 0b1011);
+    }
+
+    fn round_double_to_float(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.cvtsd2ss(dst, src);
+        self.assembler.cvtss2sd(dst, dst);
     }
 
     fn neg_double(&mut self, dst: Fpr, src: Fpr) {

@@ -1929,6 +1929,12 @@ impl DocumentParser {
         self.parser().run_and_record_source();
     }
 
+    pub fn run_and_record_inserted_source(self, source: &ak::Utf16String) {
+        let parser = self.parser();
+        parser::set_document_source(parser.document(), source);
+        parser.run_until_completion(false);
+    }
+
     /// The cell of the parser.
     pub fn as_ptr(self) -> *mut c_void {
         self.0.as_ptr().cast()
@@ -3539,7 +3545,7 @@ pub unsafe fn clone_node<'a>(
 
     // 2. Return the result of cloning a node given this with subtree set to subtree.
     // NB: Cloning a node without a document clones it into node's node document, with a null parent and a null
-    //     fallbackRegistry. The list holds the nodes whose children it clones, and their copies.
+    //     fallbackRegistry. Deeper walks use the list to root suspended parents and their copies.
     let mut cloning = Cloning {
         exception,
         fallback_registry: RawCustomElementRegistry::null(),
@@ -3627,10 +3633,52 @@ pub fn element_directionality_is_rtl(cx: impl OnMainThread, this: &NodeCell) -> 
     crate::html::directionality::directionality(&mut main_thread, element) == crate::dom::hooks::DIRECTIONALITY_RTL
 }
 
+/// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-width
+pub fn canvas_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::canvas::width(&main_thread, canvas)
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-height
+pub fn canvas_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::canvas::height(&main_thread, canvas)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width
+pub fn image_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (mut main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::width(&mut main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-height
+pub fn image_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (mut main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::height(&mut main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalwidth
+pub fn image_natural_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::natural_width(&main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalheight
+pub fn image_natural_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::natural_height(&main_thread, img)
+}
+
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
 pub fn image_complete(cx: impl OnMainThread, this: &NodeCell) -> bool {
     let (mut main_thread, img) = main_thread_and_node(cx, this);
     crate::html::image::complete(&mut main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
+pub fn image_current_src(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
+    let (_, img) = main_thread_and_node(cx, this);
+    crate::html::image::current_src(img)
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-focus

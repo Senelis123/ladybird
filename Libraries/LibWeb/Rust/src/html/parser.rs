@@ -107,7 +107,6 @@ use crate::html::fragment_fast_path::newline_then_spaces_string;
 use crate::html::html_element::the_html_element;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::sanitizer_configuration::SanitizerAction;
 use crate::html::sanitizer_configuration::SanitizerConfiguration;
@@ -587,7 +586,8 @@ unsafe extern "C" fn create_an_element_for_the_token(
     // AD-HOC: The parser sets up SVG script elements like HTML script elements, matching other engines.
     if script::is_script_element_class(element.class_id()) {
         if !parser.parsing_fragment && parser.scripting_mode != ParserScriptingMode::Fragment {
-            script::set_parser_document(&mut main_thread, element, parser_document);
+            let from_source = !parser.with_tokenizer(|tokenizer| tokenizer.is_reading_inserted_input());
+            script::set_parser_document(&mut main_thread, element, parser_document, from_source);
         }
         if parser.scripting_mode != ParserScriptingMode::Fragment {
             script::set_force_async(&mut main_thread, element, false);
@@ -980,9 +980,9 @@ unsafe extern "C" fn declarative_shadow_root_attributes(element: usize) -> u32 {
         .expect("a template is an element");
     let mut result = 0;
     if let Some(mode) = attribute(template, ak::fly_string_raw!("shadowrootmode")) {
-        if equals_ignoring_case(mode.units(), "open") {
+        if mode.units().eq_ignore_ascii_case("open") {
             result |= 1;
-        } else if equals_ignoring_case(mode.units(), "closed") {
+        } else if mode.units().eq_ignore_ascii_case("closed") {
             result |= 2;
         }
     }
@@ -993,7 +993,7 @@ unsafe extern "C" fn declarative_shadow_root_attributes(element: usize) -> u32 {
         result |= 1 << 3;
     }
     if attribute(template, ak::fly_string_raw!("shadowrootslotassignment"))
-        .is_some_and(|slot_assignment| equals_ignoring_case(slot_assignment.units(), "manual"))
+        .is_some_and(|slot_assignment| slot_assignment.units().eq_ignore_ascii_case("manual"))
     {
         result |= 1 << 4;
     }
@@ -2099,7 +2099,7 @@ impl HtmlParser {
             //    confidence is currently tentative, then change the encoding to the extracted encoding.
             charset_encoding.or_else(|| {
                 let http_equiv = attribute_in_no_namespace(element, ak::fly_string_raw!("http-equiv"))?;
-                if !equals_ignoring_case(http_equiv.units(), "content-type") {
+                if !http_equiv.units().eq_ignore_ascii_case("content-type") {
                     return None;
                 }
                 let content = attribute(element, ak::fly_string_raw!("content"))?;

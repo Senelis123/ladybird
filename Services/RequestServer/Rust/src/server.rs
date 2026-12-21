@@ -178,6 +178,11 @@ enum WebRequestAwaitingDecision {
     WebSocket { client_id: i32, websocket_id: u64 },
 }
 
+pub struct HttpConnections {
+    pub with_credentials: Rc<Multi>,
+    pub without_credentials: Rc<Multi>,
+}
+
 pub struct Server {
     control: Arc<Transport>,
     is_control_open: Cell<bool>,
@@ -187,6 +192,7 @@ pub struct Server {
 
     /// The top-level site that the process serves, if it serves only one.
     process_top_level_site: RefCell<Option<Utf16String>>,
+    site_connections: RefCell<HashMap<(Utf16String, bool), Weak<HttpConnections>>>,
     disk_cache_size_report_timer: RefCell<Option<tokio::task::JoinHandle<()>>>,
     pub network_usage: NetworkUsageMonitor,
     performance_timer: RefCell<Option<tokio::task::JoinHandle<()>>>,
@@ -530,6 +536,39 @@ impl Server {
         self.control.close();
     }
 
+    fn make_multi(&self, maximum_connections_per_host: c_long) -> Option<Rc<Multi>> {
+        let multi = Multi::new(maximum_connections_per_host, Some(self.event_loop_watch.clone()))?;
+        let weak_server = self.this.clone();
+        multi.set_on_done(move |done| {
+            if let Some(server) = weak_server.upgrade() {
+                server.transfers_done(done);
+            }
+        });
+        Some(multi)
+    }
+
+    fn make_http_connections(&self) -> Option<HttpConnections> {
+        Some(HttpConnections {
+            with_credentials: self.make_multi(MAXIMUM_CONNECTIONS_PER_HOST)?,
+            without_credentials: self.make_multi(MAXIMUM_CONNECTIONS_PER_HOST)?,
+        })
+    }
+
+    fn connections_for_site(&self, site: &Utf16String, is_private: bool) -> Option<Rc<HttpConnections>> {
+        let mut pools = self.site_connections.borrow_mut();
+        let key = (site.clone(), is_private);
+        if let Some(connections) = pools.get(&key).and_then(Weak::upgrade) {
+            return Some(connections);
+        }
+        let connections = Rc::new(self.make_http_connections()?);
+        pools.insert(key, Rc::downgrade(&connections));
+        Some(connections)
+    }
+
+    pub fn forget_site_connections(&self, site: Utf16String, is_private: bool) {
+        self.site_connections.borrow_mut().remove(&(site, is_private));
+    }
+
     fn handle_control_message(self: &Rc<Self>, message: request_server_control::Message) {
         use request_server_control::Message;
         use request_server_control::messages::{
@@ -559,18 +598,8 @@ impl Server {
                         return;
                     }
                 };
-                let make_multi = |maximum_connections_per_host| {
-                    let multi = Multi::new(maximum_connections_per_host, Some(self.event_loop_watch.clone()))?;
-                    let weak_server = self.this.clone();
-                    multi.set_on_done(move |done| {
-                        if let Some(server) = weak_server.upgrade() {
-                            server.transfers_done(done);
-                        }
-                    });
-                    Some(multi)
-                };
                 // NB: Every WebSocket needs a connection of its own, so their multi handle has no per-host limit.
-                let (Some(multi), Some(websocket_multi)) = (make_multi(MAXIMUM_CONNECTIONS_PER_HOST), make_multi(0))
+                let (Some(connections), Some(websocket_multi)) = (self.make_http_connections(), self.make_multi(0))
                 else {
                     ak::warnln!("RequestServer: Failed to create the multi handles of a client");
                     // NB: As above, close the connection to unblock the UI process.
@@ -588,7 +617,7 @@ impl Server {
                     transport,
                     new_client.site_binding,
                     is_private,
-                    multi,
+                    connections,
                     websocket_multi,
                     self.resolver_for(is_private),
                     self.this.clone(),
@@ -603,9 +632,17 @@ impl Server {
             }
             Message::BindClientToSite(binding) => {
                 // A client that has disconnected meanwhile needs no binding.
-                if let Some(client) = self.clients.borrow().get(&binding.client_id) {
+                if let Some(client) = self.clients.borrow().get(&binding.client_id)
+                    && client.site_binding == RequestServer_SiteBinding::Bound
+                    && self.process_keeps_responses_under(&binding.top_level_site)
+                {
+                    let connections = self.connections_for_site(&binding.top_level_site, client.is_private);
+                    if connections.is_none() {
+                        ak::warnln!("RequestServer: Failed to create the site's multi handles, using the client's own");
+                    }
                     client.bind_to_site(
                         binding.top_level_site,
+                        connections,
                         binding.frame_site,
                         binding.may_be_without_cross_site_ancestor,
                         binding.may_be_same_site,
@@ -1164,6 +1201,7 @@ impl Server {
                     Request::connect(self, &client, request.request_id, url, request.url, request.cache_level);
                 self.keep_request(&client, request.request_id, connect_request);
             }
+            Message::ProbeHost(request) => self.probe_host(&client, request),
             Message::ResolveHost(request) => {
                 let options = LookupOptions {
                     cache_only: request.cache_only,
@@ -1384,6 +1422,66 @@ impl Server {
                 client.did_misbehave("unexpected response");
             }
         }
+    }
+
+    fn probe_host(self: &Rc<Self>, client: &Rc<Client>, request: request_server::messages::ProbeHost) {
+        let host = &request.host.0;
+        if client.site_binding != RequestServer_SiteBinding::Unrestricted
+            || self.process_top_level_site.borrow().is_some()
+            || !self.proxy_configuration.borrow().is_empty()
+            || host.is_empty()
+            || host.len() > 63
+            || host.starts_with(b"-")
+            || host.ends_with(b"-")
+            || !host.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        {
+            client.post(request_client::messages::HostResolved {
+                lookup_id: request.lookup_id,
+                addresses: Vec::new(),
+                canonical_name: ByteString(Vec::new()),
+            });
+            return;
+        }
+        if client.host_probe_in_flight.replace(true) {
+            if let Some(superseded) = client.queued_host_probe.replace(Some(request)) {
+                client.post(request_client::messages::HostResolved {
+                    lookup_id: superseded.lookup_id,
+                    addresses: Vec::new(),
+                    canonical_name: ByteString(Vec::new()),
+                });
+            }
+            return;
+        }
+        let host = String::from_utf8(request.host.0).expect("ASCII hostname");
+        let settings = self.dns_settings.borrow().clone();
+        let options = self.lookup_options();
+        let client = Rc::downgrade(client);
+        let server = self.clone();
+        tokio::task::spawn_local(async move {
+            let can_probe =
+                || server.proxy_configuration.borrow().is_empty() && settings == *server.dns_settings.borrow();
+            let answer = if can_probe() {
+                Resolver::probe_host(&server, &settings, &host, options).await
+            } else {
+                None
+            };
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            client.host_probe_in_flight.set(false);
+            let addresses = answer.filter(|_| can_probe()).unwrap_or_default();
+            client.post(request_client::messages::HostResolved {
+                lookup_id: request.lookup_id,
+                addresses: addresses
+                    .into_iter()
+                    .map(|address| ByteString(address.to_string().into_bytes()))
+                    .collect(),
+                canonical_name: ByteString(host.into_bytes()),
+            });
+            if let Some(next) = client.queued_host_probe.take() {
+                server.probe_host(&client, next);
+            }
+        });
     }
 
     fn websocket_connect(self: &Rc<Self>, client: &Rc<Client>, connect: request_server::messages::WebsocketConnect) {
@@ -1768,7 +1866,6 @@ impl Server {
             !Rc::ptr_eq(&lease.owner, &client)
         });
 
-        // NB: Requests that other clients adopted still run in this client's multi handle, and keep the client alive.
         let requests = std::mem::take(&mut *client.requests.borrow_mut());
         for request in requests.values() {
             // NB: A request that another client adopted goes on.
@@ -1968,6 +2065,7 @@ pub async fn run(control: Transport, options: Options) {
         options,
         this: this.clone(),
         process_top_level_site: RefCell::default(),
+        site_connections: RefCell::default(),
         disk_cache_size_report_timer: RefCell::default(),
         network_usage: NetworkUsageMonitor::default(),
         performance_timer: RefCell::default(),

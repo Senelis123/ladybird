@@ -784,6 +784,9 @@ mod macro_assembler {
             "cmp w1, #0x1, lsl #0xc; cset w0, hi" => |m| m.compare32_imm_set(Condition::Above, X0, X1, 4096);
             "cmp w0, w1; csel w2, w3, w4, lt" => |m| m.select32(Condition::LessThan, X0, X1, X2, X3, X4);
             "ldr x16, 0x8; blr x16" => |m| m.call_absolute(0x1234_5678_9abc);
+            "frintz d0, d1" => |m| m.trunc_double(D0, D1);
+            "clz w0, w1" => |m| m.count_leading_zeros32(X0, X1);
+            "fcvt s0, d1; fcvt d0, s0" => |m| m.round_double_to_float(D0, D1);
             "fmov d0, #1.0" => |m| m.move_double_imm(D0, 1.0);
             "fmov d0, xzr" => |m| m.move_double_imm(D0, 0.0);
             "ldr d0, 0x8" => |m| m.move_double_imm(D0, -0.0);
@@ -802,6 +805,7 @@ mod macro_assembler {
         }
         assert_encodings!(MacroAssembler, disassembler::aarch64, {
             "cbz w0, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_imm(Condition::Equal, X0, 0, l));
+            "mov w17, #0xfffa; cmp x17, x0, lsr #0x30; b.ne 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_high16(Condition::NotEqual, X0, 0xfffa, X0, l));
             "cmn x0, #0x1; b.lt 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::LessThan, X0, -1, l));
             "mov x17, #0x10000000000; cmp x0, x17; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::Equal, X0, 1 << 40, l));
             "tbnz x0, #0x30, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::NonZero, X0, 1 << 48, l));

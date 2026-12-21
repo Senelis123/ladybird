@@ -59,6 +59,8 @@ pub(crate) struct Item {
     pub(crate) is_collapsible_whitespace: bool,
     pub(crate) can_break_before: bool,
     pub(crate) preceded_by_unattached_inline_start_edges: bool,
+    /// Whether the item's start margin holds the space that text-autospace inserts before it.
+    carries_autospace_gap: bool,
     pub(crate) trailing_whitespace: line_box_fragment::TrailingWhitespace,
     details: Option<Box<ItemDetails>>,
 }
@@ -68,8 +70,15 @@ const _: () = assert!(size_of::<Item>() == 112);
 #[derive(Clone, Debug)]
 pub(crate) struct OwnedGlyphRun {
     pub(crate) glyphs: libgfx_rust::text_layout::GlyphBuffer,
-    pub(crate) width: f32,
+    // Subtracting a line's width from a long word in single precision accumulates the rounding error on the last line.
+    width: f64,
     is_upright: bool,
+}
+
+impl OwnedGlyphRun {
+    pub(crate) fn width(&self) -> f32 {
+        self.width as f32
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -183,7 +192,7 @@ fn reshaped_glyph_run(
     );
     OwnedGlyphRun {
         glyphs: shape.glyphs().clone(),
-        width: shape.width(),
+        width: f64::from(shape.width()),
         is_upright,
     }
 }
@@ -248,7 +257,7 @@ pub(crate) fn hyphen_inline_size_after(
         style.word_spacing().to_double() as f32,
         prepared.language_of(prepared_item),
     );
-    CssPixels::nearest_value_for_f32(run.width)
+    CssPixels::nearest_value_for_f32(run.width())
 }
 
 /// Whether the text starts with a character set upright, stacked along the vertical inline axis,
@@ -332,7 +341,7 @@ impl Item {
         let glyphs = glyphs_after_tab_spacers(&shaped_glyphs_from(shape, inline_offset), &tab_advances);
         self.owned_glyph_run = Some(Box::new(OwnedGlyphRun {
             glyphs,
-            width: shape.width(),
+            width: f64::from(shape.width()),
             is_upright: false,
         }));
         self.inline_size = inline_size;
@@ -404,6 +413,7 @@ impl Item {
             is_collapsible_whitespace: false,
             can_break_before: false,
             preceded_by_unattached_inline_start_edges: false,
+            carries_autospace_gap: false,
             trailing_whitespace: line_box_fragment::TrailingWhitespace::default(),
             details: None,
         }
@@ -451,7 +461,7 @@ impl Item {
                 font: prepared.font_of(prepared_item),
                 language: prepared.language_of(prepared_item),
                 text_type: prepared_item.text_type(),
-                width: owned.width,
+                width: owned.width(),
                 is_upright: owned.is_upright,
             },
             None => prepared.glyph_run(prepared_item),
@@ -467,11 +477,11 @@ impl Item {
         let prepared_item = self.prepared_item(prepared);
         match self.owned_glyph_run.take() {
             Some(owned) => line_box_fragment::ItemGlyphRun {
+                width: owned.width(),
                 glyphs: std::borrow::Cow::Owned(owned.glyphs),
                 font: prepared.font_of(prepared_item),
                 language: prepared.language_of(prepared_item),
                 text_type: prepared_item.text_type(),
-                width: owned.width,
                 is_upright: owned.is_upright,
             },
             None => prepared.glyph_run(prepared_item),
@@ -486,7 +496,7 @@ impl Item {
         let prepared_item = self.prepared_item(prepared);
         OwnedGlyphRun {
             glyphs: prepared_item.shape().glyphs().clone(),
-            width: prepared_item.shape().width(),
+            width: f64::from(prepared_item.shape().width()),
             is_upright: prepared_item.has(PreparedItem::UPRIGHT),
         }
     }
@@ -596,6 +606,58 @@ impl Item {
 
     pub(crate) fn border_box_inline_size(&self) -> CssPixels {
         self.border_start + self.padding_start + self.inline_size + self.padding_end + self.border_end
+    }
+
+    /// The space that text-autospace inserts before this text item, if it starts where its prepared item does.
+    pub(super) fn autospace_gap(&self, prepared: &prepared_inline_content::PreparedInlineContent) -> CssPixels {
+        self.autospace_gap_and_part_on_left(prepared).0
+    }
+
+    /// The space that text-autospace inserts before this text item, and how much of it is on the left of its text.
+    fn autospace_gap_and_part_on_left(
+        &self,
+        prepared: &prepared_inline_content::PreparedInlineContent,
+    ) -> (CssPixels, CssPixels) {
+        if !self.carries_autospace_gap {
+            return Default::default();
+        }
+        let Some(gap) = prepared.autospace_gap_before_item(self.prepared_item_index as usize) else {
+            return Default::default();
+        };
+        let on_left = if prepared.autospace_gap_is_on_left(gap) {
+            gap.inline_size
+        } else {
+            CssPixels::default()
+        };
+        (gap.inline_size, on_left)
+    }
+
+    /// Puts the space that text-autospace inserts before this text item before its text, like a margin.
+    // https://drafts.csswg.org/css-text-4/#text-autospace-property
+    pub(super) fn add_autospace_gap(&mut self, prepared: &prepared_inline_content::PreparedInlineContent) {
+        if self.carries_autospace_gap
+            || prepared
+                .autospace_gap_before_item(self.prepared_item_index as usize)
+                .is_none()
+        {
+            return;
+        }
+        self.carries_autospace_gap = true;
+        let (gap, on_left) = self.autospace_gap_and_part_on_left(prepared);
+        self.margin_start += gap;
+        self.bidi_start_edges_on_left += on_left;
+    }
+
+    /// Takes away the space that text-autospace inserted before this text item, which starts a line.
+    // NB: Other engines insert no such space at the start of a line.
+    pub(super) fn take_autospace_gap_at_line_start(
+        &mut self,
+        prepared: &prepared_inline_content::PreparedInlineContent,
+    ) {
+        let (gap, on_left) = self.autospace_gap_and_part_on_left(prepared);
+        self.margin_start -= gap;
+        self.bidi_start_edges_on_left -= on_left;
+        self.carries_autospace_gap = false;
     }
 
     /// The extent of this item on its own, including its box edges.
@@ -785,7 +847,7 @@ impl Item {
                             word_spacing,
                             prepared.language_of(item),
                         )
-                        .width
+                        .width()
                     });
                 }
                 start = end;
@@ -848,10 +910,11 @@ impl Item {
         let mut fragment = self.clone();
         fragment.offset_in_node = range.start;
         fragment.length_in_node = range.len();
-        fragment.inline_size = CssPixels::nearest_value_for_f32(shape.width);
+        fragment.inline_size = CssPixels::nearest_value_for_f32(shape.width());
         fragment.owned_glyph_run = Some(Box::new(shape));
         if range.start != self.offset_in_node {
             fragment.margin_start = CssPixels::default();
+            fragment.carries_autospace_gap = false;
             fragment.border_start = CssPixels::default();
             fragment.padding_start = CssPixels::default();
             fragment.bidi_start_edges_on_left = CssPixels::default();
@@ -908,7 +971,7 @@ impl Item {
                         word_spacing,
                         prepared.language_of(prepared_item),
                     );
-                    CssPixels::nearest_value_for_f32(run.width)
+                    CssPixels::nearest_value_for_f32(run.width())
                 })
             } else {
                 CssPixels::default()
@@ -973,7 +1036,7 @@ impl Item {
         let split_x = run.glyphs.placed().nth(split_glyph_index)?.x;
         Some(OwnedGlyphRun {
             glyphs: run.glyphs.remainder_from(split_glyph_index),
-            width: run.width - split_x,
+            width: f64::from(run.width) - f64::from(split_x),
             is_upright: run.is_upright,
         })
     }
@@ -987,8 +1050,9 @@ impl Item {
         let mut prefix = Item::new(ItemType::Text, self.node, self.prepared_item_index as usize);
         prefix.offset_in_node = self.offset_in_node;
         prefix.length_in_node = split_offset_in_node - self.offset_in_node;
-        prefix.inline_size = CssPixels::nearest_value_for_f32(prefix_glyphs.width);
+        prefix.inline_size = CssPixels::nearest_value_for_f32(prefix_glyphs.width());
         prefix.margin_start = self.margin_start;
+        prefix.carries_autospace_gap = self.carries_autospace_gap;
         prefix.border_start = self.border_start;
         prefix.padding_start = self.padding_start;
         prefix.bidi_start_edges_on_left = self.bidi_start_edges_on_left;
@@ -1015,7 +1079,7 @@ impl Item {
     ) -> line_box_fragment::TrailingWhitespace {
         self.length_in_node -= split_offset_in_node - self.offset_in_node;
         self.offset_in_node = split_offset_in_node;
-        self.inline_size = CssPixels::nearest_value_for_f32(remainder_glyphs.width);
+        self.inline_size = CssPixels::nearest_value_for_f32(remainder_glyphs.width());
         self.owned_glyph_run = Some(Box::new(remainder_glyphs));
         // The trailing whitespace ends the remainder, and reaches back into the prefix only past all of the remainder.
         let whitespace = self.trailing_whitespace;
@@ -1033,6 +1097,7 @@ impl Item {
             };
         }
         self.margin_start = CssPixels::default();
+        self.carries_autospace_gap = false;
         self.border_start = CssPixels::default();
         self.padding_start = CssPixels::default();
         self.bidi_start_edges_on_left = CssPixels::default();
@@ -1055,8 +1120,15 @@ impl Item {
         if run.glyphs.len() < 2 {
             return None;
         }
-        let shaped_length_in_code_units: usize = run.glyphs.iter().map(|glyph| glyph.length_in_code_units()).sum();
-        if shaped_length_in_code_units != self.length_in_node {
+        // Each split takes off exactly the code units of the glyphs it removes, so check the whole word only once.
+        if !run.glyphs.is_remainder()
+            && run
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.length_in_code_units())
+                .sum::<usize>()
+                != self.length_in_node
+        {
             return None;
         }
         if run.text_type == line_box_fragment::GLYPH_TEXT_TYPE_RTL {
@@ -1096,10 +1168,10 @@ impl Item {
         prefix.glyphs.truncate(split_glyph_index);
         let remainder = OwnedGlyphRun {
             glyphs: remainder_glyphs,
-            width: prefix.width - split_x,
+            width: prefix.width - f64::from(split_x),
             is_upright: prefix.is_upright,
         };
-        prefix.width = split_x;
+        prefix.width = f64::from(split_x);
 
         Some(self.take_prefix_before(self.offset_in_node + split_code_units, prefix, remainder))
     }
@@ -1114,20 +1186,21 @@ impl Item {
         take_first_grapheme_when_none_fits: bool,
     ) -> Option<Item> {
         let run = self.glyph_run(prepared)?;
-        let placed: Vec<_> = run.glyphs.placed().collect();
-        // NB: The spacer glyphs of leading tabs come first, with ascending clusters, so in a run that has them, the
-        //     logical prefix isn't the glyphs at the right end. Leave such a run to reshaping.
-        if placed
-            .windows(2)
-            .any(|pair| pair[0].cluster_start < pair[1].cluster_start)
+        // Leading tab spacers have ascending clusters, so leave runs that contain them to reshaping.
+        if !run.glyphs.is_remainder()
+            && !run
+                .glyphs
+                .placed()
+                .is_sorted_by(|a, b| a.cluster_start >= b.cluster_start)
         {
             return None;
         }
         let leading_edge_inline_size = self.margin_start + self.border_start + self.padding_start;
         // NB: The prefix is the glyphs from the split on, and the cluster just left of the split starts where it ends.
-        let mut split: Option<(usize, usize)> = None;
-        for glyph_index in (1..placed.len()).rev() {
-            let (left, right) = (&placed[glyph_index - 1], &placed[glyph_index]);
+        let mut split = None;
+        for glyph_index in (1..run.glyphs.len()).rev() {
+            let left = run.glyphs.stored_glyph_at(glyph_index - 1)?;
+            let right = run.glyphs.stored_glyph_at(glyph_index)?;
             if left.cluster_start <= right.cluster_start {
                 continue;
             }
@@ -1139,39 +1212,29 @@ impl Item {
             let prefix_inline_size = CssPixels::nearest_value_for_f32(run.width - right.x);
             if leading_edge_inline_size + prefix_inline_size > max_border_box_inline_size {
                 if split.is_none() && take_first_grapheme_when_none_fits {
-                    split = Some((glyph_index, prefix_length));
+                    split = Some((glyph_index, prefix_length, right.x));
                 }
                 break;
             }
-            split = Some((glyph_index, prefix_length));
+            split = Some((glyph_index, prefix_length, right.x));
         }
-        let (split_glyph_index, prefix_length) = split?;
-
-        let run = self.take_owned_glyph_run(prepared);
-        let split_x = run.glyphs.placed().nth(split_glyph_index)?.x;
+        let (split_glyph_index, prefix_length, split_x) = split?;
         let mut prefix_glyphs = libgfx_rust::text_layout::GlyphBuffer::default();
-        let mut remainder_glyphs = libgfx_rust::text_layout::GlyphBuffer::default();
-        for (glyph_index, placed) in run.glyphs.placed().enumerate() {
-            if glyph_index >= split_glyph_index {
-                prefix_glyphs.push_placed(libgfx_rust::text_layout::PlacedGlyph {
-                    x: placed.x - split_x,
-                    ..placed
-                });
-            } else {
-                remainder_glyphs.push_placed(libgfx_rust::text_layout::PlacedGlyph {
-                    cluster_start: placed.cluster_start - prefix_length as u32,
-                    ..placed
-                });
-            }
+        for index in split_glyph_index..run.glyphs.len() {
+            let placed = run.glyphs.stored_glyph_at(index)?;
+            prefix_glyphs.push_placed(libgfx_rust::text_layout::PlacedGlyph {
+                x: placed.x - split_x,
+                ..placed
+            });
         }
         let prefix = OwnedGlyphRun {
             glyphs: prefix_glyphs,
-            width: run.width - split_x,
+            width: f64::from(run.width) - f64::from(split_x),
             is_upright: run.is_upright,
         };
         let remainder = OwnedGlyphRun {
-            glyphs: remainder_glyphs,
-            width: split_x,
+            glyphs: run.glyphs.remainder_before(split_glyph_index),
+            width: f64::from(split_x),
             is_upright: run.is_upright,
         };
         Some(self.take_prefix_before(self.offset_in_node + prefix_length, prefix, remainder))
@@ -1522,7 +1585,11 @@ impl PreparedInlineContent {
                 .items
                 .iter()
                 .enumerate()
-                .map(|(index, item)| Item::from_prepared_text(index, item))
+                .map(|(index, item)| {
+                    let mut item = Item::from_prepared_text(index, item);
+                    item.add_autospace_gap(&self);
+                    item
+                })
                 .collect::<Vec<_>>();
             return InlineLevelIterator {
                 entered_box_model_nodes: Vec::new(),
@@ -1867,6 +1934,7 @@ impl<'pass> InlineContentPreparer<'pass> {
         // Where no text node in the paragraph holds a soft hyphen, line breaking
         // needn't look up the text again to check for one at the end of each word.
         self.buffers.has_soft_hyphen |= content.features.has_soft_hyphen;
+        self.buffers.has_autospace |= chunk_style.autospace != 0;
         self.buffers.note_language(text_node, chunk_style.shaping_language);
         TextNodeContext {
             chunks,
@@ -1986,6 +2054,11 @@ impl<'pass> InlineContentPreparer<'pass> {
                     || next.bidi_level != chunk.bidi_level
                     || next.start != chunk.start + chunk.length
                     || is_set_upright(&text_context.text[next.start()..])
+                    || text_chunker::autospace_may_apply_before(
+                        text_context.text,
+                        next.start(),
+                        text_context.chunk_style.autospace,
+                    )
                 {
                     break;
                 }
@@ -2277,6 +2350,92 @@ impl<'pass> InlineContentPreparer<'pass> {
                 self.buffers.items.push(item);
             }
         }
+        self.note_autospace_gaps();
+    }
+
+    /// Notes the space that text-autospace inserts before the text items that start where it applies.
+    // https://drafts.csswg.org/css-text-4/#text-autospace-property
+    // NB: Inline box boundaries don't separate the characters on either side, but atomic inlines and forced breaks do.
+    //     The space goes where both sides have autospacing enabled, and takes its amount from the later side's font.
+    fn note_autospace_gaps(&mut self) {
+        if !std::mem::take(&mut self.buffers.has_autospace) {
+            return;
+        }
+        let mut gaps = Vec::<prepared_inline_content::AutospaceGap>::new();
+        let mut previous_class = None;
+        let mut previous_item_index = 0;
+        let mut previous_item_has_one_base = false;
+        let mut last_style = None::<(Node, u8, Option<CssPixels>)>;
+        for (index, item) in self.buffers.items.iter().enumerate() {
+            match item.type_() {
+                ItemType::Text => {}
+                ItemType::InlineEdge | ItemType::AbsolutelyPositionedElement | ItemType::FloatingElement => continue,
+                _ => {
+                    previous_class = None;
+                    continue;
+                }
+            }
+            let node = item.node();
+            let range = item.offset_in_node()..item.offset_in_node() + item.length_in_node();
+            if range.is_empty() {
+                continue;
+            }
+            let (flags, gap) = match &mut last_style {
+                Some((style_node, flags, gap)) if *style_node == node => (*flags, gap),
+                _ => {
+                    let flags = text_chunker::autospace_flags(&self.style(self.pass.parent(node)));
+                    let (_, flags, gap) = last_style.insert((node, flags, None));
+                    (*flags, gap)
+                }
+            };
+            let text = &self.pass.text_content(node).text[range];
+            if flags == 0 {
+                previous_class = None;
+                continue;
+            }
+            // NB: An enclosing mark that continues the unit before this item makes that unit a symbol. Where the unit was
+            //     all the previous item held, that takes back the space before it too.
+            if previous_class.is_some() && text_chunker::leading_marks_enclose(text) {
+                previous_class = Some(0);
+                if previous_item_has_one_base && gaps.last().is_some_and(|gap| gap.item_index == previous_item_index) {
+                    gaps.pop();
+                }
+            }
+            if let Some(before) = previous_class
+                && let Some(after) = text_chunker::first_autospace_class(text)
+                && text_chunker::autospace_applies_between(
+                    before,
+                    text_chunker::autospace_class_in(after, flags),
+                    flags,
+                )
+            {
+                let gap = *gap.get_or_insert_with(|| {
+                    // "Creates 1/8ic spacing", where 1ic is the advance measure of the “水” (CJK water ideograph,
+                    // U+6C34) glyph found in the first available font, or 1em where it is impossible to measure it.
+                    let style = self.style(self.pass.parent(node));
+                    let Some(font) = style.font().first_available_font() else {
+                        return CssPixels::default();
+                    };
+                    let ideographic_advance = if font.contains_glyph(0x6C34) {
+                        font.glyph_width(0x6C34)
+                    } else {
+                        font.facts().pixel_size
+                    };
+                    CssPixels::nearest_value_for_f32(ideographic_advance / 8.0)
+                });
+                gaps.push(prepared_inline_content::AutospaceGap {
+                    item_index: u32::try_from(index).expect("item indices fit in 32 bits"),
+                    previous_item_index,
+                    inline_size: gap,
+                });
+            }
+            if let Some(last) = text_chunker::last_autospace_class(text) {
+                previous_class = Some(text_chunker::autospace_class_in(last, flags));
+                previous_item_index = u32::try_from(index).expect("item indices fit in 32 bits");
+                previous_item_has_one_base = text_chunker::has_at_most_one_base(text);
+            }
+        }
+        self.buffers.autospace_gaps = gaps;
     }
 
     fn prepare_non_text_item(&mut self, node: Node, facts: NodeFacts<'pass>) -> Option<PreparedItem> {
@@ -2411,7 +2570,9 @@ impl<'context> RunItemResolver<'_, 'context> {
             {
                 self.in_flow_item_count += 1;
                 self.inline_boxes_ending_with_item.clear();
-                items.push(Item::from_prepared_text(index, prepared_item));
+                let mut item = Item::from_prepared_text(index, prepared_item);
+                item.add_autospace_gap(prepared);
+                items.push(item);
                 continue;
             }
             if !self.pending_inline_edges.is_empty()
@@ -2901,7 +3062,7 @@ impl<'context> RunItemResolver<'_, 'context> {
             }
             owned_glyph_run = Some(Box::new(OwnedGlyphRun {
                 glyphs,
-                width,
+                width: f64::from(width),
                 is_upright: prepared_item.has(PreparedItem::UPRIGHT),
             }));
         }
@@ -2916,6 +3077,7 @@ impl<'context> RunItemResolver<'_, 'context> {
             prepared_item.has(PreparedItem::TAKES_LEADING_EDGES),
             prepared_item.has(PreparedItem::TAKES_TRAILING_EDGES),
         );
+        item.add_autospace_gap(prepared);
         item
     }
 

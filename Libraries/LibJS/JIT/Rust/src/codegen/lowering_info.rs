@@ -153,10 +153,10 @@ pub enum OutputConstraint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clobbers {
     Nothing,
-    /// Every floating point register: its out of line code calls the runtime saving only the general purpose
-    /// registers that may hold values (see `slow_path_saved_registers()`). Float64 values live across it get stack
-    /// slots, like values live across a call.
-    Floats,
+    /// Every register a call clobbers that holds no value living across the node: its out of line code calls the
+    /// runtime, saving the registers of both classes that hold such values (see `Codegen::emit_save_across_call()`
+    /// and `Codegen::emit_call_slow_path()`).
+    Unsaved,
     /// Every register a call clobbers: it is a call (`NodeProperties::is_call`).
     CallerSaved,
 }
@@ -221,11 +221,11 @@ impl LoweringInfo {
         Self { temps, ..self }
     }
 
-    /// Calls the runtime out of line saving only the general purpose registers, in the saves area.
+    /// Calls the runtime out of line saving the registers that hold values living across it, in the saves area.
     fn saving_registers(self) -> Self {
         debug_assert_eq!(self.clobbers, Clobbers::Nothing, "calls clobber more");
         Self {
-            clobbers: Clobbers::Floats,
+            clobbers: Clobbers::Unsaved,
             uses_saves_area: true,
             ..self
         }
@@ -408,12 +408,13 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         },
         Op::Int32Compare { .. } | Op::TaggedEquals { .. } => plain.with_immediate(1),
         // The object's address.
-        Op::CheckElements { .. } | Op::CheckTypedArray | Op::CheckArray => plain.with_temps(1),
+        Op::CheckElements { .. } | Op::CheckTypedArray | Op::CheckArray | Op::CheckDate => plain.with_temps(1),
         Op::CheckPropertyAbsenceCacheable => plain.with_temps(2),
         Op::CheckNonNegativeInt32
         | Op::CheckUint32IsInt32
         | Op::LoadTypedArrayLength
-        | Op::LoadTypedArrayDataOffset => plain,
+        | Op::LoadTypedArrayDataOffset
+        | Op::LoadDateValue => plain,
         Op::TypedArrayDataAddress => LoweringInfo {
             reuses_first_input: true,
             ..plain
@@ -503,14 +504,20 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             };
             if *saves_registers {
                 LoweringInfo {
-                    clobbers: Clobbers::Floats,
+                    clobbers: Clobbers::Unsaved,
                     ..info
                 }
             } else {
                 info
             }
         }
-        Op::UnboxInt32 | Op::Int32Abs | Op::Int32Min | Op::Int32Max | Op::Uint32Min | Op::Int32ToFloat64 => plain,
+        Op::UnboxInt32
+        | Op::Int32Abs
+        | Op::Int32CountLeadingZeros
+        | Op::Int32Min
+        | Op::Int32Max
+        | Op::Uint32Min
+        | Op::Int32ToFloat64 => plain,
         Op::BoolToInt32 => LoweringInfo {
             reuses_first_input: true,
             ..plain
@@ -542,7 +549,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::CheckAppendableArray => plain.with_temps(2),
         Op::LoadElementsLength => plain,
         // The object's elements.
-        Op::LoadElementsCapacity | Op::AppendElement => plain.with_temps(1),
+        Op::LoadElementsCapacity | Op::AppendElement | Op::PopElement => plain.with_temps(1),
         Op::CallArrayPush | Op::CallStoreHoleyElement | Op::OpenArrayIteration | Op::OpenPropertyIteration => {
             plain.saving_registers()
         }
@@ -604,7 +611,7 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         // NB: Comparisons take a constant right-hand side as an immediate.
         BranchCondition::Int32(_) | BranchCondition::TaggedEquals { .. } => plain.with_immediate(1),
         // The address of the object.
-        BranchCondition::ElementsKind(_) => plain.with_temps(1),
+        BranchCondition::ElementsKind(_) | BranchCondition::Date => plain.with_temps(1),
         // The array's prototypes.
         BranchCondition::HoleFillableArray => plain.with_temps(1),
         // The tag of an operand, with a bit set.

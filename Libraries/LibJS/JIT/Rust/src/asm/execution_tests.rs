@@ -100,7 +100,7 @@ fn low32(value: u64) -> u32 {
 fn integer_arithmetic_and_logic() {
     type Emit = fn(&mut MacroAssembler, Gpr, Gpr, Gpr);
     type Reference = fn(u64, u64) -> u64;
-    let operations: [(&str, Emit, Reference); 16] = [
+    let operations: [(&str, Emit, Reference); 17] = [
         (
             "add32",
             |m, d, l, r| m.add32(d, l, r),
@@ -144,6 +144,11 @@ fn integer_arithmetic_and_logic() {
             "neg32",
             |m, d, l, _| m.neg32(d, l),
             |a, _| u64::from(low32(a).wrapping_neg()),
+        ),
+        (
+            "count_leading_zeros32",
+            |m, d, l, _| m.count_leading_zeros32(d, l),
+            |a, _| u64::from(low32(a).leading_zeros()),
         ),
     ];
     for (name, emit, reference) in operations {
@@ -433,6 +438,36 @@ fn evaluate_comparison(condition: Condition, width: Width, lhs: u64, rhs: u64) -
         Condition::AboveOrEqual => lhs >= rhs,
         Condition::Negative => difference_is_negative,
         Condition::PositiveOrZero => !difference_is_negative,
+    }
+}
+
+#[test]
+fn branches_on_the_high_word() {
+    for condition in [Condition::Equal, Condition::NotEqual] {
+        for tag in [0u16, 0x7ff9, 0xfffa, 0xffff] {
+            for temp in [RAX, RDI] {
+                let code = assemble(|masm| {
+                    let taken = masm.new_label();
+                    masm.branch_high16(condition, RDI, tag, temp, taken);
+                    masm.move_imm32(RAX, 0);
+                    masm.ret();
+                    masm.bind(taken);
+                    masm.move_imm32(RAX, 1);
+                    masm.ret();
+                });
+                // SAFETY: The function implements `Binary`.
+                let branch: Binary = unsafe { code.function() };
+                for bits in [
+                    0,
+                    u64::MAX,
+                    u64::from(tag) << 48,
+                    (u64::from(tag) << 48) | 0xffff_ffff_ffff,
+                ] {
+                    let expected = evaluate_comparison(condition, Width::W64, bits >> 48, u64::from(tag));
+                    assert_eq!(branch(bits, 0), u64::from(expected));
+                }
+            }
+        }
     }
 }
 
@@ -944,7 +979,7 @@ fn double_arithmetic() {
     type DoubleBinary = extern "sysv64" fn(f64, f64) -> f64;
     type Emit = fn(&mut MacroAssembler, Fpr, Fpr, Fpr);
     type Reference = fn(f64, f64) -> f64;
-    let operations: [(&str, Emit, Reference); 12] = [
+    let operations: [(&str, Emit, Reference); 14] = [
         ("add", |m, d, l, r| m.add_double(d, l, r), |a, b| a + b),
         ("sub", |m, d, l, r| m.sub_double(d, l, r), |a, b| a - b),
         ("mul", |m, d, l, r| m.mul_double(d, l, r), |a, b| a * b),
@@ -952,6 +987,12 @@ fn double_arithmetic() {
         ("sqrt", |m, d, l, _| m.sqrt_double(d, l), |a, _| a.sqrt()),
         ("floor", |m, d, l, _| m.floor_double(d, l), |a, _| a.floor()),
         ("ceil", |m, d, l, _| m.ceil_double(d, l), |a, _| a.ceil()),
+        ("trunc", |m, d, l, _| m.trunc_double(d, l), |a, _| a.trunc()),
+        (
+            "round_to_float",
+            |m, d, l, _| m.round_double_to_float(d, l),
+            |a, _| f64::from(a as f32),
+        ),
         ("neg", |m, d, l, _| m.neg_double(d, l), |a, _| -a),
         ("abs", |m, d, l, _| m.abs_double(d, l), |a, _| a.abs()),
         (
