@@ -157,6 +157,8 @@ pub enum BranchCondition {
     /// The input is a tagged value: is it a Date object, like `Op::CheckDate`
     /// checks?
     Date,
+    /// The input is the `Repr::Pointer` of an object: is it a DataView?
+    DataView,
     /// The input is the `Repr::Pointer` of an object: is it an array whose
     /// prototype is the realm's `%Array.prototype%`, and do that and
     /// `%Object.prototype%` have no indexed properties and nothing that may
@@ -264,6 +266,23 @@ impl TypedArrayElement {
         TypedArrayElement::Float32,
         TypedArrayElement::Float64,
     ];
+
+    /// How many bytes an element takes.
+    pub fn size(self) -> u8 {
+        match self {
+            TypedArrayElement::Uint8 | TypedArrayElement::Uint8Clamped | TypedArrayElement::Int8 => 1,
+            TypedArrayElement::Uint16 | TypedArrayElement::Int16 => 2,
+            TypedArrayElement::Int32 | TypedArrayElement::Uint32 | TypedArrayElement::Float32 => 4,
+            TypedArrayElement::Float64 => 8,
+        }
+    }
+
+    /// Whether the elements are floats, which loads and stores of typed
+    /// arrays and DataViews take as a `Repr::Float64`, and not integers,
+    /// which they take as a `Repr::Int32` of their bits.
+    pub fn is_float(self) -> bool {
+        matches!(self, TypedArrayElement::Float32 | TypedArrayElement::Float64)
+    }
 
     /// Whether the elements are integers that fit in an int32.
     pub fn is_int32(self) -> bool {
@@ -819,6 +838,27 @@ define_ops! {
         StoreElementAt {
             kind: ElementsKind,
         },
+        /// The value of `element` in the bytes of a DataView from input 1, a
+        /// `Repr::Int32` byte index that must be below the view's
+        /// `LoadTypedArrayLength` (its byte length), back to `element.size()`
+        /// bytes before it, in little-endian byte order where the
+        /// `Repr::Int32` input 2 is not zero and in big-endian order where it
+        /// is: a `Repr::Float64` of floats, and a `Repr::Int32` of the bits of
+        /// integers, sign-extended for signed ones. Bounds checks refine the
+        /// index of the last byte, so the load depends on them. Input 0 is the
+        /// view's `TypedArrayDataAddress`, and the last input the
+        /// `Repr::Pointer` address of the view, like for `LoadElementAt`. It
+        /// reads the elements of the buffer, which typed arrays may share.
+        LoadDataViewValue {
+            element: TypedArrayElement,
+        },
+        /// Stores input 2, a `Repr::Float64` for floats and a `Repr::Int32`
+        /// of the bits of integers otherwise, as an `element` in the bytes of
+        /// a DataView, in the byte order of input 3. The other inputs are
+        /// those of `LoadDataViewValue`. It writes the elements of the buffer.
+        StoreDataViewValue {
+            element: TypedArrayElement,
+        },
         /// The tagged input 0, which is known to be no hole (the empty value
         /// `LoadElementAt` finds there) from here on. Exits with
         /// `ExitKind::OutOfBounds` where it is one.
@@ -1172,9 +1212,9 @@ define_ops! {
         /// `Repr::Float64`: NaN if either is NaN, and -0 below +0.
         Float64Min,
         Float64Max,
-        /// `Math.<function>` of the `Repr::Float64` inputs (two for Pow and
-        /// Atan2, one for the others), as a `Repr::Float64`, through the
-        /// runtime's function of doubles for it (see
+        /// `Math.<function>` of the `Repr::Float64` inputs (as many as
+        /// `Float64Function::argument_count()` says), as a `Repr::Float64`,
+        /// through the runtime's function of doubles for it (see
         /// `RuntimeInfo::float64_functions`), which only computes. `Random`
         /// and `DateNow` take no number (see `Float64Function`).
         CallFloat64Function {
@@ -1429,10 +1469,11 @@ define_ops! {
     }
 }
 
-/// What `Op::Float64Unary` computes. Floor, Ceil, Round, Trunc, Sign and
-/// Fround are those of `Math`: Round rounds halves up, zeros keep the sign of
-/// the input, Sign is -1 or 1 but for NaN and the zeros, which are their own
-/// sign, and Fround rounds to the nearest float, ties to even.
+/// What `Op::Float64Unary` computes. Floor, Ceil, Round, Trunc, Sign, Fround
+/// and F16round are those of `Math`: Round rounds halves up, zeros keep the
+/// sign of the input, Sign is -1 or 1 but for NaN and the zeros, which are
+/// their own sign, Fround rounds to the nearest float, and F16round to the
+/// nearest half, ties to even.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Float64UnaryOp {
     Abs,
@@ -1443,6 +1484,7 @@ pub enum Float64UnaryOp {
     Trunc,
     Sign,
     Fround,
+    F16round,
     Sqrt,
 }
 
@@ -1457,6 +1499,7 @@ impl Float64UnaryOp {
             Float64UnaryOp::Trunc => "Trunc",
             Float64UnaryOp::Sign => "Sign",
             Float64UnaryOp::Fround => "Fround",
+            Float64UnaryOp::F16round => "F16round",
             Float64UnaryOp::Sqrt => "Sqrt",
         }
     }
@@ -1479,6 +1522,10 @@ pub enum Float64Function {
     Atan,
     Atanh,
     Atan2,
+    /// `Math.hypot` of two, three or four numbers.
+    Hypot2,
+    Hypot3,
+    Hypot4,
     Cbrt,
     Cosh,
     Expm1,
@@ -1495,6 +1542,9 @@ pub enum Float64Function {
     DateNow,
     /// A getter of `Date.prototype` of the time value of a Date object.
     DateGetter(DateGetter),
+    /// TimeClip of a number: the time value `new Date(number)` and
+    /// `Date.prototype.setTime` make of it.
+    TimeClip,
 }
 
 /// The getters of `Date.prototype` that compute a number from the time value
@@ -1505,6 +1555,8 @@ pub enum DateGetter {
     Date,
     Day,
     FullYear,
+    /// `getYear` of Annex B: the local year minus 1900.
+    Year,
     Hours,
     Milliseconds,
     Minutes,
@@ -1527,6 +1579,7 @@ impl DateGetter {
             DateGetter::Date => "DateGetDate",
             DateGetter::Day => "DateGetDay",
             DateGetter::FullYear => "DateGetFullYear",
+            DateGetter::Year => "DateGetYear",
             DateGetter::Hours => "DateGetHours",
             DateGetter::Milliseconds => "DateGetMilliseconds",
             DateGetter::Minutes => "DateGetMinutes",
@@ -1576,6 +1629,9 @@ impl Float64Function {
             Float64Function::Atan => "Atan",
             Float64Function::Atanh => "Atanh",
             Float64Function::Atan2 => "Atan2",
+            Float64Function::Hypot2 => "Hypot2",
+            Float64Function::Hypot3 => "Hypot3",
+            Float64Function::Hypot4 => "Hypot4",
             Float64Function::Cbrt => "Cbrt",
             Float64Function::Cosh => "Cosh",
             Float64Function::Expm1 => "Expm1",
@@ -1587,13 +1643,16 @@ impl Float64Function {
             Float64Function::Random => "Random",
             Float64Function::DateNow => "DateNow",
             Float64Function::DateGetter(getter) => getter.name(),
+            Float64Function::TimeClip => "TimeClip",
         }
     }
 
     /// How many numbers the function takes.
     pub fn argument_count(self) -> usize {
         match self {
-            Float64Function::Pow | Float64Function::Atan2 => 2,
+            Float64Function::Pow | Float64Function::Atan2 | Float64Function::Hypot2 => 2,
+            Float64Function::Hypot3 => 3,
+            Float64Function::Hypot4 => 4,
             Float64Function::Random | Float64Function::DateNow => 0,
             _ => 1,
         }
@@ -1866,6 +1925,9 @@ pub struct Graph<'z> {
     /// The shapes from the snapshot that were stable, which check
     /// elimination may make the code depend on.
     pub stable_shapes: ZoneVec<'z, CellId>,
+    /// The bits of a value that say where its cell is, and what they are relative to (see `cell_address_of()`).
+    pub heap_region_offset_mask: u64,
+    pub heap_region_base: u64,
     /// Immutable properties of embedded typed arrays. Their fixed lengths
     /// require a valid cached storage offset before each access.
     pub typed_array_constants: ZoneVec<'z, (u64, crate::snapshot::TypedArraySnapshot)>,
@@ -1930,6 +1992,8 @@ impl<'z> Graph<'z> {
             embedded_cells: ZoneVec::new_in(zone),
             dependencies: ZoneVec::new_in(zone),
             stable_shapes: ZoneVec::new_in(zone),
+            heap_region_offset_mask: 0,
+            heap_region_base: 0,
             typed_array_constants: ZoneVec::new_in(zone),
             direct_call_targets: ZoneVec::new_in(zone),
             materialized_frame_bytes: 0,
@@ -1962,6 +2026,8 @@ impl<'z> Graph<'z> {
             embedded_cells,
             dependencies,
             stable_shapes,
+            heap_region_offset_mask,
+            heap_region_base,
             typed_array_constants,
             direct_call_targets,
             materialized_frame_bytes,
@@ -2022,6 +2088,8 @@ impl<'z> Graph<'z> {
             embedded_cells: ZoneVec::from_slice_in(embedded_cells, zone),
             dependencies: ZoneVec::from_slice_in(dependencies, zone),
             stable_shapes: ZoneVec::from_slice_in(stable_shapes, zone),
+            heap_region_offset_mask: *heap_region_offset_mask,
+            heap_region_base: *heap_region_base,
             typed_array_constants: ZoneVec::from_slice_in(typed_array_constants, zone),
             direct_call_targets: ZoneVec::from_slice_in(direct_call_targets, zone),
             materialized_frame_bytes: *materialized_frame_bytes,
@@ -2070,6 +2138,11 @@ impl<'z> Graph<'z> {
             return node;
         }
         self.add(Op::Constant(bits), &[], Some(repr))
+    }
+
+    /// The address of the cell that the value with `bits` holds.
+    pub fn cell_address_of(&self, bits: u64) -> u64 {
+        self.heap_region_base + (bits & self.heap_region_offset_mask)
     }
 
     /// Records that the code relies on `dependency`, which makes the

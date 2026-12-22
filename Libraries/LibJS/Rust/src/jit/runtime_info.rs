@@ -64,6 +64,7 @@ use crate::layout::value::Value;
 use crate::layout::vm::VmHead;
 use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::bound_function::BoundFunction;
+use crate::runtime::data_view::DataView;
 use crate::runtime::date::Date;
 use crate::runtime::function_environment::{
     FUNCTION_ENVIRONMENT_FUNCTION_OBJECT_OFFSET, FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET,
@@ -223,9 +224,9 @@ fn runtime_layout() -> RuntimeLayout {
         //     elements.
         named_properties_capacity: -(INDEXED_ELEMENTS_HEADER_SIZE as i32),
         shape_property_count: offset(offset_of!(Shape, property_count)),
-        typed_array_cached_data_offset: offset(offset_of!(TypedArrayBase, cached_data_offset)),
+        typed_array_cached_data_offset: offset(offset_of!(TypedArrayBase, window.cached_data_offset)),
         typed_array_cached_data_offset_invalid: TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64,
-        typed_array_array_length: offset(offset_of!(TypedArrayBase, array_length.length)),
+        typed_array_array_length: offset(offset_of!(TypedArrayBase, window.length.length)),
         typed_array_kind: offset(offset_of!(TypedArrayBase, kind)),
         typed_array_kind_uint8: typed_array_kind::UINT8,
         typed_array_kind_uint8_clamped: typed_array_kind::UINT8_CLAMPED,
@@ -285,6 +286,7 @@ fn runtime_layout() -> RuntimeLayout {
         proxy_object_class: core::ptr::from_ref(ProxyObject::CLASS) as u64,
         date_class: core::ptr::from_ref(Date::CLASS) as u64,
         date_value: offset(offset_of!(Date, date_value)),
+        data_view_class: core::ptr::from_ref(DataView::CLASS) as u64,
         declarative_environment_binding_values: offset(offset_of!(DeclarativeEnvironment, binding_values)),
         declarative_environment_serial: offset(offset_of!(GlobalDeclarativeEnvironment, serial_number)),
         realm_global_object: offset(offset_of!(Realm, global_object)),
@@ -485,6 +487,10 @@ const _: () = {
         libjs_jit::snapshot::keyed_feedback_bits::ITERATOR_KINDS_MASK
             == crate::layout::feedback::keyed_feedback_bits::ITERATOR_KINDS_MASK
     );
+    assert!(
+        libjs_jit::snapshot::keyed_feedback_bits::ITERATED_ITERATOR
+            == crate::layout::feedback::keyed_feedback_bits::ITERATED_ITERATOR
+    );
 };
 
 // NB: JIT code reads the cells of the fly string cache as words, null if empty.
@@ -565,6 +571,10 @@ pub fn runtime_info(
         set_iterator_next: None,
         string_iterator_next: None,
         array_iterator_return_watchpoint_set: None,
+        string_iteration_watchpoint_set: None,
+        map_iteration_watchpoint_set: None,
+        set_iteration_watchpoint_set: None,
+        array_iterator_iteration_watchpoint_set: None,
         array_iterator_next_watchpoint_set_address: None,
         array_iterator_method_watchpoint_set_address: None,
         jit_exit: jit_function_address!(super::entry_exit::libjs_jit_exit),

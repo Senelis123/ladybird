@@ -360,6 +360,7 @@ fn list_from_array_like<'vm>(
     Ok(list)
 }
 
+/// The @@species getter of the constructors below, which JIT code computes inline: it returns its `this` value.
 pub(crate) static SYMBOL_SPECIES_GETTER: RawNativeFunctionPointer = raw_native!(symbol_species_getter);
 
 // 22.2.5.3 get RegExp [ %Symbol.species% ], https://tc39.es/ecma262/#sec-get-regexp-@@species
@@ -865,6 +866,7 @@ pub fn ordinary_create_from_constructor(
 // 10.1.13 OrdinaryCreateFromConstructor ( constructor, intrinsicDefaultProto [ , internalSlotsList ] ), https://tc39.es/ecma262/#sec-ordinarycreatefromconstructor
 /// The form of OrdinaryCreateFromConstructor that creates an object with the internal slots of a T, which `create`
 /// builds from the prototype, as Heap::allocate() does.
+#[inline]
 pub fn ordinary_create_from_constructor_of<T: GcCell + Extends<Object>>(
     vm: &Vm,
     realm: Gc<Realm>,

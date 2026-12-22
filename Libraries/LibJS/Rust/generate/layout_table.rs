@@ -291,15 +291,12 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("ARITH_FEEDBACK_BOOLEAN", arith_feedback::BOOLEAN);
     w.constant("ARITH_FEEDBACK_INT32_AND_DOUBLE", arith_feedback::INT32 | arith_feedback::DOUBLE);
     w.constant("ARITH_FEEDBACK_INT32_AND_OTHER", arith_feedback::INT32 | arith_feedback::OTHER);
-    offset!(w, "CALL_FEEDBACK_TARGET", CallFeedback, target);
     offset!(w, "CALL_FEEDBACK_FLAGS", CallFeedback, flags);
-    assert_eq!(size_of_field(|feedback: &CallFeedback| &feedback.target), 8);
     assert_eq!(size_of_field(|feedback: &CallFeedback| &feedback.flags), 1);
     w.line(&format!(
-        "field CallFeedback.target u64 CALL_FEEDBACK_TARGET nullable scalar stride {}",
+        "field CallFeedback.flags u8 CALL_FEEDBACK_FLAGS nullable scalar stride {}",
         size_of::<CallFeedback>()
     ));
-    w.line("field CallFeedback.flags u8 CALL_FEEDBACK_FLAGS nullable scalar");
     offset!(w, "CALL_FEEDBACK_VALUE_BUCKET", CallFeedback, value_bucket);
     assert_eq!(size_of_field(|feedback: &CallFeedback| &feedback.value_bucket), 2);
     w.line("field CallFeedback.value_bucket u16 CALL_FEEDBACK_VALUE_BUCKET nullable scalar");
@@ -454,9 +451,11 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.section("CallCache layout");
     offset!(w, "CALL_CACHE_CALLEE", CallCache, callee);
     offset!(w, "CALL_CACHE_TARGET", CallCache, target);
+    offset!(w, "CALL_CACHE_FIRST_CALLEE", CallCache, first_callee);
     size!(w, "CALL_CACHE_SIZE", CallCache);
     w.line("field CallCache.callee u64 CALL_CACHE_CALLEE nullable scalar");
     w.line("field CallCache.target u64 CALL_CACHE_TARGET nullable scalar");
+    w.line("field CallCache.first_callee u64 CALL_CACHE_FIRST_CALLEE nullable scalar");
     w.constant("CALL_CACHE_TARGET_TAG_MASK", CALL_CACHE_TARGET_TAG_MASK);
     w.constant("CALL_CACHE_TARGET_NATIVE_FUNCTION", CALL_CACHE_TARGET_NATIVE_FUNCTION);
     w.constant("CALL_CACHE_TARGET_INDEX_SHIFT", CALL_CACHE_TARGET_INDEX_SHIFT);
@@ -609,10 +608,10 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
 
     w.section("TypedArrayBase layout");
     offset!(w, "TYPED_ARRAY_ELEMENT_SIZE", TypedArrayBase, element_size);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, array_length);
-    offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, byte_offset);
+    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, window.length);
+    offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, window.byte_offset);
     field!(w, "TYPED_ARRAY_KIND", "Object.typed_array_kind", "u8", TypedArrayBase, kind, 1, "nullable", "scalar");
-    field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "Object.typed_array_cached_data_offset", "u64", TypedArrayBase, cached_data_offset, 8, "nullable", "scalar");
+    field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "Object.typed_array_cached_data_offset", "u64", TypedArrayBase, window.cached_data_offset, 8, "nullable", "scalar");
     w.hex_constant("TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID", TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64);
     w.hex_constant("HEAP_REGION_OFFSET_MASK", configuration.heap_region_offset_mask);
     let card_shift = 9;
@@ -622,9 +621,9 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.section("ByteLength layout");
     w.constant("BYTE_LENGTH_LENGTH_INDEX", BYTE_LENGTH_LENGTH_INDEX);
     size!(w, "BYTE_LENGTH_SIZE", ByteLengthSlot);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_VALUE", TypedArrayBase, array_length.length);
+    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_VALUE", TypedArrayBase, window.length.length);
     w.line("field Object.typed_array_array_length u64 TYPED_ARRAY_ARRAY_LENGTH_VALUE nullable scalar");
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_INDEX", TypedArrayBase, array_length.alternative_index);
+    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_INDEX", TypedArrayBase, window.length.alternative_index);
 
     w.section("TypedArrayBase::Kind values");
     w.constant("TYPED_ARRAY_KIND_UINT8", typed_array_kind::UINT8);

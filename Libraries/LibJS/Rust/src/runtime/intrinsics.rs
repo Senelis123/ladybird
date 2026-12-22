@@ -1005,6 +1005,11 @@ impl Intrinsics {
         self.console_object.get().expect("the console object was just created")
     }
 
+    /// The default collator, if the realm has made it (see `default_collator()`).
+    pub fn made_default_collator(&self) -> Option<Gc<Collator>> {
+        self.default_collator.get()
+    }
+
     pub fn default_collator(&self, vm: &Vm) -> ThrowCompletionOr<Gc<Collator>> {
         if self.default_collator.get().is_none() {
             let collator = construct(
@@ -1569,6 +1574,11 @@ impl Intrinsics {
     /// The shape of a new array with %Array.prototype%, once CreateIntrinsics has created it.
     pub fn new_array_shape_if_created(&self) -> Option<Gc<Shape>> {
         self.new_array_shape.get()
+    }
+
+    /// %Boolean.prototype%, once something has asked for it (see `boolean_prototype()`).
+    pub fn boolean_prototype_if_created(&self) -> Option<Gc<Object>> {
+        self.boolean_prototype.get()
     }
 
     /// The shape of a bound function that Function.prototype.bind creates for a target with %Function.prototype% as

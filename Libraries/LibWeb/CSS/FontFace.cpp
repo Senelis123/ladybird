@@ -253,11 +253,14 @@ FontFace& FontFaceState::cssom_font_face() const
     return *m_cssom_font_face;
 }
 
-GC::Ref<GC::HeapVector<NonnullRefPtr<FontFaceState>>> FontFaceState::keep_alive_during_load()
+GC::Ref<FontFaceState::Handle> FontFaceState::handle()
 {
-    auto root = GC::Heap::the().allocate<GC::HeapVector<NonnullRefPtr<FontFaceState>>>();
-    root->elements().append(*this);
-    return root;
+    if (!m_handle) {
+        auto handle = GC::Heap::the().allocate<Handle>();
+        handle->elements().append(*this);
+        m_handle = handle;
+    }
+    return *m_handle;
 }
 
 NonnullRefPtr<FontFaceState> FontFaceState::create(HTML::EnvironmentSettingsObject& environment)
@@ -327,9 +330,15 @@ FontFaceState::FontFaceState(GC::Ref<HTML::EnvironmentSettingsObject> environmen
     font_faces_by_id().set(m_id, this);
     // NB: A cascade names its pending faces by number, and resolves them through this.
     Gfx::set_pending_face_resolver([](u64 id) -> Optional<Gfx::PendingFontState> {
-        if (auto face = with_id(id))
-            return face->resolve_for_rendering();
-        return {};
+        auto handle = with_id(id);
+        if (!handle)
+            return {};
+        auto& face = *handle->elements().first();
+        // NB: A layout can want a face that left its last font source before the layout was taken in. Its handle keeps
+        //     it around until the next collection, but nothing renders with it anymore, so it must not start loading.
+        if (face.containing_sets().is_empty())
+            return {};
+        return face.resolve_for_rendering();
     });
 }
 
@@ -338,9 +347,14 @@ FontFaceState::~FontFaceState()
     font_faces_by_id().remove(m_id);
 }
 
-RefPtr<FontFaceState> FontFaceState::with_id(u64 id)
+GC::Root<FontFaceState::Handle> FontFaceState::with_id(u64 id)
 {
-    return font_faces_by_id().get(id).value_or(nullptr);
+    auto* face = font_faces_by_id().get(id).value_or(nullptr);
+    if (!face)
+        return {};
+    // NB: This must not make a handle. A state without one was either never in a font source, so no cascade can name
+    //     it, or is unreachable. The root keeps the cells the state points to alive while the caller uses it.
+    return GC::Root<Handle> { face->m_handle.ptr() };
 }
 
 bool FontFaceState::should_be_registered_with_font_computer() const
@@ -356,6 +370,7 @@ void FontFaceState::visit_edges(GC::Cell::Visitor& visitor)
     ScopeGuard finish_visiting = [&] { m_visiting_edges = false; };
 
     visitor.visit(m_cssom_font_face.ptr());
+    visitor.visit(m_handle.ptr());
     visitor.visit(m_environment);
     visitor.visit(m_source_style_sheet);
     visitor.visit(m_font_loader);
@@ -557,7 +572,7 @@ void FontFaceState::update_font_display_period()
     if (!next_deadline.has_value() || m_font_display_time_for_testing.has_value())
         return;
     if (!m_font_download_timer) {
-        m_font_download_timer = Platform::Timer::create_single_shot(GC::Heap::the(), AK::Duration::from_milliseconds(0), GC::create_function(GC::Heap::the(), GC::captures(keep_alive_during_load()), [](auto& font_root) {
+        m_font_download_timer = Platform::Timer::create_single_shot(GC::Heap::the(), AK::Duration::from_milliseconds(0), GC::create_function(GC::Heap::the(), GC::captures(handle()), [](auto& font_root) {
             font_root->elements().first()->update_font_display_period();
         }));
     }
@@ -712,13 +727,16 @@ void FontFaceState::apply_descriptor(DescriptorID descriptor, StyleValue const& 
             feature_list.append({ { four_cc.cc[0], four_cc.cc[1], four_cc.cc[2], four_cc.cc[3] }, setting });
         });
         break;
-    case DescriptorID::FontVariationSettings:
+    case DescriptorID::FontVariationSettings: {
         text = serialize_style_value_to_utf16(value);
-        m_variation_settings = {};
-        Parser::ValueParserFFI::rust_font_variation_axes(value.absolutized(computation_context())->rust_style_value_data(), &m_variation_settings, [](void* variations, u32 tag, double axis_value) {
-            static_cast<Gfx::FontVariationSettings*>(variations)->axes.set(Gfx::FourCC::from_u32(tag), axis_value);
+        Vector<Gfx::FontVariationAxis> axes;
+        Parser::ValueParserFFI::rust_font_variation_axes(value.absolutized(computation_context())->rust_style_value_data(), &axes, [](void* axes, u32 tag, double axis_value) {
+            static_cast<Vector<Gfx::FontVariationAxis>*>(axes)->append({ Gfx::FourCC::from_u32(tag), static_cast<float>(axis_value) });
         });
+        m_variation_settings = {};
+        m_variation_settings.set_all(axes);
         break;
+    }
     case DescriptorID::FontDisplay:
         text = serialize_style_value_to_utf16(value);
         m_font_display = keyword_to_font_display(value.to_keyword()).value_or(FontDisplay::Auto);
@@ -737,7 +755,7 @@ void FontFaceState::set_urls(StyleValue const& src)
 
 void FontFaceState::load_urls()
 {
-    auto on_load = GC::create_function(GC::Heap::the(), GC::captures(keep_alive_during_load()), [](auto& font_root, RefPtr<Gfx::Typeface const> maybe_typeface) {
+    auto on_load = GC::create_function(GC::Heap::the(), GC::captures(handle()), [](auto& font_root, RefPtr<Gfx::Typeface const> maybe_typeface) {
         auto& font = *font_root->elements().first();
         // NB: A resident typeface is available to synchronous layout immediately. Keep the
         //     observable load status, promise settlement, and FontFaceSet notifications in
@@ -767,6 +785,8 @@ void FontFaceState::load_urls()
 void FontFaceState::add_to_set(FontFaceSet& set)
 {
     m_containing_sets.set(set);
+    // NB: A cascade can name the face from here on, and with_id() finds it by its handle.
+    (void)handle();
 }
 
 void FontFaceState::remove_from_set(FontFaceSet& set)
@@ -930,7 +950,7 @@ void web_css_font_face_did_finish_loading_urls(void* state)
 void web_css_font_face_load_data(void* state, ReadonlyBytes data)
 {
     // NB: Copying the data fails only when out of memory.
-    load_vector_font(MUST(ByteBuffer::copy(data)), [font_root = GC::make_root(state_from_abi(state).keep_alive_during_load())](auto typeface_or_error) {
+    load_vector_font(MUST(ByteBuffer::copy(data)), [font_root = GC::make_root(state_from_abi(state).handle())](auto typeface_or_error) {
         auto& font = *font_root->elements().first();
         if (typeface_or_error.is_error()) {
             web_font_face_did_load_data(&font, Utf16String::formatted("Failed to load font: {}", typeface_or_error.error()).into_raw());

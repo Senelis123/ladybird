@@ -71,6 +71,7 @@ define_object_class!(StringPrototype, extends: [StringObject, Object], methods: 
     ..STRING_OBJECT_METHODS
 });
 
+#[inline(always)]
 fn primitive_string_from(vm: &Vm) -> ThrowCompletionOr<Gc<PrimitiveString>> {
     let this_value = require_object_coercible(vm, vm.this_value())?;
     this_value.to_primitive_string(vm)
@@ -221,6 +222,14 @@ fn clamp_to_index(value: i32, max: usize) -> usize {
 }
 
 /// The native functions of String.prototype builtins that JIT code knows.
+pub(crate) static CONCAT_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::concat);
+pub(crate) static PAD_START_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::pad_start);
+pub(crate) static PAD_END_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::pad_end);
+pub(crate) static LOCALE_COMPARE_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::locale_compare);
+pub(crate) static TO_LOCALE_LOWERCASE_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(StringPrototype::to_locale_lowercase);
+pub(crate) static TO_LOCALE_UPPERCASE_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(StringPrototype::to_locale_uppercase);
 pub(crate) static INDEX_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::index_of);
 pub(crate) static TO_LOWERCASE_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::to_lowercase);
 pub(crate) static TO_UPPERCASE_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::to_uppercase);
@@ -238,10 +247,10 @@ pub(crate) static TRIM_START_FUNCTION: RawNativeFunctionPointer = raw_native!(St
 pub(crate) static TRIM_END_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::trim_end);
 
 /// %String.prototype.toString%, which is_to_string_function() looks for.
-static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::to_string);
+pub(crate) static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::to_string);
 
 /// %String.prototype.valueOf%, which is_value_of_function() looks for.
-static VALUE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::value_of);
+pub(crate) static VALUE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::value_of);
 
 impl StringPrototype {
     /// Whether `value` is %String.prototype.toString% of some realm.
@@ -336,7 +345,7 @@ impl StringPrototype {
             1,
             Some(Builtin::StringPrototypeCodePointAt),
         );
-        define(&names.concat, raw_native!(StringPrototype::concat), 1, None);
+        define(&names.concat, CONCAT_FUNCTION, 1, None);
         define(&names.endsWith, ENDS_WITH_FUNCTION, 1, None);
         define(&names.includes, INCLUDES_FUNCTION, 1, None);
         define(&names.indexOf, INDEX_OF_FUNCTION, 1, None);
@@ -347,17 +356,12 @@ impl StringPrototype {
             None,
         );
         define(&names.lastIndexOf, LAST_INDEX_OF_FUNCTION, 1, None);
-        define(
-            &names.localeCompare,
-            raw_native!(StringPrototype::locale_compare),
-            1,
-            None,
-        );
+        define(&names.localeCompare, LOCALE_COMPARE_FUNCTION, 1, None);
         define(&names.match_, raw_native!(StringPrototype::match_), 1, None);
         define(&names.matchAll, raw_native!(StringPrototype::match_all), 1, None);
         define(&names.normalize, raw_native!(StringPrototype::normalize), 0, None);
-        define(&names.padEnd, raw_native!(StringPrototype::pad_end), 1, None);
-        define(&names.padStart, raw_native!(StringPrototype::pad_start), 1, None);
+        define(&names.padEnd, PAD_END_FUNCTION, 1, None);
+        define(&names.padStart, PAD_START_FUNCTION, 1, None);
         define(&names.repeat, raw_native!(StringPrototype::repeat), 1, None);
         define(&names.replace, raw_native!(StringPrototype::replace), 2, None);
         define(&names.replaceAll, raw_native!(StringPrototype::replace_all), 2, None);
@@ -366,18 +370,8 @@ impl StringPrototype {
         define(&names.split, raw_native!(StringPrototype::split), 2, None);
         define(&names.startsWith, STARTS_WITH_FUNCTION, 1, None);
         define(&names.substring, SUBSTRING_FUNCTION, 2, None);
-        define(
-            &names.toLocaleLowerCase,
-            raw_native!(StringPrototype::to_locale_lowercase),
-            0,
-            None,
-        );
-        define(
-            &names.toLocaleUpperCase,
-            raw_native!(StringPrototype::to_locale_uppercase),
-            0,
-            None,
-        );
+        define(&names.toLocaleLowerCase, TO_LOCALE_LOWERCASE_FUNCTION, 0, None);
+        define(&names.toLocaleUpperCase, TO_LOCALE_UPPERCASE_FUNCTION, 0, None);
         define(&names.toLowerCase, TO_LOWERCASE_FUNCTION, 0, None);
         define(&names.toString, TO_STRING_FUNCTION, 0, None);
         define(&names.toUpperCase, TO_UPPERCASE_FUNCTION, 0, None);
@@ -748,24 +742,9 @@ impl StringPrototype {
             && vm.argument(1).is_undefined()
             && vm.argument(2).is_undefined()
         {
-            let (string, that_value) = (vm.this_value().as_string(), vm.argument(0).as_string());
-            let (view, that_view) = (string.utf16_string_view(), that_value.utf16_string_view());
-            // NB: The ASCII comparison finds identical strings equal too.
-            if let (Utf16View::Ascii(view), Utf16View::Ascii(that_view)) = (view, that_view)
-                && let Some(result) = try_fast_ascii_string_compare(view, that_view)
-            {
-                return Ok(Value::from_i32(result));
-            }
-            if view == that_view {
-                return Ok(Value::from_i32(0));
-            }
-            // NB: The views are taken again after making the collator, which may collect garbage.
-            let collator = realm.intrinsics().default_collator(vm)?;
-            return Ok(Value::from_i32(compare_strings(
-                &collator,
-                string.utf16_string_view(),
-                that_value.utf16_string_view(),
-            )));
+            let result =
+                Self::locale_compare_strings(vm, vm.this_value().as_string(), vm.argument(0).as_string(), true)?;
+            return Ok(result.expect("the comparison makes the default collator where the realm has none"));
         }
 
         // 1. Let O be ? RequireObjectCoercible(this value).
@@ -812,6 +791,45 @@ impl StringPrototype {
             Utf16View::of_string(&string),
             Utf16View::of_string(&that_value),
         )))
+    }
+
+    /// `string.localeCompare(that_value)` of two strings, without locales and options, which compares them with the
+    /// default collator of the current realm. Without `making_collator`, None where the comparison needs that collator
+    /// and the realm has not made it yet: making it runs the Intl.Collator constructor, which changes shapes.
+    // NB: Inlined into String.prototype.localeCompare, whose comparison of ASCII strings is cheap enough for a call to
+    //     show.
+    #[inline(always)]
+    pub(crate) fn locale_compare_strings(
+        vm: &Vm,
+        string: Gc<PrimitiveString>,
+        that_value: Gc<PrimitiveString>,
+        making_collator: bool,
+    ) -> ThrowCompletionOr<Option<Value>> {
+        let (view, that_view) = (string.utf16_string_view(), that_value.utf16_string_view());
+        // NB: The ASCII comparison finds identical strings equal too.
+        if let (Utf16View::Ascii(view), Utf16View::Ascii(that_view)) = (view, that_view)
+            && let Some(result) = try_fast_ascii_string_compare(view, that_view)
+        {
+            return Ok(Some(Value::from_i32(result)));
+        }
+        if view == that_view {
+            return Ok(Some(Value::from_i32(0)));
+        }
+        // NB: The views are taken again after making the collator, which may collect garbage.
+        let realm = vm.current_realm().expect("strings are compared in a realm");
+        let collator = if making_collator {
+            realm.intrinsics().default_collator(vm)?
+        } else {
+            let Some(collator) = realm.intrinsics().made_default_collator() else {
+                return Ok(None);
+            };
+            collator
+        };
+        Ok(Some(Value::from_i32(compare_strings(
+            &collator,
+            string.utf16_string_view(),
+            that_value.utf16_string_view(),
+        ))))
     }
 
     // 22.1.3.13 String.prototype.match ( regexp ), https://tc39.es/ecma262/#sec-string.prototype.match
@@ -1716,8 +1734,7 @@ impl StringPrototype {
         let string = primitive_string_from(vm)?;
 
         // 3. Return ? TransformCase(S, locales, lower).
-        let transformed = transform_case(vm, &string.utf16_string(), locales, TargetCase::Lower)?;
-        Ok(string_value(vm, transformed))
+        transform_case_string(vm, string, locales, TargetCase::Lower)
     }
 
     // 22.1.3.27 String.prototype.toLocaleUpperCase ( [ reserved1 [ , reserved2 ] ] ), https://tc39.es/ecma262/#sec-string.prototype.tolocaleuppercase
@@ -1730,8 +1747,7 @@ impl StringPrototype {
         let string = primitive_string_from(vm)?;
 
         // 3. Return ? TransformCase(S, locales, upper).
-        let transformed = transform_case(vm, &string.utf16_string(), locales, TargetCase::Upper)?;
-        Ok(string_value(vm, transformed))
+        transform_case_string(vm, string, locales, TargetCase::Upper)
     }
 
     // 22.1.3.28 String.prototype.toLowerCase ( ), https://tc39.es/ecma262/#sec-string.prototype.tolowercase
@@ -2071,13 +2087,13 @@ fn try_fast_ascii_string_compare(a: &[u8], b: &[u8]) -> Option<i32> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PadPlacement {
+pub(crate) enum PadPlacement {
     Start,
     End,
 }
 
 // 22.1.3.17.1 StringPad ( O, maxLength, fillString, placement ), https://tc39.es/ecma262/#sec-stringpad
-fn pad_string(
+pub(crate) fn pad_string(
     vm: &Vm,
     string: Gc<PrimitiveString>,
     max_length: Value,
@@ -2140,9 +2156,20 @@ fn pad_string(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TargetCase {
+pub(crate) enum TargetCase {
     Lower,
     Upper,
+}
+
+/// TransformCase(string, locales, target_case), as a string value.
+pub(crate) fn transform_case_string(
+    vm: &Vm,
+    string: Gc<PrimitiveString>,
+    locales: Value,
+    target_case: TargetCase,
+) -> ThrowCompletionOr<Value> {
+    let transformed = transform_case(vm, &string.utf16_string(), locales, target_case)?;
+    Ok(string_value(vm, transformed))
 }
 
 // 20.1.2.1 TransformCase ( S, locales, targetCase ), https://tc39.es/ecma402/#sec-transform-case

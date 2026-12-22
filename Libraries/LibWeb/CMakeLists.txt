@@ -206,7 +206,6 @@ set(SOURCES
     HTML/BroadcastChannel.cpp
     HTML/BrowsingContext.cpp
     HTML/Canvas/Canvas2DContextBase.cpp
-    HTML/Canvas/CanvasHost.cpp
     HTML/Canvas/PredefinedColorSpace.cpp
     HTML/Canvas/SerializeBitmap.cpp
     HTML/CheckUnloadingCanceledState.cpp
@@ -259,7 +258,6 @@ set(SOURCES
     HTML/HTMLTrackElement.cpp
     HTML/HTMLVideoElement.cpp
     HTML/ImageBitmap.cpp
-    HTML/ImageBitmapRenderingContext.cpp
     HTML/LocalNavigable.cpp
     HTML/LocalTraversableNavigable.cpp
     HTML/Location.cpp
@@ -373,11 +371,13 @@ set(SOURCES
     MediaCapture/BlackVideoSource.cpp
     MediaCapture/CameraVideoSource.cpp
     MediaCapture/CanvasCaptureMediaStreamTrack.cpp
+    MediaCapture/DisplayCaptureVideoSource.cpp
     MediaCapture/EncodedVideoSource.cpp
     MediaCapture/MediaDeviceInfo.cpp
     MediaCapture/MediaDevices.cpp
     MediaCapture/MediaStream.cpp
     MediaCapture/MediaStreamTrack.cpp
+    MediaCapture/ScreenCaptureStream.cpp
     MediaCapture/TrackMedia.cpp
     MediaCapture/VideoPictureSource.cpp
     MediaCapture/VideoTrackEncoder.cpp
@@ -600,6 +600,7 @@ generate_rust_ffi_headers(
         HTMLTokenizerRustFFI.h
         Fetch/RustFFI.h
         MediaClient/RustFFI.h
+        MediaCapture/ScreenCaptureRustFFI.h
         HTML/Parser/RustFFI.h
         RustFFI.h
         WebAudio/RustFFI.h

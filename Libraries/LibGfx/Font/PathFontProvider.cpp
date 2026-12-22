@@ -13,7 +13,6 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/PathFontProvider.h>
-#include <LibGfx/Font/WOFF/Loader.h>
 
 namespace Gfx {
 
@@ -43,14 +42,14 @@ static u32 number_of_fonts_in_ttc(ReadonlyBytes bytes)
 
 void PathFontProvider::load_all_fonts_from_uri(StringView uri)
 {
-    for_each_typeface_in_uri(uri, m_loaded_paths, [this](String const&, u32, FontFileFormat, NonnullRefPtr<Typeface> font) {
+    for_each_typeface_in_uri(uri, m_loaded_paths, [this](ByteString const&, u32, FontFileFormat, NonnullRefPtr<Typeface> font) {
         auto& family = m_typeface_by_family.ensure(font->family(), [] {
             return Vector<NonnullRefPtr<Typeface>> {};
         });
         // A face of text goes ahead of the faces of symbol fonts in its family, so that it's the one found for its
         // weight, width and slope.
-        if (!font->description().is_symbol_font()) {
-            auto index = family.find_first_index_if([](auto const& typeface) { return typeface->description().is_symbol_font(); });
+        if (!font->is_symbol_font()) {
+            auto index = family.find_first_index_if([](auto const& typeface) { return typeface->is_symbol_font(); });
             if (index.has_value()) {
                 family.insert(*index, move(font));
                 return;
@@ -60,7 +59,7 @@ void PathFontProvider::load_all_fonts_from_uri(StringView uri)
     });
 }
 
-void PathFontProvider::for_each_typeface_in_uri(StringView uri, HashTable<String>& loaded_paths, Function<void(String const&, u32, FontFileFormat, NonnullRefPtr<Typeface>)> callback)
+void PathFontProvider::for_each_typeface_in_uri(StringView uri, HashTable<ByteString>& loaded_paths, Function<void(ByteString const&, u32, FontFileFormat, NonnullRefPtr<Typeface>)> callback)
 {
     auto root_or_error = Core::Resource::load_from_uri(uri);
     if (root_or_error.is_error()) {
@@ -73,35 +72,32 @@ void PathFontProvider::for_each_typeface_in_uri(StringView uri, HashTable<String
     auto root = root_or_error.release_value();
 
     auto load_file = [&](Core::Resource& resource) -> IterationDecision {
-        auto uri = resource.uri();
-        auto path = LexicalPath(uri.bytes_as_string_view());
+        auto filesystem_path = resource.filesystem_path();
+        auto path = LexicalPath(filesystem_path);
         auto is_truetype = path.has_extension(".ttf"sv) || path.has_extension(".ttc"sv) || path.has_extension(".otf"sv);
         auto is_woff = path.has_extension(".woff"sv);
         if (!is_truetype && !is_woff)
             return IterationDecision::Continue;
 
-        auto filesystem_path = resource.filesystem_path();
-        auto canonical_path = FileSystem::real_path(filesystem_path.bytes_as_string_view());
+        auto canonical_path = FileSystem::real_path(filesystem_path);
         if (canonical_path.is_error()) {
             dbgln("PathFontProvider: Unable to canonicalize '{}': {}", filesystem_path, canonical_path.error());
             return IterationDecision::Continue;
         }
-        filesystem_path = MUST(String::from_byte_string(canonical_path.release_value()));
+        filesystem_path = canonical_path.release_value();
         if (loaded_paths.set(filesystem_path, AK::HashSetExistingEntryBehavior::Keep) != AK::HashSetResult::InsertedNewEntry)
             return IterationDecision::Continue;
 
         if (is_truetype) {
             auto font_count = number_of_fonts_in_ttc(resource.data());
-            auto backing = make_ref_counted<Typeface::FontDataBacking>(resource.release_mapped_file());
+            auto backing = make_ref_counted<Typeface::FontDataBacking>(resource.release_mapped_file(), filesystem_path);
             for (u32 ttc_index = 0; ttc_index < font_count; ++ttc_index) {
                 if (auto font_or_error = Typeface::try_load_from_font_data(backing, ttc_index); !font_or_error.is_error()) {
-                    auto font = font_or_error.release_value();
-                    font->set_file_path(filesystem_path);
-                    callback(filesystem_path, ttc_index, FontFileFormat::OpenType, move(font));
+                    callback(filesystem_path, ttc_index, FontFileFormat::OpenType, font_or_error.release_value());
                 }
             }
         } else {
-            if (auto font_or_error = WOFF::try_load_from_resource(resource); !font_or_error.is_error()) {
+            if (auto font_or_error = Typeface::try_load_from_temporary_memory(resource.data()); !font_or_error.is_error()) {
                 callback(filesystem_path, 0, FontFileFormat::WOFF, font_or_error.release_value());
             }
         }

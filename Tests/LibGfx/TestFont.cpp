@@ -26,6 +26,7 @@
 #include <LibGfx/FontCascadeList.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
 
@@ -67,9 +68,14 @@ private:
     size_t m_waiting { 0 };
 };
 
+static ErrorOr<NonnullRefPtr<Gfx::Typeface>> load_face(StringView path, Optional<ByteString> file_path = {})
+{
+    return Gfx::Typeface::try_load_from_font_data(make_ref_counted<Gfx::Typeface::FontDataBacking>(TRY(Core::MappedFile::map(path)), move(file_path)));
+}
+
 static bool font_is_emoji(StringView path)
 {
-    auto typeface = MUST(Gfx::Typeface::try_load_from_mapped_file(MUST(Core::MappedFile::map(path)), 0));
+    auto typeface = MUST(load_face(path));
     return typeface->font(12)->is_emoji_font();
 }
 
@@ -94,7 +100,7 @@ TEST_CASE(monochrome_emoji_font_is_not_emoji_font)
 TEST_CASE(generic_family_defers_to_color_emoji_for_default_emoji_presentation)
 {
     auto load = [](StringView path) {
-        return MUST(Gfx::Typeface::try_load_from_mapped_file(MUST(Core::MappedFile::map(path)), 0))->font(12);
+        return MUST(load_face(path))->font(12);
     };
     auto text = load(TEST_INPUT("fonts/mono-emoji.ttf"sv));
     auto color = load(TEST_INPUT("fonts/colrv1-noname.ttf"sv));
@@ -136,7 +142,7 @@ static NonnullRefPtr<Gfx::Font> load_text_font(float point_size)
     auto file = MUST(Core::MappedFile::map(TEST_INPUT("fonts/text.ttf"sv)));
     // The typeface outlives the mapping, so let it own a copy of the font data.
     auto typeface = MUST(Gfx::Typeface::try_load_from_temporary_memory(file->bytes()));
-    return adopt_ref(*new Gfx::Font(typeface, point_size, point_size, {}, {}));
+    return typeface->font(point_size);
 }
 
 // The pending faces of the tests, by number: the period each is in, and how many times each was resolved.
@@ -162,8 +168,7 @@ static u32 resolves_of(u64 face_id)
 TEST_CASE(linux_system_font_metrics_enclose_the_legacy_ascent_and_descent)
 {
     auto file = MUST(Core::MappedFile::map(TEST_INPUT("fonts/text.ttf"sv)));
-    auto typeface = MUST(Gfx::Typeface::try_load_from_temporary_memory(file->bytes()));
-    typeface->set_system_font_identifier({ 1, 1 });
+    auto typeface = MUST(Gfx::Typeface::try_load_from_temporary_memory(file->bytes(), 0, Gfx::SystemFontIdentifier { 1, 1 }));
     auto font = typeface->font(12);
 
     EXPECT_EQ(font->pixel_metrics().ascent, 16.0f);
@@ -304,15 +309,37 @@ TEST_CASE(decoded_typeface_keeps_its_font_data_when_the_sender_overwrites_the_sh
 }
 
 #ifndef AK_OS_WINDOWS
+TEST_CASE(mapped_typeface_keeps_a_non_utf8_symlink_target_through_ipc)
+{
+    Test::TemporaryDirectory directory { "TestFont"sv };
+    auto target = directory.path().append("caf\xe9.ttf"sv);
+    auto result = Core::File::open(target.string(), Core::File::OpenMode::Write);
+    if (result.is_error() && result.error().code() == EILSEQ)
+        return;
+    auto file = TRY_OR_FAIL(move(result));
+    auto original = TRY_OR_FAIL(Core::MappedFile::map("../../Base/res/fonts/SerenitySans-Regular.ttf"sv));
+    TRY_OR_FAIL(file->write_until_depleted(original->bytes()));
+    file->close();
+
+    auto link = directory.path().append("link.ttf"sv);
+    TRY_OR_FAIL(Core::System::symlink(target.string(), link.string()));
+    Gfx::PathFontProvider provider;
+    provider.load_all_fonts_from_uri(ByteString::formatted("file://{}", link.string()));
+    TRY_OR_FAIL(Core::System::unlink(link.string()));
+    auto font = provider.get_font("SerenitySans"_utf16_fly_string, 12, 400, Gfx::FontWidth::Normal, 0);
+    EXPECT(font);
+    if (font)
+        EXPECT_EQ(round_trip_typeface_through_ipc(font->typeface())->font_data(), original->bytes());
+}
+
 TEST_CASE(decoded_typeface_keeps_its_font_data_when_the_sender_overwrites_the_named_file)
 {
     auto font_file = MUST(Core::MappedFile::map(TEST_INPUT("fonts/colrv1-noname.ttf"sv)));
-    auto path = MUST(String::formatted("{}/ladybird-typeface-{:016x}", Core::StandardPaths::tempfile_directory(), get_random<u64>()));
+    auto path = ByteString::formatted("{}/ladybird-typeface-{:016x}", Core::StandardPaths::tempfile_directory(), get_random<u64>());
     MUST(MUST(Core::File::open(path, Core::File::OpenMode::Write))->write_until_depleted(font_file->bytes()));
     ScopeGuard remove_file = [&] { MUST(Core::System::unlink(path)); };
 
-    auto typeface = MUST(Gfx::Typeface::try_load_from_mapped_file(MUST(Core::MappedFile::map(path)), 0));
-    typeface->set_file_path(path);
+    auto typeface = MUST(load_face(path, path));
 
     auto decoded = round_trip_typeface_through_ipc(*typeface);
     auto zeros = MUST(ByteBuffer::create_zeroed(font_file->bytes().size()));
@@ -333,7 +360,7 @@ TEST_CASE(code_point_fallback_searches_the_fallback_fonts_of_the_base_family)
         return;
     auto base_font = MUST(Gfx::SystemFontMatcher::load(*base))->font(10.5f);
     auto fallback_font = MUST(Gfx::SystemFontMatcher::load(*fallback))->font(10.5f);
-    EXPECT_APPROXIMATE_WITH_ERROR(fallback_font->width(u"\u2024"sv), base_font->width(u"A"sv), 0.1f);
+    EXPECT_APPROXIMATE_WITH_ERROR(fallback_font->horizontal_advance_of_code_point(0x2024).value_or(0), base_font->horizontal_advance_of_code_point('A').value_or(0), 0.1f);
 }
 
 TEST_CASE(code_point_fallback_finds_a_glyph_for_historic_site)
@@ -366,7 +393,7 @@ TEST_CASE(system_ui_italic_keeps_its_slope_with_variations)
     // A system UI font is one variable face for every style, so its typeface and its fonts answer with the style
     // that they were asked for, also after the typeface crosses IPC.
     float const font_size = 28;
-    auto typeface = Gfx::TypefaceCoreText::system_ui({ Gfx::SystemUIFontKind::System, 400, Gfx::FontWidth::Normal, 1 });
+    auto typeface = Gfx::system_ui_typeface({ Gfx::SystemUIFontKind::System, 400, Gfx::FontWidth::Normal, 1 });
     EXPECT(typeface);
 
     Gfx::FontVariationSettings variations;
@@ -386,8 +413,8 @@ TEST_CASE(system_ui_italic_keeps_its_slope_with_variations)
 // Only ThreadSanitizer can catch a memo race here, since every thread reaches the same verdict.
 TEST_CASE(emoji_classification_can_run_on_several_threads)
 {
-    auto typeface = MUST(Gfx::Typeface::try_load_from_mapped_file(MUST(Core::MappedFile::map(TEST_INPUT("fonts/colrv1-noname.ttf"sv))), 0));
-    IGNORE_USE_IN_ESCAPING_LAMBDA auto font = adopt_ref(*new Gfx::Font(typeface, 12, 12, {}, {}));
+    auto typeface = MUST(load_face(TEST_INPUT("fonts/colrv1-noname.ttf"sv)));
+    IGNORE_USE_IN_ESCAPING_LAMBDA auto font = typeface->font(12);
 
     IGNORE_USE_IN_ESCAPING_LAMBDA Array<bool, 8> verdicts {};
     IGNORE_USE_IN_ESCAPING_LAMBDA ConcurrentStart start;
@@ -414,13 +441,13 @@ TEST_CASE(typeface_bounding_box_can_be_read_on_several_threads)
     auto file = MUST(Core::MappedFile::map(TEST_INPUT("fonts/text.ttf"sv)));
     IGNORE_USE_IN_ESCAPING_LAMBDA NonnullRefPtr<Gfx::Typeface const> typeface = MUST(Gfx::Typeface::try_load_from_temporary_memory(file->bytes()));
 
-    IGNORE_USE_IN_ESCAPING_LAMBDA Array<Gfx::Typeface::BoundingBoxInFontUnits, 8> bounding_boxes {};
+    IGNORE_USE_IN_ESCAPING_LAMBDA Array<Gfx::FFI::BoundingBoxInFontUnits, 8> bounding_boxes {};
     IGNORE_USE_IN_ESCAPING_LAMBDA ConcurrentStart start;
     Vector<NonnullRefPtr<Threading::Thread>> threads;
     for (size_t thread_index = 0; thread_index < bounding_boxes.size(); ++thread_index) {
         auto thread = Threading::Thread::construct("TypefaceBoundingBox"sv, [typeface, &bounding_boxes, &start, thread_index]() {
             start.wait();
-            bounding_boxes[thread_index] = typeface->bounding_box_in_font_units();
+            bounding_boxes[thread_index] = typeface->facts().bounding_box;
             return 0;
         });
         thread->start();
@@ -429,8 +456,8 @@ TEST_CASE(typeface_bounding_box_can_be_read_on_several_threads)
     for (auto& thread : threads)
         (void)thread->join();
 
-    auto expected = typeface->bounding_box_in_font_units();
-    EXPECT(!expected.is_empty());
+    auto expected = typeface->facts().bounding_box;
+    EXPECT_NE(expected.units_per_em, 0u);
 
     for (auto const& bounding_box : bounding_boxes) {
         EXPECT_EQ(bounding_box.x_min, expected.x_min);
@@ -467,6 +494,55 @@ TEST_CASE(font_collection_preserves_each_face_style)
     EXPECT(Gfx::Typeface::try_load_from_temporary_memory(file->bytes(), 3).is_error());
 }
 
+TEST_CASE(variations_decide_the_weight_of_a_font)
+{
+    // The weight axis of the face goes from 300 to 700.
+    auto typeface = MUST(load_face(TEST_INPUT("fonts/mono-emoji.ttf"sv)));
+    EXPECT_EQ(typeface->weight(), 400u);
+    Gfx::FontVariationSettings variations;
+    variations.set_weight(650);
+    EXPECT_EQ(typeface->font(12, variations)->weight(), 650u);
+    variations.set_weight(900);
+    EXPECT_EQ(typeface->font(12, variations)->weight(), 700u);
+}
+
+TEST_CASE(last_value_of_a_variation_axis_wins)
+{
+    Gfx::FontVariationSettings variations;
+    variations.set_weight(400);
+    variations.set_optical_sizing(12);
+    Vector<Gfx::FontVariationAxis> axes { { "wght", 500 }, { "slnt", -5 }, { "GRAD", 1 }, { "wght", 600 }, { "slnt", 0 } };
+    variations.set_all(axes);
+
+    Vector<Gfx::FontVariationAxis> expected { { "GRAD", 1 }, { "opsz", 12 }, { "slnt", 0 }, { "wght", 600 } };
+    EXPECT_EQ(variations.axes.span(), expected.span());
+}
+
+TEST_CASE(equal_requests_get_the_same_font)
+{
+    auto typeface = MUST(load_face(TEST_INPUT("fonts/text.ttf"sv)));
+    Gfx::ShapeFeatures features { { { 'l', 'i', 'g', 'a' }, 0 } };
+    Gfx::FontPalette palette { .index = 1, .overrides = { { 2, Color::Red } } };
+    Gfx::FontMetricsOverrides overrides { .ascent = 2.0f, .descent = {}, .line_gap = 0.5f };
+    auto font = typeface->font(12, {}, features, { .bold = true }, overrides, palette);
+    EXPECT_EQ(font.ptr(), typeface->font(12, {}, features, { .bold = true }, overrides, palette).ptr());
+    EXPECT_NE(font.ptr(), typeface->font(12, {}, features, {}, overrides, palette).ptr());
+    EXPECT_NE(font.ptr(), typeface->font(12, {}, {}, { .bold = true }, overrides, palette).ptr());
+    EXPECT_NE(font.ptr(), typeface->font(12, {}, features, { .bold = true }, {}, palette).ptr());
+    EXPECT_NE(font.ptr(), typeface->font(12, {}, features, { .bold = true }, overrides).ptr());
+
+    EXPECT_EQ(font->features(), features.span());
+    EXPECT(font->palette() == palette);
+    EXPECT(font->metrics_overrides() == overrides);
+    EXPECT_EQ(font->pixel_metrics().ascent, 32.0f);
+    EXPECT_EQ(font->pixel_metrics().line_gap, 8.0f);
+
+    auto invisible_font = typeface->invisible_font(12);
+    EXPECT(invisible_font->is_invisible());
+    EXPECT_NE(invisible_font.ptr(), typeface->invisible_font(12).ptr());
+    EXPECT(!typeface->font(12)->is_invisible());
+}
+
 TEST_CASE(face_with_a_symbol_cmap_subtable_is_a_symbol_font)
 {
     auto file = MUST(Core::MappedFile::map(TEST_INPUT("fonts/symbol-face.ttc"sv)));
@@ -474,8 +550,8 @@ TEST_CASE(face_with_a_symbol_cmap_subtable_is_a_symbol_font)
     auto text_face = MUST(Gfx::Typeface::try_load_from_temporary_memory(file->bytes(), 1));
     EXPECT_EQ(symbol_face->family(), "Symbol Face Test"sv);
     EXPECT_EQ(text_face->family(), "Symbol Face Test"sv);
-    EXPECT(symbol_face->description().is_symbol_font());
-    EXPECT(!text_face->description().is_symbol_font());
+    EXPECT(symbol_face->is_symbol_font());
+    EXPECT(!text_face->is_symbol_font());
 
     // The symbol face still maps a letter through its Unicode subtable.
     EXPECT(has_glyph_for(*symbol_face->font(12), 'a'));
@@ -751,11 +827,11 @@ TEST_CASE(system_fallback_applies_variations_and_synthesis_on_each_lookup)
             auto const& font = oblique->font_for_code_point(code_point, {}, lookup);
             if (&font == last_resort.ptr())
                 continue;
-            EXPECT_EQ(font.variation_settings().axes.get(Gfx::FourCC("wght")).value_or(0), 450.0f);
-            EXPECT_EQ(heavier->font_for_code_point(code_point, {}, lookup).variation_settings().axes.get(Gfx::FourCC("wght")).value_or(0), 630.0f);
+            EXPECT_EQ(font.variation_settings().get(Gfx::FourCC("wght")).value_or(0), 450.0f);
+            EXPECT_EQ(heavier->font_for_code_point(code_point, {}, lookup).variation_settings().get(Gfx::FourCC("wght")).value_or(0), 630.0f);
             EXPECT_EQ(upright->font_for_code_point(code_point, {}, lookup).synthesis().oblique_angle, 0.0f);
             auto const& face = font.typeface();
-            if (face.slope() == 0 && !face.description().has_axis(Gfx::FourCC("ital").to_u32()) && !face.description().has_axis(Gfx::FourCC("slnt").to_u32()))
+            if (face.slope() == 0 && !face.has_slope_axis())
                 EXPECT_EQ(font.synthesis().oblique_angle, -20.0f);
         }
     }

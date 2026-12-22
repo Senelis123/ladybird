@@ -5,23 +5,18 @@ set(SOURCES
     Color.cpp
     ColorSpace.cpp
     Cursor.cpp
-    Font/FaceDescription.cpp
     Font/Font.cpp
     Font/FontCatalog.cpp
     Font/FontDatabase.cpp
     Font/FontSupport.cpp
-    Font/FontTable.cpp
     Font/FontVariationSettings.cpp
     Font/PathFontProvider.cpp
     Font/SharedFontProvider.cpp
     Font/SystemFallbackFonts.cpp
     Font/SystemFontMatcher.cpp
     Font/Typeface.cpp
-    Font/WOFF/Loader.cpp
-    Font/WOFF2/Loader.cpp
     FontCascadeList.cpp
     GainMap.cpp
-    GlyphOutlines.cpp
     DrmRenderNode.cpp
     GpuDeviceIdentity.cpp
     LinuxDmaBufHandle.cpp
@@ -36,7 +31,6 @@ set(SOURCES
     SharedImage.cpp
     SharedImageBuffer.cpp
     ShareableBitmap.cpp
-    ShapeFeature.cpp
     Size.cpp
     SystemTheme.cpp
     TextLayout.cpp

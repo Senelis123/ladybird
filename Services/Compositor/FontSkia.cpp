@@ -10,6 +10,7 @@
 #include <AK/ScopeGuard.h>
 #include <AK/TypeCasts.h>
 #include <Compositor/FontSkia.h>
+#include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/RasterizerData.h>
 
@@ -95,10 +96,10 @@ static sk_sp<SkTypeface> make_installed_bitmap_font_skia_typeface(Gfx::Typeface 
     auto postscript_name = typeface.postscript_name();
     if (!postscript_name.has_value())
         return nullptr;
-    auto installed_typeface = Gfx::TypefaceCoreText::try_load_postscript_name(*postscript_name);
+    auto installed_typeface = Gfx::try_load_core_text_typeface(*postscript_name);
     if (installed_typeface.is_error())
         return nullptr;
-    return SkMakeTypefaceFromCTFont(installed_typeface.value()->core_text_font());
+    return SkMakeTypefaceFromCTFont(Gfx::core_text_font_of(installed_typeface.value()));
 }
 #endif
 
@@ -150,8 +151,8 @@ static SkFontMgr& freetype_font_manager()
 sk_sp<SkTypeface> make_skia_typeface(Gfx::Typeface const& typeface)
 {
 #ifdef AK_OS_MACOS
-    if (auto const* core_text_typeface = as_if<Gfx::TypefaceCoreText>(typeface))
-        return SkMakeTypefaceFromCTFont(core_text_typeface->core_text_font());
+    if (auto core_text_font = Gfx::core_text_font_of(typeface))
+        return SkMakeTypefaceFromCTFont(core_text_font);
 #endif
     auto data = skia_font_data(typeface);
     if (!data)
@@ -180,7 +181,7 @@ sk_sp<SkTypeface> typeface_with_variations(Gfx::Font const& font)
     auto const& typeface = skia_typeface(font.typeface());
     if (!typeface)
         return nullptr;
-    auto axes = font.variation_settings().to_sorted_list();
+    auto const& axes = font.variation_settings().axes;
     auto const& palette = font.palette();
     if (axes.is_empty() && palette.is_default())
         return typeface;
@@ -335,6 +336,28 @@ Optional<SkFont> skia_font(Gfx::Font const& font, float scale, [[maybe_unused]] 
 #endif
 
     return sk_font;
+}
+
+void apply_font_smoothing([[maybe_unused]] SkFont& sk_font, [[maybe_unused]] Compositing::FontSmoothing font_smoothing)
+{
+#ifdef AK_OS_MACOS
+    // INTEROP: Blink disables CoreGraphics outline dilation for antialiased text.
+    // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/platform/fonts/mac/font_platform_data_mac.mm
+    switch (font_smoothing) {
+    case Compositing::FontSmoothing::Antialiased:
+        sk_font.setEdging(SkFont::Edging::kAntiAlias);
+        sk_font.setHinting(SkFontHinting::kNone);
+        break;
+    case Compositing::FontSmoothing::None:
+        sk_font.setEdging(SkFont::Edging::kAlias);
+        break;
+    case Compositing::FontSmoothing::SubpixelAntialiased:
+        sk_font.setEdging(SkFont::Edging::kSubpixelAntiAlias);
+        break;
+    default:
+        break;
+    }
+#endif
 }
 
 }

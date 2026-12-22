@@ -6,8 +6,6 @@ if (NOT WIN32 AND NOT ANDROID)
     pkg_check_modules(LIBEDIT REQUIRED IMPORTED_TARGET libedit)
 endif()
 
-find_package(mimalloc CONFIG REQUIRED)
-
 # AK dependencies
 find_package(Backtrace)
 find_package(cpptrace CONFIG)
@@ -204,6 +202,10 @@ endif()
 
 if (ENABLE_GUI_TARGETS AND NOT ANDROID)
     set(LADYBIRD_QT_COMPONENTS Core Gui Widgets)
+    if (LINUX)
+        list(APPEND LADYBIRD_QT_COMPONENTS DBus)
+    endif()
+
     if (NOT APPLE)
         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)
     endif()

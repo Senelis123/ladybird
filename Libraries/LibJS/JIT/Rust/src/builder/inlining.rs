@@ -639,6 +639,41 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         self.graph.materialized_frame_bytes = self.graph.materialized_frame_bytes.max(frame_bytes);
     }
 
+    /// Embeds the native function that a generic call of the `Call`
+    /// instruction calls directly, and reserves the frame it calls it in
+    /// (see `CallFeedbackSnapshot::native_call_of_generic_call()`).
+    pub(super) fn prepare_native_call_of_generic_call(&mut self, instruction: &Instruction) {
+        let Instruction::Call {
+            call_feedback,
+            argument_count,
+            ..
+        } = instruction
+        else {
+            return;
+        };
+        let Some((native, call_function)) = self
+            .call_feedback(*call_feedback)
+            .and_then(|feedback| feedback.native_call_of_generic_call())
+        else {
+            return;
+        };
+        // NB: Through `call`, the native function gets the arguments but the first.
+        let count = if call_function.is_some() {
+            argument_count.saturating_sub(1)
+        } else {
+            *argument_count
+        };
+        let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
+        self.reserve_call_frame(slots_offset + 8 * u64::from(count));
+        self.embed(native.function);
+        self.embed(native.realm);
+        // NB: A call of a function of another realm makes this code's realm current again when it returns.
+        self.embed(self.runtime.realm);
+        if let Some(call_function) = call_function {
+            self.embed(call_function);
+        }
+    }
+
     /// Whether a call can take the values of its operands `inputs` as inputs
     /// at all: not if one is the arguments object the code never created,
     /// which only exists once read from the frame.
@@ -736,8 +771,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 .build_generic_node_with_inputs(instruction, info, op, &inputs, None)
                 .map(Some);
         }
-        if arguments.len() == 2
-            && let Some((function, Intrinsic::FunctionPrototypeApply)) = feedback.monomorphic_intrinsic()
+        if let Some((function, Intrinsic::FunctionPrototypeApply | Intrinsic::ReflectApply)) =
+            feedback.monomorphic_intrinsic()
         {
             // NB: The generic call checks for this function before copying packed elements.
             self.embed(function);
@@ -1191,16 +1226,19 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 self.checked_call_target(call, *this_value, forwarded_closures)?
             }
             Forwarding::Apply => {
-                let [this, forwarded_arguments] = *arguments else {
-                    return Ok(None);
+                // NB: `Reflect.apply(f, this, list)` calls what `f.apply(this, list)` calls where the list is an
+                //     object, which a known list is.
+                let (function, this, forwarded_arguments) = match arguments[..] {
+                    [this, list] if self.constant_intrinsic(*callee) == Some(Intrinsic::FunctionPrototypeApply) => {
+                        (*this_value, this, list)
+                    }
+                    [function, this, list] => (function, this, list),
+                    _ => return Ok(None),
                 };
-                if self.constant_intrinsic(*callee) != Some(Intrinsic::FunctionPrototypeApply) {
-                    return Ok(None);
-                }
-                let this = InlineValue::Operand(*this);
-                let call = if let Some((arguments, count)) = self.known_apply_arguments(*forwarded_arguments) {
+                let this = InlineValue::Operand(this);
+                let call = if let Some((arguments, count)) = self.known_apply_arguments(forwarded_arguments) {
                     InlinedCallSite::forwarded(index, this, arguments, count, *dst)
-                } else if self.holds_virtual_arguments(*forwarded_arguments)
+                } else if self.holds_virtual_arguments(forwarded_arguments)
                     && self.may_speculate(ExitKind::UnexpectedValue)
                 {
                     InlinedCallSite {
@@ -1210,7 +1248,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 } else {
                     return Ok(None);
                 };
-                self.checked_call_target(call, *this_value, forwarded_closures)?
+                if arguments.len() == 3 && !self.callee_is_intrinsic(*callee, &feedback, Intrinsic::ReflectApply)? {
+                    return Ok(None);
+                }
+                self.checked_call_target(call, function, forwarded_closures)?
             }
             Forwarding::Bound => {
                 let Some(bound_function) = feedback.target else {
@@ -1258,6 +1299,27 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             }
         };
         self.inline_call(call)
+    }
+
+    /// Whether the callee of a `Call` is the builtin `intrinsic`: the constant
+    /// the code holds, or the single callee the site's feedback saw, which the
+    /// code then checks the callee is.
+    fn callee_is_intrinsic(
+        &mut self,
+        callee: Operand,
+        feedback: &CallFeedbackSnapshot,
+        intrinsic: Intrinsic,
+    ) -> Result<bool, CompileFailure> {
+        if self.constant_intrinsic(callee) == Some(intrinsic) {
+            return Ok(true);
+        }
+        match feedback.monomorphic_intrinsic() {
+            Some((target, seen)) if seen == intrinsic && self.may_speculate(ExitKind::BadCallTarget) => {
+                self.check_callee(callee, target)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Check the callee against the observed target, or for multiple closures

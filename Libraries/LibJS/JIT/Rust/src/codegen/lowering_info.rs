@@ -79,7 +79,7 @@ enum RestConstraint {
 
 impl InputConstraints {
     /// How many of the first inputs have their own constraint.
-    const FIRST_COUNT: usize = 4;
+    const FIRST_COUNT: usize = 5;
 
     /// The constraints of `len` inputs that the node finds each as `constraint` says.
     fn all(constraint: InputConstraint, len: usize) -> Self {
@@ -247,12 +247,19 @@ impl LoweringInfo {
         self
     }
 
-    /// An element access of `kind`, whose last input is the typed array it accesses if it accesses one: no code reads
-    /// it, so it stays wherever it is, where the garbage collector finds it up to the access (see `Op::LoadElementAt`).
-    fn keeping_typed_array_alive(mut self, kind: ElementsKind) -> Self {
-        if let ElementsKind::TypedArray(_) = kind {
-            self.inputs.set(self.inputs.len() - 1, InputConstraint::Anywhere);
+    /// An element access of `kind`, whose last input is the typed array it accesses if it accesses one (see
+    /// `keeping_view_alive()`).
+    fn keeping_typed_array_alive(self, kind: ElementsKind) -> Self {
+        match kind {
+            ElementsKind::TypedArray(_) => self.keeping_view_alive(),
+            _ => self,
         }
+    }
+
+    /// An access of the storage of a typed array or a DataView, whose last input is the view: no code reads it, so it
+    /// stays wherever it is, where the garbage collector finds it up to the access (see `Op::LoadElementAt`).
+    fn keeping_view_alive(mut self) -> Self {
+        self.inputs.set(self.inputs.len() - 1, InputConstraint::Anywhere);
         self
     }
 
@@ -432,6 +439,18 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
                 info.with_immediate(2)
             }
         }
+        // The address of the first byte. Constant byte indices and byte orders are immediates.
+        Op::LoadDataViewValue { .. } => plain
+            .with_immediate(1)
+            .with_immediate(2)
+            .with_temps(1)
+            .keeping_view_alive(),
+        // The address of the first byte. Stores of swapped bytes swap them in the scratch register.
+        Op::StoreDataViewValue { .. } => plain
+            .with_immediate(1)
+            .with_immediate(3)
+            .with_temps(1)
+            .keeping_view_alive(),
         Op::CheckNotHole | Op::CheckInitialized | Op::CellAddress => plain,
         // The heap and a value.
         Op::AllocateObject { .. } => plain.with_temps(2).saving_registers(),
@@ -599,6 +618,7 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::Extensible
         | BranchCondition::ArrayIterator
         | BranchCondition::ProxyObject
+        | BranchCondition::DataView
         | BranchCondition::HoldsValidWatchpointSet
         | BranchCondition::Shape(_)
         | BranchCondition::Float64(_)

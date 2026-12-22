@@ -81,7 +81,6 @@ size_t system_fallback_font_cache_size()
 
 extern "C" {
 void const* ladybird_gfx_system_fallback_font(u32, void const*, u16, u16, u8, bool, float, Gfx::FFI::FfiShapeFeature const*, size_t, Gfx::FFI::FfiVariationAxis const*, size_t, Gfx::FFI::FfiFallbackSynthesis);
-void const* ladybird_gfx_font_invisible_variant(void const*);
 }
 
 // Transfers one reference to the caller, or answers null where no installed font covers the code point. The fallback
@@ -91,8 +90,7 @@ extern "C" void const* ladybird_gfx_system_fallback_font(u32 code_point, void co
     Gfx::ShapeFeatures shape_features;
     shape_features.append(reinterpret_cast<Gfx::ShapeFeature const*>(features), feature_count);
     Gfx::FontVariationSettings variations;
-    for (size_t i = 0; i < axis_count; ++i)
-        variations.axes.set(Gfx::FourCC::from_u32(axes[i].tag), axes[i].value);
+    variations.axes.append(reinterpret_cast<Gfx::FontVariationAxis const*>(axes), axis_count);
     String base_family;
     if (base_font && Gfx::SystemFontMatcher::code_point_match_depends_on_base_family())
         base_family = MUST(static_cast<Gfx::Font const*>(base_font)->typeface().family().view().to_utf8());
@@ -114,13 +112,4 @@ extern "C" void const* ladybird_gfx_system_fallback_font(u32 code_point, void co
                                                     .allows_small_caps = synthesis.allows_small_caps,
                                                 });
     return font ? font.leak_ref() : nullptr;
-}
-
-// https://drafts.csswg.org/css-fonts-4/#invisible-fallback
-// An anonymous face with the selected face's metrics and no ink. Transfers one reference to the caller, which owns the
-// variant and memoizes it for as long as it needs it.
-extern "C" void const* ladybird_gfx_font_invisible_variant(void const* font)
-{
-    VERIFY(font);
-    return &static_cast<Gfx::Font const*>(font)->invisible_variant().leak_ref();
 }
