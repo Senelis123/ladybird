@@ -6,6 +6,7 @@
 
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -196,7 +197,7 @@ static FFI::FfiDisplayCaptureSourcePicker source_picker_for(WebContentPage& page
 #endif
 }
 
-void DisplayCaptureManager::did_request_display_capture(WebContentPage& page, u64 request_id, Web::HTML::CrossProcessId document_id, ScreenCapture::SelectionOptions options, bool show_cursor)
+void DisplayCaptureManager::did_request_display_capture(WebContentPage& page, Web::HTML::CrossProcessId document_id, ScreenCapture::SelectionOptions options, bool show_cursor, IPC::Reply<Variant<ScreenCapture::DisplayCaptureGrant, ScreenCapture::DisplayCaptureDenial>> reply)
 {
     auto& renderer = page.client();
     // NB: A server that died before Hub heard of it is forgotten first, so that the selection goes to its successor.
@@ -210,7 +211,6 @@ void DisplayCaptureManager::did_request_display_capture(WebContentPage& page, u6
     auto request = facts.value_or(FFI::FfiDisplayCaptureRequest {});
     request.renderer = renderer.child_id();
     request.page = page.id().value();
-    request.request_id = request_id;
     request.offer_monitors = options.offer_monitors;
     request.offer_windows = options.offer_windows;
     request.show_cursor = show_cursor;
@@ -221,6 +221,12 @@ void DisplayCaptureManager::did_request_display_capture(WebContentPage& page, u6
         renderer.did_misbehave("did_request_display_capture"sv, "no kind of surface is offered"sv);
         return;
     }
+    // The state machine allows one selection at a time. A refusal here answers only this request.
+    if (commands.first().ffi.kind == FFI::FfiDisplayCaptureCommandKind::Deny) {
+        reply(denial(commands.first().ffi.denial));
+        return;
+    }
+    m_selection_reply = move(reply);
     carry_out(commands);
 }
 
@@ -286,9 +292,15 @@ void DisplayCaptureManager::did_fail_to_start_display_capture(WebContentPage& pa
     handle(event);
 }
 
-void DisplayCaptureManager::document_did_go_away(Web::HTML::CrossProcessId document_id)
+void DisplayCaptureManager::document_did_go_away(WebContentPage const& page, Web::HTML::CrossProcessId document_id)
 {
+    // NB: The sessions of a page that closed or lost its process have already ended.
+    auto* client = page.routed_connection();
+    if (!client)
+        return;
     auto event = event_of_kind(FFI::FfiDisplayCaptureEventKind::DocumentGone);
+    event.renderer = client->child_id();
+    event.page = page.id().value();
     event.document_namespace_id = document_id.namespace_id;
     event.document_local_id = document_id.local_id;
     handle(event);
@@ -346,6 +358,11 @@ void DisplayCaptureManager::handle(FFI::FfiDisplayCaptureEvent const& event)
 
 void DisplayCaptureManager::carry_out(Commands const& commands)
 {
+    Optional<IPC::Reply<Variant<ScreenCapture::DisplayCaptureGrant, ScreenCapture::DisplayCaptureDenial>>> answer;
+    for (auto const& command : commands) {
+        if (command.ffi.kind == FFI::FfiDisplayCaptureCommandKind::Grant || command.ffi.kind == FFI::FfiDisplayCaptureCommandKind::Deny)
+            answer = m_selection_reply.release_value();
+    }
     for (auto const& collected_command : commands) {
         auto const& command = collected_command.ffi;
         auto* renderer = renderer_with_child_id(command.renderer);
@@ -422,10 +439,6 @@ void DisplayCaptureManager::carry_out(Commands const& commands)
             }
             break;
         }
-        case FFI::FfiDisplayCaptureCommandKind::CancelSelection:
-            if (auto* server = renderer ? renderer->screen_capture_server() : nullptr)
-                server->async_cancel_selection(command.session);
-            break;
         case FFI::FfiDisplayCaptureCommandKind::EndSession:
             if (auto* server = renderer ? renderer->screen_capture_server() : nullptr)
                 server->async_end_session(command.session);
@@ -435,12 +448,11 @@ void DisplayCaptureManager::carry_out(Commands const& commands)
                 // NB: The user's choice of a source gives the asking window transient activation anew as its capture
                 //     starts, so Hub renews what it holds the page to.
                 page->give_user_activation();
-                page->async_display_capture_granted(command.request_id, { .session_id = command.session, .kind = surface_kind(command.surface_kind), .shows_cursor = command.show_cursor });
+                (*answer)(ScreenCapture::DisplayCaptureGrant { .session_id = command.session, .kind = surface_kind(command.surface_kind), .shows_cursor = command.show_cursor });
             }
             break;
         case FFI::FfiDisplayCaptureCommandKind::Deny:
-            if (auto* page = renderer ? renderer->page(Web::PageId { command.page }) : nullptr)
-                page->async_display_capture_denied(command.request_id, denial(command.denial));
+            (*answer)(denial(command.denial));
             break;
         case FFI::FfiDisplayCaptureCommandKind::TabSharingChanged:
             if (auto tab_view = ViewImplementation::find_view_by_id(command.tab); tab_view.has_value())
@@ -464,9 +476,7 @@ void DisplayCaptureManager::choose_through_screen_cast_portal(u64 view_id, u64 c
 {
     if (!m_screen_cast_portal)
         m_screen_cast_portal = make<ScreenCastPortal>();
-    m_screen_cast_portal->choose(choice_id, options, show_cursor, [this, view_id, choice_id](ScreenCastPortal::Answer answer) {
-        screen_cast_choice_answered(view_id, choice_id, move(answer));
-    });
+    m_screen_cast_portal->choose(choice_id, options, show_cursor, [this, view_id, choice_id](ScreenCastPortal::Answer answer) { screen_cast_choice_answered(view_id, choice_id, move(answer)); }, [system_prompt = OwnPtr<SystemPromptScope> { make<SystemPromptScope>() }]() mutable { system_prompt = nullptr; });
 }
 
 void DisplayCaptureManager::screen_cast_choice_answered(u64 view_id, u64 choice_id, ScreenCastPortal::Answer answer)

@@ -5,11 +5,13 @@
  */
 
 //! Slow paths record feedback for the optimizing JIT the way the profiling interpreter's fast paths do, and only
-//! while the interpreter collects feedback, for executables that left the plain tier and are not compiled: the slow
-//! paths that JIT code calls record nothing, as nothing reads the feedback of an executable while its code is
-//! installed.
+//! while the interpreter collects feedback, for frames it runs of executables that left the plain tier. They record
+//! nothing for frames that JIT code runs, other than those of the calls it inlined. The executable of a frame that the
+//! interpreter runs may have JIT code, which the frame exited from: what the frame runs next is what the code that
+//! replaces it is compiled for (see `tier_up::compile_replacement()`).
 
 use crate::bytecode::executable::Executable;
+use crate::bytecode::executable::PropertyLookupCache;
 use crate::bytecode::feedback::{
     ExecutableFeedback, KeyedSite, are_closures_of_one_function, call_feedback_flags, keyed_feedback_bits,
 };
@@ -18,7 +20,6 @@ use crate::bytecode::instruction_at;
 use crate::bytecode::op;
 use crate::embedding::host::host_object::host_class_of;
 use crate::interpreter::vm::Vm;
-use crate::jit::code::CompileState;
 use crate::layout::cell::CellHeader;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
@@ -32,17 +33,16 @@ use crate::runtime::set_iterator::SetIterator;
 use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::typed_array::TypedArrayBase;
 
-/// Calls `record` with the feedback of the running executable, if the interpreter collects it.
+/// Calls `record` with the feedback of the running executable, if the interpreter collects it for the running frame.
 #[inline(always)]
 fn record_for_running_executable(vm: &Vm, record: impl FnOnce(&ExecutableFeedback)) {
     if !vm.jit.collects_feedback() {
         return;
     }
-    let executable = vm.current_executable();
-    if executable.jit_compile_state() == CompileState::Installed {
+    if vm.running_execution_context_ref().runs_jit_code.get() {
         return;
     }
-    if let Some(feedback) = executable.feedback() {
+    if let Some(feedback) = vm.current_executable().feedback() {
         record(feedback);
     }
 }
@@ -59,6 +59,19 @@ pub fn record_value(vm: &Vm, slot: u16, value: Value) {
 pub fn record_cache_value(vm: &Vm, cache: u16, value: Value) {
     record_for_running_executable(vm, |feedback| {
         feedback.record_cache_value(u32::from(cache), value.0);
+    });
+}
+
+/// Like `record_cache_value()`, for a value that `lookup_cache` had for a primitive base, which it remembers too.
+#[inline]
+pub fn record_cache_value_of_primitive(vm: &Vm, cache: u16, value: Value, lookup_cache: &PropertyLookupCache) {
+    record_for_running_executable(vm, |feedback| {
+        feedback.record_cache_value(u32::from(cache), value.0);
+        // NB: A lookup on the prototype itself may have made the entry. Only the entries of the prototypes of
+        //     primitives use this, so there is no need to find the right one.
+        for entry in lookup_cache.entries() {
+            entry.base_is_object.set(false);
+        }
     });
 }
 
@@ -153,6 +166,24 @@ pub fn record_get_by_value(vm: &Vm, instruction: &op::GetByValue, values: &op::G
         feedback.record_cache_value(u32::from(instruction.cache), values.dst.0);
         let keyed = feedback.keyed_site(instruction.keyed_feedback);
         record_keyed_access(vm, keyed, values.base, values.property);
+    });
+}
+
+/// Records the result of a GetByValue whose access record_keyed() recorded, like record_cache_value(). A site whose
+/// keyed feedback saw host objects with an indexed getter and that read `undefined` at an int32 index, which their items
+/// never are, read past their end, which reads the prototype chain like a read past the end of an array.
+#[inline]
+pub fn record_get_by_value_result(vm: &Vm, instruction: &op::GetByValue, property: Value, value: Value) {
+    record_for_running_executable(vm, |feedback| {
+        feedback.record_cache_value(u32::from(instruction.cache), value.0);
+        if !value.is_undefined() || !property.is_int32() || property.as_i32() < 0 {
+            return;
+        }
+        let keyed = feedback.keyed_site(instruction.keyed_feedback);
+        let bits = keyed.bits.get();
+        if bits & keyed_feedback_bits::DIRECT_INDEXED_GETTER != 0 {
+            keyed.bits.set(bits | keyed_feedback_bits::OUT_OF_BOUNDS);
+        }
     });
 }
 

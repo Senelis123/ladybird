@@ -16,7 +16,7 @@ use ak::{Base64Alphabet, Utf16String, encode_base64};
 use encoding_rs::{Encoding, UTF_8};
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must as _, Object, PropertyKey,
-    Realm, Trace, TypedArrayBase, TypedArrayKind, Value, Visitor, Vm,
+    Realm, RecordedCell, Trace, TypedArrayBase, TypedArrayKind, Value, Visitor, Vm,
 };
 use libtextcodec_rust::encoding_for_label;
 use liburl_rust::url::ExcludeFragment;
@@ -24,7 +24,7 @@ use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use super::blob::AnyBlob;
 use crate::bindings::conversions::BufferSource;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::{TaskId, TaskSource, currently_running_task, queue_a_global_task, remove_tasks};
 use crate::bindings::setlike::WorldEntries;
@@ -83,7 +83,7 @@ pub(crate) struct FileReader {
     #[gc(untraced)]
     pending_tasks: RefCell<Vec<TaskId>>,
     // The read operation being processed, which abort() terminates, and which a later read replaces.
-    current_read: Cell<Option<ReadOperationRef>>,
+    current_read: RecordedCell<Option<ReadOperationRef>>,
 
     // A FileReader has an associated state, that is "empty", "loading", or "done". It is initially "empty".
     // https://w3c.github.io/FileAPI/#filereader-state
@@ -105,12 +105,6 @@ pub(crate) struct FileReader {
 impl Wrappable for FileReader {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for FileReader {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -228,7 +222,7 @@ impl FileReader {
             event_target: CppEventTarget::new(),
             realm,
             pending_tasks: RefCell::new(Vec::new()),
-            current_read: Cell::new(None),
+            current_read: RecordedCell::new(None),
             state: Cell::new(State::Empty),
             result: RefCell::new(None),
             result_array_buffers: WorldEntries::default(),
@@ -284,7 +278,7 @@ impl FileReader {
     }
 
     fn fire_event(&self, event_name: &str) {
-        let event = Event::create(self.realm, event_name, false, false, false);
+        let event = Event::create(event_name, false, false, false);
         self.event_target.dispatch_event(event);
     }
 
@@ -323,10 +317,7 @@ impl FileReader {
 
         // 1. If fr’s state is "loading", throw an InvalidStateError DOMException.
         if this.state.get() == State::Loading {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_utf8("Read already in progress"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "Read already in progress"));
         }
 
         // 2. Set fr’s state to "loading".

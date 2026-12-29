@@ -4,27 +4,28 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! A typeface: a face with what its tables say about it, and the fonts that are made of it. A pointer to one is a
-//! `Gfx::Typeface` of C++.
+//! A typeface: a face with what its tables say about it, and the fonts that are made of it.
 
 use crate::face::{self, FfiFaceStyle, FfiFaceVerticalMetrics, HarfBuzzFace, VariationAxis};
-use crate::font::{BoundingBoxInFontUnits, FfiFontRequest, FfiFontSynthesis, FfiVariationAxis, Font};
+use crate::font::{BoundingBoxInFontUnits, FfiFontRequest, FfiFontSynthesis, FfiVariationAxis, Font, FontHandle};
+use crate::font_data::FontData;
 use crate::harfbuzz::{self, HarfBuzzFont, tag};
+use crate::path::geometry::PathGeometry;
 use ak::{Span, Utf16FlyString};
 use hashbrown::HashTable;
+use libipc_rust::wire::{Decode, Encode};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
-use std::ptr::{self, NonNull};
+use std::ptr;
 use std::sync::{Arc, Mutex, Weak};
 
 unsafe extern "C" {
-    fn ladybird_gfx_typeface_source_release(source: *const c_void);
     fn ladybird_gfx_rasterizer_data_destroy(data: *mut c_void);
 
     // The process-wide state this crate is not allowed to hold; see `LibGfx/RustProcessState.cpp`.
     safe fn ladybird_gfx_process_next_typeface_id() -> u64;
     safe fn ladybird_gfx_process_typeface_destroyed(typeface_id: u64);
+    safe fn ladybird_gfx_process_set_typeface_destruction_observer(observer: extern "C" fn(u64));
     fn ladybird_gfx_process_keep_recent_font(font: *const c_void) -> *const c_void;
 }
 
@@ -32,7 +33,7 @@ unsafe extern "C" {
 #[repr(transparent)]
 pub struct TypefaceId(pub u64);
 
-/// A `Gfx::SystemFontIdentifier`.
+/// A font of the font service, which every process with the same generation of fonts has.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct FfiSystemFontIdentifier {
@@ -40,32 +41,19 @@ pub struct FfiSystemFontIdentifier {
     pub face_id: u64,
 }
 
-/// A `Gfx::FontSynthesisRequest`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FfiFontSynthesisRequest {
+/// https://drafts.csswg.org/css-fonts-4/#font-synthesis-weight
+/// https://drafts.csswg.org/css-fonts-4/#font-synthesis-style
+/// What a request for text at this weight and slope (0 normal, 1 italic, 2 oblique) asks to be synthesized of a font,
+/// where the request allows synthesis of weight and of style.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontSynthesisRequest {
     pub weight: i32,
-    pub slope: i32,
+    pub slope: u8,
+    /// The angle of the oblique style the request asks for, in degrees.
     pub oblique_angle: f32,
     pub allows_weight: bool,
     pub allows_style: bool,
     pub allows_small_caps: bool,
-}
-
-/// What a typeface is made of.
-#[repr(C)]
-pub struct FfiTypefaceRequest<'a> {
-    /// The `Gfx::Typeface::Source` that keeps the font data or the HarfBuzz face alive, with a reference that the
-    /// typeface takes over.
-    pub source: *const c_void,
-    /// The font data that has the face, or nothing for a face that comes without its data.
-    pub font_data: Span<'static, u8>,
-    pub ttc_index: u32,
-    /// The `hb_face_t` of a face that comes without its data, with a reference that the typeface takes over, or null.
-    pub harfbuzz_face: *mut c_void,
-    /// The style that the platform picked the face for, which the typeface answers with whatever its tables say.
-    pub fixed_style: Option<&'a FfiFaceStyle>,
-    pub system_font_identifier: Option<&'a FfiSystemFontIdentifier>,
 }
 
 /// What a rasterizer keeps with a font or a typeface: a `Gfx::RasterizerData`, which C++ makes on first use and
@@ -89,29 +77,64 @@ impl Drop for RasterizerData {
     }
 }
 
-/// The reference that a typeface has to its `Gfx::Typeface::Source`.
-struct Source(NonNull<c_void>);
-
-impl Drop for Source {
-    fn drop(&mut self) {
-        // SAFETY: This owns the reference that it releases.
-        unsafe { ladybird_gfx_typeface_source_release(self.0.as_ptr()) };
-    }
+/// The designs of the system UI font that CSS can name.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+pub enum SystemUiFontKind {
+    System,
+    Serif,
+    Monospace,
+    Rounded,
 }
 
-/// What a typeface answers about itself, which C++ reads in place. Only the data of the rasterizer ever changes.
+/// What another process makes the typeface of a platform font from.
+#[allow(dead_code, reason = "only CoreText gives fonts without their data")]
+pub(crate) enum PlatformFontIdentity {
+    SystemUi(SystemUiFontKind),
+    PostScriptName(String),
+}
+
+/// A font that the platform gives without its font data. HarfBuzz reads its tables through the platform.
+///
+/// NB: Every copy of the crate calls the font through its vtable, which is in LibGfx's copy.
+pub(crate) trait PlatformFont: Send + Sync {
+    fn identity(&self) -> &PlatformFontIdentity;
+    /// The object of the platform that rasterizers draw with, which this keeps alive: a `CTFontRef`.
+    fn as_raw(&self) -> *const c_void;
+    /// Calls `visit` with each glyph and its outline at a size and variations, in pixels with its origin on the
+    /// baseline. Returns false, before any call, if the platform does not make a font of them.
+    fn visit_glyph_outlines(
+        &self,
+        pixel_size: f32,
+        variations: &[FfiVariationAxis],
+        glyph_ids: &[u16],
+        visit: &mut dyn FnMut(u16, &PathGeometry),
+    ) -> bool;
+}
+
+/// What a typeface keeps alive for as long as it uses the font data or the HarfBuzz face.
+pub(crate) enum Source {
+    FontData(FontData),
+    #[allow(dead_code, reason = "only CoreText gives fonts without their data")]
+    Platform(Arc<dyn PlatformFont>),
+}
+
+/// What a typeface answers about itself, which is all that C++ sees of it. Only the data of the rasterizer ever changes.
 #[repr(C)]
 pub struct TypefaceFacts<'a> {
     pub id: TypefaceId,
-    /// The `Gfx::Typeface::Source`, which the typeface owns a reference to.
-    pub source: *const c_void,
+    /// Empty if the platform gives the font without its data.
     pub font_data: Span<'a, u8>,
+    /// What `font_data_rust_ref()` keeps the font data alive with. Null for a typeface without font data.
+    pub font_data_owner: *const c_void,
+    /// The `CTFontRef` of a typeface that CoreText gives without font data. Null for any other typeface.
+    pub core_text_font: *const c_void,
     pub ttc_index: u32,
     pub has_system_font_identifier: bool,
     pub system_font_identifier: FfiSystemFontIdentifier,
     pub rasterizer_data: RasterizerData,
     /// The immutable `hb_face_t`, which the typeface owns.
-    pub harfbuzz_face: *mut c_void,
+    pub harfbuzz_face: HarfBuzzFace,
     /// The name is empty if the face has none.
     pub family: Utf16FlyString,
     pub vertical_metrics: FfiFaceVerticalMetrics,
@@ -132,6 +155,7 @@ pub struct TypefaceFacts<'a> {
 
 /// A typeface, which is always in an `Arc`.
 /// cbindgen:no-export
+// NB: C++ hands a typeface back by the address of its facts, so they go first.
 #[repr(C)]
 pub struct Typeface {
     /// The font data lives as long as the source.
@@ -143,9 +167,8 @@ pub struct Typeface {
     /// The fonts that are alive, each with the hash of its request. A font holds its typeface, so the typeface does not
     /// keep its fonts alive.
     fonts: Mutex<HashTable<(u64, Weak<Font>)>>,
-    // NB: The facts lend the face to C++. The face can read what the source keeps alive, so the source goes last.
-    harfbuzz_face: HarfBuzzFace,
-    _source: Source,
+    // NB: The face in the facts can read what the source keeps alive, so the source goes last.
+    source: Source,
 }
 
 // SAFETY: Everything but the fonts and the data of the rasterizer is fixed when the typeface is made. A mutex guards the
@@ -155,6 +178,11 @@ unsafe impl Send for Typeface {}
 // SAFETY: See the Send implementation above.
 unsafe impl Sync for Typeface {}
 
+/// Has the observer hear the id of every typeface of the process as it is destroyed, on whichever thread that happens.
+pub fn set_typeface_destruction_observer(observer: extern "C" fn(u64)) {
+    ladybird_gfx_process_set_typeface_destruction_observer(observer);
+}
+
 impl Drop for Typeface {
     fn drop(&mut self) {
         ladybird_gfx_process_typeface_destroyed(self.facts.id.0);
@@ -162,17 +190,53 @@ impl Drop for Typeface {
 }
 
 impl Typeface {
-    /// # Safety
-    /// The pointers of the request must be what their fields say, and the source must keep the font data, or what the
-    /// HarfBuzz face reads, alive and unchanged.
-    unsafe fn load(request: &FfiTypefaceRequest) -> Result<Arc<Self>, &'static str> {
-        let source = Source(NonNull::new(request.source.cast_mut()).expect("a typeface has a source"));
-        let face = if request.harfbuzz_face.is_null() {
-            face::load(request.font_data.as_slice(), request.ttc_index)?
-        } else {
-            // SAFETY: Guaranteed by the caller.
-            unsafe { HarfBuzzFace::adopt(request.harfbuzz_face.cast()) }
-        };
+    /// The typeface of a face in font data, or why it does not load.
+    pub(crate) fn of_font_data(
+        font_data: FontData,
+        ttc_index: u32,
+        system_font_identifier: Option<FfiSystemFontIdentifier>,
+    ) -> Result<Arc<Self>, &'static str> {
+        let bytes = font_data.bytes();
+        // SAFETY: The typeface keeps the font data alive for as long as it and its face have the bytes.
+        let bytes: &'static [u8] = unsafe { ak::slice_from_raw_parts(bytes.as_ptr(), bytes.len()) };
+        let face = face::load(bytes, ttc_index)?;
+        Ok(Self::new(
+            Source::FontData(font_data),
+            Span::new(bytes),
+            ttc_index,
+            face,
+            None,
+            system_font_identifier,
+        ))
+    }
+
+    /// The typeface of a font that comes without its font data, and of the face that reads its tables. With a style that
+    /// the platform picked the font for, the typeface answers with that style, whatever its tables say.
+    #[allow(dead_code, reason = "only CoreText gives fonts without their data")]
+    pub(crate) fn of_platform_font(
+        font: Arc<dyn PlatformFont>,
+        face: HarfBuzzFace,
+        fixed_style: Option<FfiFaceStyle>,
+        system_font_identifier: Option<FfiSystemFontIdentifier>,
+    ) -> Arc<Self> {
+        Self::new(
+            Source::Platform(font),
+            Span::default(),
+            0,
+            face,
+            fixed_style,
+            system_font_identifier,
+        )
+    }
+
+    fn new(
+        source: Source,
+        font_data: Span<'static, u8>,
+        ttc_index: u32,
+        face: HarfBuzzFace,
+        fixed_style: Option<FfiFaceStyle>,
+        system_font_identifier: Option<FfiSystemFontIdentifier>,
+    ) -> Arc<Self> {
         let harfbuzz_face = face.as_ptr();
         // SAFETY: The face is live.
         let (units_per_em, glyph_count) = unsafe {
@@ -193,50 +257,78 @@ impl Typeface {
         let has_weight_axis = has_axis(harfbuzz::OT_TAG_VAR_AXIS_WEIGHT);
         let has_slope_axis = has_axis(harfbuzz::OT_TAG_VAR_AXIS_ITALIC) || has_axis(harfbuzz::OT_TAG_VAR_AXIS_SLANT);
         // NB: No variation changes a fixed style, so such a typeface keeps no axes.
-        let (declared_style, axes) = match request.fixed_style {
-            Some(style) => (*style, Box::default()),
+        let (declared_style, axes) = match fixed_style {
+            Some(style) => (style, Box::default()),
             None => {
                 let head = face.table(tag(*b"head"));
                 (face::read_declared_style(head.reader(), os2.reader()), axes)
             }
         };
-        Ok(Arc::new(Self {
+        let vertical_metrics = face::read_vertical_metrics(&face, os2.reader());
+        let bounding_box = face::read_bounding_box(&face, units_per_em);
+        let is_symbol_font = face::has_windows_symbol_encoding(face.table(tag(*b"cmap")).reader());
+        let has_hvgl_table = face.has_table(tag(*b"hvgl"));
+        let (font_data_owner, core_text_font) = match &source {
+            Source::FontData(font_data) => (font_data.as_raw(), ptr::null()),
+            Source::Platform(font) => (ptr::null(), font.as_raw()),
+        };
+        Arc::new(Self {
             facts: TypefaceFacts {
                 id: TypefaceId(ladybird_gfx_process_next_typeface_id()),
-                source: request.source,
-                font_data: request.font_data,
-                ttc_index: request.ttc_index,
-                has_system_font_identifier: request.system_font_identifier.is_some(),
-                system_font_identifier: request.system_font_identifier.copied().unwrap_or_default(),
+                font_data,
+                font_data_owner,
+                core_text_font,
+                ttc_index,
+                has_system_font_identifier: system_font_identifier.is_some(),
+                system_font_identifier: system_font_identifier.unwrap_or_default(),
                 rasterizer_data: RasterizerData::default(),
-                harfbuzz_face: harfbuzz_face.cast(),
+                harfbuzz_face: face,
                 family,
-                vertical_metrics: face::read_vertical_metrics(&face, os2.reader()),
+                vertical_metrics,
                 glyph_count,
                 units_per_em,
-                bounding_box: face::read_bounding_box(&face, units_per_em),
+                bounding_box,
                 style: face::style_for_variations(declared_style, &axes, &[]),
-                is_symbol_font: face::has_windows_symbol_encoding(face.table(tag(*b"cmap")).reader()),
+                is_symbol_font,
                 has_weight_axis,
                 has_slope_axis,
-                has_hvgl_table: face.has_table(tag(*b"hvgl")),
+                has_hvgl_table,
             },
             declared_style,
             axes,
             family_contains_emoji,
             fonts: Mutex::default(),
-            harfbuzz_face: face,
-            _source: source,
-        }))
+            source,
+        })
     }
 
     /// The facts, whose font data is lent no longer than the typeface is.
-    pub(crate) fn facts(&self) -> &TypefaceFacts<'_> {
+    pub fn facts(&self) -> &TypefaceFacts<'_> {
         &self.facts
     }
 
     pub(crate) fn face(&self) -> &HarfBuzzFace {
-        &self.harfbuzz_face
+        &self.facts.harfbuzz_face
+    }
+
+    pub(crate) fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// The font of the platform, for a typeface that comes without font data.
+    pub(crate) fn platform_font(&self) -> Option<&Arc<dyn PlatformFont>> {
+        match &self.source {
+            Source::FontData(_) => None,
+            Source::Platform(font) => Some(font),
+        }
+    }
+
+    #[cfg(all(feature = "core-text", not(test)))]
+    pub(crate) fn font_data(&self) -> Option<&FontData> {
+        match &self.source {
+            Source::FontData(font_data) => Some(font_data),
+            Source::Platform(_) => None,
+        }
     }
 
     pub(crate) fn style_for_variations(&self, variations: &[FfiVariationAxis]) -> FfiFaceStyle {
@@ -255,7 +347,7 @@ impl Typeface {
         // NB: HarfBuzz validates the entire COLR table when asked about layers or paints.
         //     Checking the table directory avoids paging in megabytes of glyph data during font fallback.
         let has_color_tables = || {
-            let has_table = |name| self.harfbuzz_face.has_table(tag(name));
+            let has_table = |name| self.face().has_table(tag(name));
             has_table(*b"COLR")
                 || has_table(*b"SVG ")
                 || has_table(*b"sbix")
@@ -265,7 +357,11 @@ impl Typeface {
         !looks_like_text && (self.family_contains_emoji || has_color_tables())
     }
 
-    fn synthesis_for(&self, request: &FfiFontSynthesisRequest, variations: &[FfiVariationAxis]) -> FfiFontSynthesis {
+    pub(crate) fn synthesis_for(
+        &self,
+        request: &FontSynthesisRequest,
+        variations: &[FfiVariationAxis],
+    ) -> FfiFontSynthesis {
         // NB: A slant of 90 degrees has an infinite skew, so a synthetic oblique stops just short of it.
         const MAX_SYNTHETIC_OBLIQUE_ANGLE: f32 = 89.0;
 
@@ -286,6 +382,11 @@ impl Typeface {
                 .clamp(-MAX_SYNTHETIC_OBLIQUE_ANGLE, MAX_SYNTHETIC_OBLIQUE_ANGLE);
         }
         synthesis
+    }
+
+    /// As `font()`, for the other crates.
+    pub fn font_for(self: &Arc<Self>, request: &FfiFontRequest) -> FontHandle {
+        FontHandle::new(self.font(request))
     }
 
     /// The font of this typeface that a request asks for: the one that is alive, or else a new one. Each request for an
@@ -342,61 +443,5 @@ impl Typeface {
     }
 }
 
-/// Makes a typeface, whose reference the caller gets. Returns null if the font data has no face that loads, and then
-/// writes why to `error`.
-///
-/// # Safety
-/// The request must keep the contract of `Typeface::load`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn typeface_rust_load(
-    request: &FfiTypefaceRequest,
-    error: &mut Span<'static, u8>,
-) -> *const Typeface {
-    // SAFETY: Guaranteed by the caller.
-    match unsafe { Typeface::load(request) } {
-        Ok(typeface) => Arc::into_raw(typeface),
-        Err(reason) => {
-            *error = Span::new(reason.as_bytes());
-            ptr::null()
-        }
-    }
-}
-
-/// # Safety
-/// `typeface` must be a live typeface.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn typeface_rust_ref(typeface: *const Typeface) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::increment_strong_count(typeface) };
-}
-
-/// # Safety
-/// The caller must give up a reference to the typeface.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn typeface_rust_unref(typeface: *const Typeface) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::decrement_strong_count(typeface) };
-}
-
-/// Writes how a font of the typeface, with these variations, has to be synthesized to show the weight and the slope that
-/// the request asks for.
-#[unsafe(no_mangle)]
-pub extern "C" fn typeface_rust_synthesis_for(
-    typeface: &Typeface,
-    request: &FfiFontSynthesisRequest,
-    variations: Span<FfiVariationAxis>,
-    synthesis: &mut FfiFontSynthesis,
-) {
-    *synthesis = typeface.synthesis_for(request, variations.as_slice());
-}
-
-/// The font of the typeface that the request asks for, whose reference the caller gets.
-///
-/// # Safety
-/// `typeface` must be a live typeface.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn typeface_rust_font(typeface: *const Typeface, request: &FfiFontRequest) -> *const Font {
-    // SAFETY: Guaranteed by the caller, whose reference this does not release.
-    let typeface = ManuallyDrop::new(unsafe { Arc::from_raw(typeface) });
-    Arc::into_raw(typeface.font(request))
-}
+#[cfg(test)]
+mod tests;

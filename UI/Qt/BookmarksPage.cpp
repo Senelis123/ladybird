@@ -7,13 +7,15 @@
 #include <AK/ByteString.h>
 #include <LibCore/File.h>
 #include <LibCore/Promise.h>
+#include <LibWebView/BookmarkStore.h>
 #include <UI/Qt/Application.h>
-#include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BookmarksPage.h>
+#include <UI/Qt/CardDialog.h>
+#include <UI/Qt/DialogLifetime.h>
 #include <UI/Qt/StringUtils.h>
 
-#include <QFileDialog>
+#include <QDir>
 #include <QPointer>
 #include <QStandardPaths>
 
@@ -33,7 +35,7 @@ static Vector<String> item_ids(JsonObject const& object)
 
 BookmarksPage::BookmarksPage(u64 web_ui_id)
     : WebUIPage(web_ui_id)
-    , BookmarkStoreObserver(Application::bookmark_store())
+    , WebView::BookmarkStoreObserver(Application::bookmark_store())
 {
 }
 
@@ -99,7 +101,7 @@ void BookmarksPage::new_folder(JsonValue const& data)
     }
 
     Application::the().display_add_bookmark_folder_dialog({}, target_folder_id)->when_resolved([](Application::BookmarkDialogResult result) {
-        auto& folder = result.data.get<BookmarkItem::Folder>();
+        auto& folder = result.data.get<WebView::BookmarkItem::Folder>();
         Application::bookmark_store().add_folder(move(folder.title), result.target_folder_id);
     });
 }
@@ -112,13 +114,21 @@ void BookmarksPage::import_bookmarks(JsonValue const& data)
     Application::bookmark_store().import_items(data.as_array());
 }
 
+static void show_export_error(Error const& error)
+{
+    show_notice_dialog(Application::the().active_window_if_any(), "Bookmarks", "Unable to export bookmarks", qstring_from_ak_string(MUST(String::formatted("{}", error))));
+}
+
 void BookmarksPage::export_bookmarks(JsonValue const& data)
 {
     if (!data.is_string())
         return;
 
-    auto* dialog = new QFileDialog(nullptr, "Select save location", QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    // NB: A dialog given a directory that does not exist suggests the name of that directory for the file.
+    auto directory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (!QDir { directory }.exists())
+        directory = QDir::homePath();
+    auto* dialog = new FileDialog(nullptr, "Select save location", directory);
     dialog->setAcceptMode(QFileDialog::AcceptSave);
     dialog->selectFile("bookmarks.html");
 
@@ -129,12 +139,12 @@ void BookmarksPage::export_bookmarks(JsonValue const& data)
         auto destination = ak_byte_string_from_qstring(dialog->selectedFiles().first());
         auto file = Core::File::open(destination, Core::File::OpenMode::Write);
         if (file.is_error()) {
-            Application::the().display_error_dialog(MUST(String::formatted("Unable to export bookmarks: {}", file.error())));
+            show_export_error(file.error());
             return;
         }
 
         if (auto result = file.value()->write_until_depleted(bookmarks.bytes()); result.is_error())
-            Application::the().display_error_dialog(MUST(String::formatted("Unable to export bookmarks: {}", result.error())));
+            show_export_error(result.error());
     });
     dialog->open();
 }

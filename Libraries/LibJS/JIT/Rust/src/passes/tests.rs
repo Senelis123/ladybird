@@ -170,6 +170,7 @@ fn verifier_rejects_slow_path_outputs_away_from_their_call() {
     let call = node(
         &mut graph,
         Op::CallSlowPath {
+            call: None,
             opcode: crate::bytecode::OpCode::GetIterator,
             executable: 0,
             pc: 0,
@@ -379,6 +380,7 @@ fn loads_of_slots_that_nothing_writes_move_out_of_loops_that_call() {
     let call = node(
         &mut graph,
         Op::Generic {
+            call: None,
             opcode: crate::bytecode::OpCode::Call,
             executable: 0,
             pc: 0,
@@ -466,6 +468,7 @@ fn direct_getter_loads_are_reused_until_a_call_may_change_the_field() {
     let call = node(
         &mut graph,
         Op::Generic {
+            call: None,
             opcode: crate::bytecode::OpCode::Call,
             executable: 0,
             pc: 0,
@@ -532,6 +535,7 @@ fn typed_array_storage_offsets_are_reused_across_stores_but_not_calls() {
     let call = node(
         &mut graph,
         Op::Generic {
+            call: None,
             opcode: crate::bytecode::OpCode::Call,
             executable: 0,
             pc: 0,
@@ -636,6 +640,53 @@ fn typed_array_storage_metadata_moves_out_of_loops_that_also_grow_an_array() {
     //     such address: the store itself keeps the typed array alive.
     assert_eq!(graph.node(store).inputs.last(), Some(&address));
     verify(&graph).unwrap();
+}
+
+/// Stores to a typed array change no element of an ordinary array, so its known elements stay known.
+#[test]
+fn elements_of_arrays_stay_known_across_stores_to_typed_arrays() {
+    use crate::ir::{ElementsKind, TypedArrayElement};
+    let typed = ElementsKind::TypedArray(TypedArrayElement::Float32);
+    for (stored, is_known) in [(typed, true), (ElementsKind::Packed, false)] {
+        let mut graph = Graph::default();
+        graph.add_block(Block::default());
+        let array = node(&mut graph, Op::LoadSlot { slot: 0 }, vec![], Some(Repr::Tagged));
+        let address = node(&mut graph, Op::CellAddress, vec![array], Some(Repr::Pointer));
+        let other = node(&mut graph, Op::LoadSlot { slot: 1 }, vec![], Some(Repr::Tagged));
+        let other_address = node(&mut graph, Op::CellAddress, vec![other], Some(Repr::Pointer));
+        let zero = node(&mut graph, Op::Constant(0), vec![], Some(Repr::Int32));
+        let load_op = Op::LoadElementAt {
+            kind: ElementsKind::Packed,
+        };
+        let first = node(&mut graph, load_op.clone(), vec![address, zero], Some(Repr::Tagged));
+        graph.blocks[0]
+            .body
+            .extend([array, address, other, other_address, first]);
+        let store_op = Op::StoreElementAt { kind: stored };
+        let store = if stored == typed {
+            let offset = node(
+                &mut graph,
+                Op::LoadTypedArrayDataOffset,
+                vec![other_address],
+                Some(Repr::Pointer),
+            );
+            let data = node(&mut graph, Op::TypedArrayDataAddress, vec![offset], Some(Repr::Pointer));
+            let number = node(&mut graph, Op::Constant(0), vec![], Some(Repr::Float64));
+            graph.blocks[0].body.extend([offset, data]);
+            node(&mut graph, store_op, vec![data, zero, number, other_address], None)
+        } else {
+            node(&mut graph, store_op, vec![other_address, zero, other], None)
+        };
+        let second = node(&mut graph, load_op, vec![address, zero], Some(Repr::Tagged));
+        graph.blocks[0].body.extend([store, second]);
+        let ret = node(&mut graph, Op::Return, vec![second], None);
+        graph.blocks[0].control = Some(ret);
+        verify(&graph).unwrap();
+        super::check_elimination::run(&mut graph, crate::test_zone(), &mut crate::test_steps());
+        assert_eq!(!graph.blocks[0].body.contains(&second), is_known);
+        assert_eq!(graph.node(ret).inputs[0], if is_known { first } else { second });
+        verify(&graph).unwrap();
+    }
 }
 
 /// An access of a typed array through its data address alone keeps nothing alive, so the verifier rejects it.
@@ -1236,6 +1287,7 @@ fn frame_writes_after_slow_paths_that_may_initialize_the_frame_check_first() {
     let call = node(
         &mut graph,
         Op::CallSlowPath {
+            call: None,
             opcode: crate::bytecode::OpCode::GetIterator,
             executable: 0,
             pc: 0,
@@ -1702,7 +1754,7 @@ fn checks_before_a_load(checks: &[(Op<'static>, Option<usize>)]) -> (Graph<'stat
     for (op, checked) in checks {
         let input = checked.map_or(object, |index| nodes[index]);
         let mut inputs = vec![input];
-        if matches!(op, Op::CheckShape { .. }) {
+        if matches!(op, Op::CheckShape { .. } | Op::CheckElements { .. }) {
             let address = node(&mut graph, Op::CellAddress, vec![input], Some(Repr::Pointer));
             graph.blocks[0].body.push(address);
             inputs.push(address);

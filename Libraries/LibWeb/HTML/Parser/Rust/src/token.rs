@@ -289,11 +289,7 @@ impl HtmlName {
     pub fn from_code_units(name: Utf16View<'_>) -> Self {
         #[cfg(not(test))]
         {
-            match name.as_ascii() {
-                // SAFETY: ASCII is valid UTF-8.
-                Some(name) => Self(ak::Utf16FlyString::from_utf8(unsafe { str::from_utf8_unchecked(name) })),
-                None => Self(ak::Utf16FlyString::from_utf16(&name.to_utf16())),
-            }
+            Self(name.into())
         }
         #[cfg(test)]
         {
@@ -312,21 +308,9 @@ impl HtmlName {
         }
     }
 
-    /// Borrow an existing C++ `Utf16FlyString` identity.
-    ///
-    /// # Safety
-    /// `raw` must identify a live `Utf16FlyString` for the duration of this call.
-    pub unsafe fn from_borrowed_raw(raw: usize) -> Self {
-        #[cfg(not(test))]
-        {
-            unsafe { ak::reference_utf16_string(raw) };
-            Self(unsafe { ak::Utf16FlyString::from_raw_owned(raw) })
-        }
-        #[cfg(test)]
-        {
-            let _ = raw;
-            unreachable!("C++ string identities are unavailable in standalone Rust tests")
-        }
+    #[cfg(not(test))]
+    pub fn as_fly_string(&self) -> &ak::Utf16FlyString {
+        &self.0
     }
 
     pub fn raw_identity(&self) -> usize {
@@ -409,6 +393,13 @@ impl HtmlName {
                 }
             }
         }
+    }
+}
+
+#[cfg(not(test))]
+impl From<ak::Utf16FlyString> for HtmlName {
+    fn from(name: ak::Utf16FlyString) -> Self {
+        Self(name)
     }
 }
 
@@ -507,7 +498,7 @@ pub enum TokenPayload {
         tag_name: HtmlName,
         tag_id: TagId,
         self_closing: bool,
-        // AD-HOC: See AD-HOC comment on Element.m_had_duplicate_attribute_during_tokenization about why this is tracked.
+        // AD-HOC: The script element made from the token keeps this, see ScriptCore in Rust/src/html/script.rs.
         had_duplicate_attribute: bool,
         attributes: AttributeList,
     },

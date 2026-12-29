@@ -25,7 +25,6 @@
 #include <AK/kmalloc.h>
 #include <LibGfx/Color.h>
 #include <LibURL/URL.h>
-#include <LibWeb/CSS/CalculationResolutionContext.h>
 #include <LibWeb/CSS/Keyword.h>
 #include <LibWeb/CSS/Length.h>
 #include <LibWeb/CSS/SerializationMode.h>
@@ -46,7 +45,7 @@ WEB_API Utf16FlyString css_string_from_rust(StyleValueFFI::CssString const*);
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BorderImageSlice, border_image_slice, StyleValue)                 \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BorderRadius, border_radius, StyleValue)                          \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BorderRadiusRect, border_radius_rect, StyleValue)                 \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Calculated, calculated, CalculatedStyleValue)                     \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Calculated, calculated, StyleValue)                               \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ColorInterpolationMethod, color_interpolation_method, StyleValue) \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ColorScheme, color_scheme, StyleValue)                            \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Color, color, ColorStyleValue)                                    \
@@ -111,15 +110,6 @@ WEB_API Utf16FlyString css_string_from_rust(StyleValueFFI::CssString const*);
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(URL, url, StyleValue)                                             \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ValueList, value_list, StyleValueList)
 
-// The facts of the element a value computes for, which Rust asks for only when a value needs them. The pointers in
-// the FFI form point at this, which must outlive their use.
-struct ElementFactsForRust {
-    Length::ResolutionContext const* length_resolution_context { nullptr };
-    Optional<DOM::AbstractElement> abstract_element;
-
-    StyleValueFFI::FfiElementFacts to_ffi() const;
-};
-
 // The computed style a <color> resolves against, named by its InheritedUIValues and InheritedTextValues group
 // payloads: Rust reads the used color-scheme and the color currentcolor names from them. Default-constructed, it
 // names no style.
@@ -153,10 +143,6 @@ public:
         return RefCounted::unref();
     }
 
-    // Puts value into slot, unless another value got there first, and returns the one that is there. This is how a table
-    // of values that fills on demand can be shared between threads.
-    static NonnullRefPtr<StyleValue const> intern(Atomic<StyleValue const*>& slot, NonnullRefPtr<StyleValue const> value);
-
     enum class Type {
 #define __ENUMERATE_CSS_STYLE_VALUE_TYPE(title_case, snake_case, style_value_class_name) title_case,
         ENUMERATE_CSS_STYLE_VALUE_TYPES
@@ -182,8 +168,6 @@ public:
     bool is_revert_rule() const { return to_keyword() == Keyword::RevertRule; }
     bool is_unset() const { return to_keyword() == Keyword::Unset; }
 
-    ValueComparingNonnullRefPtr<StyleValue const> absolutized(ComputationContext const&) const;
-
     Optional<Color> to_color(ColorResolutionStyle) const;
     Keyword to_keyword() const;
 
@@ -194,23 +178,10 @@ public:
     static ValueComparingNonnullRefPtr<StyleValue const> adopt_rust_style_value_data(StyleValueFFI::StyleValueData const*);
     static ValueComparingNonnullRefPtr<StyleValue const> create_guaranteed_invalid();
 
-    // Mint a fresh typed facade for a Rust payload child, taking a new strong reference.
-    static ValueComparingNonnullRefPtr<StyleValue const> wrap_rust_child(StyleValueFFI::RetainedStyleValueData const& child)
-    {
-        return adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(static_cast<StyleValueFFI::StyleValueData const*>(child.pointer)));
-    }
-    static ValueComparingRefPtr<StyleValue const> wrap_rust_child_or_null(StyleValueFFI::RetainedStyleValueData const& child)
-    {
-        if (!child.pointer)
-            return nullptr;
-        return wrap_rust_child(child);
-    }
-
     String to_string(SerializationMode) const;
     Utf16String to_utf16_string(SerializationMode) const;
     void serialize(StringBuilder&, SerializationMode) const;
     void serialize(Utf16StringBuilder&, SerializationMode) const;
-    StyleValueVector subdivide_into_iterations(PropertyNameAndID const&) const;
 
     bool equals(StyleValue const& other) const;
 
@@ -249,7 +220,6 @@ struct StyleValueWithDefaultOperators : public StyleValue {
     using Base = StyleValue;
 };
 
-double number_from_style_value(NonnullRefPtr<StyleValue const> const& style_value, Optional<double> percentage_basis);
 Utf16FlyString string_from_style_value(NonnullRefPtr<StyleValue const> const& style_value);
 
 }

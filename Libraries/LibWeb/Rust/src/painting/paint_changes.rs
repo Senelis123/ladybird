@@ -12,7 +12,6 @@ use super::host::{
     FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNaturalSize, FfiNavigableContainerPaintFacts,
     FfiReplacedImagePaintFacts, FfiVideoPaintFacts,
 };
-use super::image_content::ImageContent;
 use super::image_map_areas::PublishedImageMapArea;
 use super::layer_image_paint_facts::LayerImagePaintFactsEntry;
 use super::paint_read::GeometryRead;
@@ -27,7 +26,9 @@ use super::visual_context::dirty::VisualContextBoxDirtyKind;
 use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::tree::StyleNodeID;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
+use crate::html::html_video_element;
 use crate::html::image_provider;
 use crate::layout::LayoutNodeArena;
 use crate::layout::generated_image::GeneratedImage;
@@ -314,8 +315,7 @@ pub(crate) fn apply_search_text(
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_search_text(host: &DocumentHost) {
+pub(crate) fn clear_search_text(host: &DocumentHost) {
     // Rows that show no search text have none to clear, which spares the write that would leave the rows the host
     // holds stale.
     if !host.host_tables().shows_search_text.replace(false) {
@@ -330,8 +330,7 @@ pub(crate) fn apply_spelling_errors(host: &DocumentHost, viewport: NodeSlotId, e
     queue(host, PaintChange::ApplySpellingErrors { viewport, errors });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_spelling_errors(host: &DocumentHost) {
+pub(crate) fn clear_spelling_errors(host: &DocumentHost) {
     // Rows that show no spelling errors have none to clear.
     if !host.host_tables().shows_spelling_errors.replace(false) {
         return;
@@ -360,8 +359,7 @@ pub(crate) fn apply_custom_highlights(
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_custom_highlights(host: &DocumentHost) {
+pub(crate) fn clear_custom_highlights(host: &DocumentHost) {
     // Rows that show no custom highlights have none to clear.
     if !host.host_tables().shows_custom_highlights.replace(false) {
         return;
@@ -369,45 +367,22 @@ pub extern "C" fn render_state_clear_custom_highlights(host: &DocumentHost) {
     queue(host, PaintChange::ClearCustomHighlights);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_has_registered_custom_highlight_ranges(host: &DocumentHost, has_ranges: bool) {
+pub(crate) fn set_has_registered_custom_highlight_ranges(host: &DocumentHost, has_ranges: bool) {
     queue(host, PaintChange::SetHasRegisteredCustomHighlightRanges(has_ranges));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_custom_highlight_row_generation(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-) -> u64 {
+pub(crate) fn custom_highlight_row_generation(host: &DocumentHost, read: &crate::render_state::BegunRead) -> u64 {
     super::ffi::read_arena(host, read, (), |arena, ()| {
         arena.paint_state().custom_highlight_row_generation
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_sync_custom_highlight_pseudo_styles(
-    host: &DocumentHost,
-    element: u32,
-    names: ak::Span<'_, u32>,
-    style_records: ak::Span<'_, u64>,
-) {
-    let Some(element) = StyleNodeID::from_raw(element) else {
-        return;
-    };
-    let style_records = names
-        .as_slice()
-        .iter()
-        .zip(style_records.as_slice())
-        .map(|(&name, &record)| (StyleAtomID(name), record))
-        .collect();
-    queue(
-        host,
-        PaintChange::SyncCustomHighlightPseudoStyles { element, style_records },
-    );
+/// The generation of the `user-select` of the rows.
+pub(crate) fn user_select_generation(host: &DocumentHost, read: &crate::render_state::BegunRead) -> u64 {
+    super::ffi::read_arena(host, read, (), |arena, ()| arena.paint_state().user_select_generation)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_sync_highlight_pseudo_styles(
+pub(crate) fn render_state_sync_highlight_pseudo_styles(
     host: &DocumentHost,
     element: u32,
     selection_style_record: u64,
@@ -534,8 +509,7 @@ unsafe fn shown_image_paint_facts(element: &NodeCell) -> Option<ImagePaintFacts>
         unsafe { image_provider::shown_image_preserve_aspect_ratio(element) };
     Some(ImagePaintFacts {
         natural: SizeWithAspectRatio::from_ffi(&natural_size),
-        // SAFETY: The frame of the content, if any, is live for the call.
-        content: unsafe { ImageContent::from_ffi(&content) },
+        content,
         preserve_aspect_ratio_align,
         preserve_aspect_ratio_meet_or_slice,
     })
@@ -565,8 +539,7 @@ fn generated_image_paint_facts(image: &GeneratedImage) -> ImagePaintFacts {
     let content = unsafe { image_provider::content_of_image_data(image.image_data()) };
     ImagePaintFacts {
         natural: SizeWithAspectRatio::from_ffi(&image.shown_natural_size()),
-        // SAFETY: The frame of the content, if any, is live for the call.
-        content: unsafe { ImageContent::from_ffi(&content) },
+        content,
         ..ImagePaintFacts::default()
     }
 }
@@ -600,37 +573,6 @@ pub unsafe extern "C" fn render_state_set_row_shown_image_paint_facts(
     }
 }
 
-/// The image data of the image an image box `node` shows, or null, with the natural size it shows it at in
-/// `natural_size`: that of the image of generated content it owns, if any, or else that of its element `element`, which
-/// may be null. Answers in `shows_image` whether the box shows an image.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread, and `element` null or a live element.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_layout_box_shown_image(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    element: Option<&NodeCell>,
-    natural_size: &mut FfiNaturalSize,
-    shows_image: &mut bool,
-) -> *mut c_void {
-    let generated = host
-        .host_tables()
-        .with_owned_image(node, |image| (image.image_data(), image.shown_natural_size()));
-    if let Some((image_data, shown_natural_size)) = generated {
-        *shows_image = true;
-        *natural_size = shown_natural_size;
-        return image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr);
-    }
-    let Some(element) = element else {
-        *shows_image = false;
-        return core::ptr::null_mut();
-    };
-    // SAFETY: Guaranteed by the caller.
-    unsafe { rust_html_element_shown_image(element, natural_size, shows_image) }
-}
-
 /// Writes the natural size of the C++ HTML::DecodedImageData `image_data` to `natural_size`: that of the option of an
 /// image-set() at `resolution` it is the image of, or its own where that is 0.
 ///
@@ -645,6 +587,35 @@ pub unsafe extern "C" fn rust_image_data_natural_size(
 ) {
     // SAFETY: Guaranteed by the caller.
     *natural_size = unsafe { image_provider::natural_size_of_image_data_at(image_data, resolution) };
+}
+
+/// The facts of the poster frame of the video element `video`, if it has one.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub(crate) unsafe fn poster_frame_paint_facts(video: &NodeCell) -> Option<ImagePaintFacts> {
+    // SAFETY: Guaranteed by the caller.
+    let image_data = unsafe { image_provider::poster_frame_of(video) }?;
+    // SAFETY: Guaranteed by the caller; the element keeps its poster frame alive.
+    let (natural_size, content) = unsafe {
+        (
+            image_provider::natural_size_of_image_data(image_data),
+            image_provider::content_of_image_data(Some(image_data)),
+        )
+    };
+    Some(ImagePaintFacts {
+        natural: SizeWithAspectRatio::from_ffi(&natural_size),
+        content,
+        ..Default::default()
+    })
+}
+
+/// Writes the natural size of the playback area of the video element `video`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_video_element_natural_size(video: EntryNode<'_>, natural_size: &mut FfiNaturalSize) {
+    let (_, video) = video.enter();
+    *natural_size = html_video_element::natural_size(video);
 }
 
 /// The C++ HTML::DecodedImageData that the element `element` shows in its image box, or null, with the natural size it
@@ -671,7 +642,7 @@ pub unsafe extern "C" fn rust_html_element_shown_image(
 
 /// # Safety
 ///
-/// `host` must be a live document host, on the document's thread, and the poster frame `facts` names, if any, must be
+/// `host` must be a live document host, on the document's thread, and the video element `facts` names, if any, must be
 /// live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_set_video_paint_facts(

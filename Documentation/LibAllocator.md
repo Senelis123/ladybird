@@ -117,9 +117,9 @@ Return raw ownership only to the same owner type that released it.
 ## How the heap works
 
 An [allocator](../Libraries/LibAllocator/src/heap.rs) chooses a layout
-on first use. Each of the 13 domains gets up to 1 GiB for slabs and
+on first use. Each of the 14 domains gets up to 1 GiB for slabs and
 4 GiB for runs, including guards. The largest layout occupies about
-68 GiB of virtual address space including side metadata. The OS supplies
+75 GiB of virtual address space including side metadata. The OS supplies
 physical pages on demand. On Linux, the heap opts out of transparent
 huge pages. Each domain touches a few pages at a time in ranges far
 apart, and each of those could otherwise cost 2 MiB. Windows charges memory when a process commits
@@ -143,7 +143,8 @@ low bits of their addresses, and with that the sets of the TLB and the
 caches. The runs of each domain therefore start at a different offset,
 which keeps the first and busiest pages of the domains apart.
 
-An exhausted slab pool can use a run in the same domain.
+If all slabs of a domain are in use, small requests use a run in the same
+domain.
 If the reservation or allocation fails, the raw interface returns null.
 A failed resize leaves the old block live. If a thread cannot create
 its cache, it uses the shared lists directly, as it does during
@@ -154,15 +155,19 @@ thread-local teardown.
 Requests up to 1 KiB with alignment up to 1 KiB use the same
 [size classes](../Libraries/LibAllocator/src/heap/classes.rs) in every
 domain. Each [16 KiB slab](../Libraries/LibAllocator/src/heap/bins.rs)
-belongs permanently to one domain and class.
+belongs permanently to one domain. It also keeps its class until the domain
+has handed out all of its slabs. From then on, a class that needs another
+slab can take an empty one from any class of the same domain. Otherwise, a
+process whose needs change over time could run out of slabs that it no longer
+uses.
 
 Each domain and class has one bin on Linux and macOS, which all threads
 share. Windows has eight, one for each shard of threads, as waiting for
 a lock costs more there. The first thread cache, normally that of the
 main thread, has a shard to itself. Every shard holds partly filled
-slabs and free runs of its own, so more shards use more memory. A slab
-stays in one bin, so a slot freed by another thread returns to the shard
-that owns its slab.
+slabs of its own, so more shards use more memory. A slab stays in one
+bin, so a slot freed by another thread returns to the shard that owns
+its slab.
 
 Two pieces of metadata track a slot independently.
 
@@ -187,10 +192,12 @@ Larger or more strictly aligned requests use
 Boundary tags record the length of a run at both ends so the allocator
 can find either neighbor without scanning the region.
 
-On Windows, the last 7/32 of each run region is split evenly between the
-seven other shards. Their threads use it for requests of up to 64 KiB. Longer
-requests, and all those of the first shard, share the rest. Layouts too
-small to split keep each region whole.
+Runs have no thread cache, so every request takes a lock. To keep threads
+from waiting for one another, runs have four shards on Linux and macOS and
+eight on Windows. Each shard but the first has 1/32 of each run region,
+which its threads use for requests of up to 64 KiB. Longer requests, and
+all those of the first shard, share the rest. Layouts too small to split
+keep each region whole.
 
 Each domain has a lock for the runs of each shard, a lock for assigning
 new slabs and one lock per bin. A thread that cannot take a lock after a
@@ -206,17 +213,22 @@ fits. Classes are 8 bytes apart through 128 bytes, then there are eight
 classes per doubling up to 1 KiB. For example, a 257-byte request with
 8-byte alignment takes a 288-byte slot.
 
-A bin groups slabs by occupancy and refills from the fullest group
-with space left. Each refill draws from a single bitmap word in one
-slab, even if the cache has room for more. Packing allocations together
-gives less crowded slabs a chance to empty. A live slot can still keep
-a page resident, and a free slot in one class cannot serve another.
+A bin refills from the slab with the lowest address that has space
+left, and a full thread cache returns the slots with the higher
+addresses. The remaining slabs then get a chance to empty, and what
+lives long gathers in few slabs, even if far more was live when it was
+allocated. Each refill draws from a single bitmap word in one slab,
+even if the cache has room for more. A live slot can still keep a page
+resident, and a free slot in one class cannot serve another.
 
 For runs, the allocator searches for a hole before extending the
 region. It starts with the smallest size bucket that could fit the
 request and checks alignment. From 1 KiB up to but excluding 32 KiB,
 each possible run length has its own free list. Starting at 32 KiB,
 holes share eight lists per doubling of length.
+After a few holes that are too short or badly aligned, it only considers
+those long enough to fit at any offset. A region that cannot grow searches
+them all before a request fails.
 The allocator splits off unused space on either side of a new run and
 merges adjacent holes on free. A fragment smaller than the minimum
 1 KiB run can rejoin a neighbor when that neighbor is freed.
@@ -242,13 +254,21 @@ most two dirty empty slabs.
 
 Each run shard triggers its own collection when its dirty storage
 exceeds a threshold. The threshold is 4 MiB on macOS and 32 MiB on Linux
-and Windows, where each additional shard uses 8 MiB.
+and Windows, where each additional shard uses 8 MiB. Above an eighth of
+its threshold, frees also return the pages of free runs that did not
+change for one to two epochs of 50 ms, so that memory a burst no longer
+needs does not wait for a sweep.
 
-Linux uses `MADV_DONTNEED`. Windows uses `MEM_RESET` and then unlocks the
-pages, which takes them out of the working set but leaves them committed.
-Whole empty slabs, holes of at least 64 KiB and the free end of each run
-region are decommitted instead, and committed again on reuse. If that
-fails at the commit limit, the allocation fails and changes nothing.
+Linux uses `MADV_FREE`, which leaves the pages mapped until the kernel
+needs memory, so reusing them before then takes no page fault. Until
+then they count toward RSS; subtract `LazyFree` to leave them out.
+
+Windows uses `MEM_RESET` and then unlocks the pages, which takes them out
+of the working set but leaves them committed. Whole empty slabs, holes of
+at least 64 KiB and the free end of each run region are decommitted
+instead, and committed again on reuse. If that fails at the commit limit,
+the allocation fails and changes nothing.
+
 macOS uses `MADV_FREE_REUSABLE`, which takes
 a page out of the process footprint at once but can leave it resident
 until the kernel needs it. A bitmap with one bit per page records the

@@ -26,10 +26,6 @@ ladybird_test("TestFullscreenDebounce.cpp" UI/Qt
     LIBS LibThreading ladybird_impl
 )
 
-ladybird_test("TestKeyEventModifiers.cpp" UI/Qt LIBS ladybird_impl)
-ladybird_test("TestVulkanWindowGeometry.cpp" UI/Qt LIBS Qt::Core)
-ladybird_test("TestWaylandSurfaceGeometry.cpp" UI/Qt LIBS Qt::Core)
-
 set(TEST_SOURCES
     TestBackingStoreRelease.cpp
     TestBookmarkStore.cpp
@@ -38,7 +34,9 @@ set(TEST_SOURCES
     TestDisplaySourcePicker.cpp
     TestDownloadPresentation.cpp
     TestHiddenPageSizing.cpp
+    TestInputMethodModules.cpp
     TestJavaScriptDialog.cpp
+    TestKeyEventModifiers.cpp
     TestLadybirdMenu.cpp
     TestLocationEdit.cpp
     TestNativeTextEditingLineEdit.cpp
@@ -46,6 +44,7 @@ set(TEST_SOURCES
     TestPageCover.cpp
     TestPasskeyPopover.cpp
     TestPermissionPromptPopover.cpp
+    TestPopoverControls.cpp
     TestPopoverFading.cpp
     TestPopoverScrolling.cpp
     TestProcessManagerWindow.cpp
@@ -57,10 +56,13 @@ set(TEST_SOURCES
     TestSiteSettingsPopover.cpp
     TestStringUtils.cpp
     TestTabBar.cpp
+    TestVulkanWindowGeometry.cpp
+    TestWaylandSurfaceGeometry.cpp
     TestWebCompatReportReview.cpp
     TestWebContentViewInputMethod.cpp
     TestWheelInput.cpp
     TestWindowCloseCoordinator.cpp
+    TestWindowControlButton.cpp
 )
 
 # Crash reports are only saved on macOS and Linux.
@@ -78,13 +80,15 @@ if (LINUX AND NOT ANDROID)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(WAYLAND_TEST IMPORTED_TARGET wayland-client wayland-scanner wayland-server)
     if (WAYLAND_TEST_FOUND)
-        ladybird_test("TestWaylandOutputScale.cpp" UI/Qt LIBS LibThreading ladybird_impl PkgConfig::WAYLAND_TEST)
-        set_tests_properties(TestWaylandOutputScale PROPERTIES TIMEOUT 30)
+        list(APPEND TEST_SOURCES
+            TestWaylandOutputScale.cpp
+        )
+        target_link_libraries(TestUIQt PRIVATE LibThreading PkgConfig::WAYLAND_TEST)
     endif()
 endif()
 
 target_sources(TestUIQt PRIVATE ${TEST_SOURCES})
-set_property(SOURCE TestProcessManagerWindow.cpp APPEND PROPERTY COMPILE_DEFINITIONS TEST_RESOURCE_ROOT="${LADYBIRD_SOURCE_DIR}/Base/res")
+set_property(SOURCE TestChromeIcons.cpp TestProcessManagerWindow.cpp APPEND PROPERTY COMPILE_DEFINITIONS TEST_RESOURCE_ROOT="${LADYBIRD_SOURCE_DIR}/Base/res")
 
 # QtTestMain runs on the offscreen platform plugin. Static Qt needs it imported explicitly, and Windows needs it
 # copied alongside the default platform plugin deployed by the ladybird target.
@@ -93,7 +97,7 @@ if (TARGET Qt6::QOffscreenIntegrationPlugin)
     add_test(NAME TestUIQt COMMAND TestUIQt WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
     if (LINUX AND NOT ANDROID)
-        find_program(DBUS_DAEMON dbus-daemon)
+        ladybird_find_program(DBUS_DAEMON dbus-daemon)
         if (DBUS_DAEMON)
             ladybird_test("TestSettingsPortal.cpp" UI/Qt LIBS ladybird_impl Qt::DBus)
             ladybird_import_qt_plugin(TestSettingsPortal QOffscreenIntegrationPlugin)
@@ -117,7 +121,7 @@ if (TARGET Qt6::QOffscreenIntegrationPlugin)
     # FIXME: On Windows, UBSan stops browser startup when Qt stores a captureless action callback.
     if (APPLE OR LINUX)
         foreach(target IN ITEMS TestBrowserUI TestBrowserPermissions)
-            ladybird_test("${target}.cpp" UI/Qt CUSTOM_MAIN LibMain LIBS ladybird_impl)
+            ladybird_test("${target}.cpp" UI/Qt CUSTOM_MAIN ladybird_impl)
             ladybird_import_qt_plugin(${target} QOffscreenIntegrationPlugin)
             add_dependencies(${target} ladybird_build_resource_files ${ladybird_helper_processes})
             if (APPLE)
@@ -169,7 +173,7 @@ if (APPLE AND LADYBIRD_ENABLE_SPARKLE)
     find_package(unofficial-sparkle CONFIG REQUIRED)
     get_target_property(sparkle_framework unofficial::sparkle::Sparkle IMPORTED_LOCATION)
     get_filename_component(sparkle_frameworks_directory "${sparkle_framework}" DIRECTORY)
-    set_property(TARGET TestUIQt TestEventLoopImplementation TestFullscreenDebounce TestAppKitView TestKeyEventModifiers
+    set_property(TARGET TestUIQt TestEventLoopImplementation TestFullscreenDebounce TestAppKitView
         APPEND PROPERTY BUILD_RPATH "${sparkle_frameworks_directory}")
     foreach(target IN ITEMS TestBrowserUI TestBrowserPermissions)
         if (TARGET ${target})

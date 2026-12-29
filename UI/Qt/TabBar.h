@@ -132,6 +132,10 @@ public:
     void update_drop_preview(QPoint const&);
     void hide_drop_preview();
 
+signals:
+    // The active tab changed, even if the index stayed the same.
+    void selection_changed();
+
 private:
     virtual QSize sizeHint() const override;
     virtual QSize minimumSizeHint() const override;
@@ -188,7 +192,7 @@ private:
     QRectF horizontal_tab_contents_rect(int index, QRect const& tab_rect) const;
     QRect tab_drag_card_rect(int index) const;
     qreal tab_drag_card_radius() const;
-    QPixmap render_tab_drag_pixmap(int index) const;
+    QPixmap render_tab_drag_pixmap(int index);
     void toggle_window_maximized();
     bool start_window_move();
     void start_tab_drag(int index);
@@ -411,6 +415,7 @@ public:
 signals:
     void current_tab_changed(int index);
     void tab_close_requested(int index);
+    void tab_replaced(Tab& old_tab, Tab& new_tab);
     // A tab was added to the tab strip or taken out of it.
     void tabs_changed();
 
@@ -467,6 +472,7 @@ private:
     void add_page_to_page_column();
     void place_toolbar_over_page_column();
     void update_vertical_tabs_column_margins();
+    void update_sidebar_header_background(QWidget&) const;
     void paint_vertical_tabs_column();
     void update_toolbar_window_controls_visibility();
     int current_vertical_tabs_width() const;
@@ -506,7 +512,7 @@ private:
     void forget_view_of(Tab&);
     QToolButton* m_new_tab_button { nullptr };
     QToolButton* m_all_tabs_button { nullptr };
-    bool m_show_all_tabs_button { true };
+    bool m_show_all_tabs_button { false };
     ChromeHeaderButton* m_bookmarks_menu_button { nullptr };
     QMenu* m_bookmarks_menu { nullptr };
     AllTabsPopover* m_all_tabs_popover { nullptr };

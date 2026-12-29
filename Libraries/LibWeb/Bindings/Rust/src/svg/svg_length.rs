@@ -13,14 +13,15 @@ use core::ffi::c_void;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{GcRefCell, Trace, Vm};
+use libweb_rust::dom::node::NodeCell;
 pub(crate) use libweb_rust::svg_length_value::LengthValue;
 use libweb_rust::svg_length_value::{
-    self, CssLengthValue, FfiElementFacts, FfiLengthResolutionContext, length_unit, length_unit_is_container_relative,
-    length_unit_name, parse_css_length_value, px_per_absolute_length_unit, px_per_length_unit, serialize_for_reparse,
+    self, CssLengthValue, length_unit, length_unit_is_container_relative, length_unit_name, parse_css_length_value,
+    px_per_absolute_length_unit, px_per_length_unit, serialize_for_reparse,
 };
 
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::CppElement;
 use crate::svg::svg_length_list::SVGLengthList;
@@ -29,24 +30,7 @@ use crate::svg::svg_list::reserialize_reflected_attribute;
 unsafe extern "C" {
     fn web_svg_animated_length(element: *mut c_void, name: usize) -> usize;
     fn web_svg_length_viewport_size(element: *mut c_void, out_width: &mut f64, out_height: &mut f64);
-    fn web_svg_length_with_resolution_context(
-        element: *mut c_void,
-        update_layout: bool,
-        steps_context: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, &FfiLengthResolutionContext, &FfiElementFacts),
-    );
-}
-
-type LengthResolutionContextSteps<'a> = &'a mut dyn FnMut(&FfiLengthResolutionContext, &FfiElementFacts);
-
-unsafe extern "C" fn run_length_resolution_context_steps(
-    steps: *mut c_void,
-    length: &FfiLengthResolutionContext,
-    element_facts: &FfiElementFacts,
-) {
-    // SAFETY: The steps are those that with_length_resolution_context() lends.
-    let steps = unsafe { &mut *steps.cast::<LengthResolutionContextSteps>() };
-    steps(length, element_facts);
+    fn web_svg_length_update_style(element: *mut c_void, update_layout: bool) -> bool;
 }
 
 const SVG_LENGTHTYPE_UNKNOWN: u16 = 0;
@@ -92,17 +76,14 @@ impl InternalValue {
 }
 
 fn read_only_error() -> Exception {
-    Exception::Dom(
+    Exception::dom(
         "NoModificationAllowedError",
-        Utf16String::from_ascii(b"Cannot modify value of read-only SVGLength"),
+        "Cannot modify value of read-only SVGLength",
     )
 }
 
 fn unsupported_unit_type_error() -> Exception {
-    Exception::Dom(
-        "NotSupportedError",
-        Utf16String::from_ascii(b"Unsupported SVGLength unit type"),
-    )
+    Exception::dom("NotSupportedError", "Unsupported SVGLength unit type")
 }
 
 // Every SVGLength object operates in one of four modes. It can:
@@ -320,11 +301,9 @@ impl SVGLength {
         }
     }
 
-    fn with_length_resolution_context<R>(
-        &self,
-        update_layout: bool,
-        steps: impl Fn(&FfiLengthResolutionContext, &FfiElementFacts) -> R,
-    ) -> Option<R> {
+    /// The associated element, with the style up to date that font size bases are read from, and with `update_layout`
+    /// the sizes of its query containers.
+    fn element_with_font_size_basis(&self, update_layout: bool) -> Option<&NodeCell> {
         // AD-HOC: This is defined in the algorithms of both SVGLength::value and SVGLength::convertToSpecifiedUnits so
         //         we factor it out here to avoid duplication.
 
@@ -340,19 +319,8 @@ impl SVGLength {
 
         // - has an associated element
         //     size is the computed value of the associated element's font-size property
-        let mut result = None;
-        let mut steps = |length: &_, element_facts: &_| result = Some(steps(length, element_facts));
-        let mut steps: LengthResolutionContextSteps = &mut steps;
-        // SAFETY: The element is live, and the steps outlive the call.
-        unsafe {
-            web_svg_length_with_resolution_context(
-                element,
-                update_layout,
-                (&raw mut steps).cast(),
-                run_length_resolution_context_steps,
-            );
-        }
-        result
+        // SAFETY: The element is live.
+        unsafe { web_svg_length_update_style(element, update_layout).then(|| &*element.cast::<NodeCell>()) }
     }
 
     // https://w3c.github.io/svgwg/svg2-draft/types.html#__svg__SVGLength__value
@@ -382,12 +350,13 @@ impl SVGLength {
         // 5. Return the result of converting value to an absolute length, using viewport size and font size as
         //    percentage and font size bases. If the conversion is not possible due to the lack of an associated
         //    element, return 0.
-        self.with_length_resolution_context(true, |length, element_facts| {
-            // SAFETY: LibWeb lends a length context that tracks no viewport dependency, and the facts of a live element
-            //         with the context that their callbacks take.
-            unsafe { svg_length_value::resolve_for_element(&value, viewport_size, length, element_facts) }
-        })
-        .unwrap_or_else(|| svg_length_value::resolve_without_element(&value, viewport_size))
+        match self.element_with_font_size_basis(true) {
+            Some(element) => {
+                let cx = on_main_thread(Vm::of_this_thread());
+                svg_length_value::resolve_for_element(cx, element, &value, viewport_size)
+            }
+            None => svg_length_value::resolve_without_element(&value, viewport_size),
+        }
         .map(|result| result as f32)
         // AD-HOC: Chrome raises an error rather than returning 0 so we do the same here.
         .ok_or_else(|| Exception::Dom("NotSupportedError", Utf16String::default()))
@@ -406,13 +375,13 @@ impl SVGLength {
             }
             LengthValue::Length { unit, .. } => {
                 let px_per_unit = px_per_absolute_length_unit(unit).or_else(|| {
-                    self.with_length_resolution_context(false, |length, _| px_per_length_unit(unit, length))
-                        .flatten()
+                    let element = self.element_with_font_size_basis(false)?;
+                    px_per_length_unit(on_main_thread(Vm::of_this_thread()), element, unit)
                 });
                 let Some(px_per_unit) = px_per_unit else {
-                    return Err(Exception::Dom(
+                    return Err(Exception::dom(
                         "NotSupportedError",
-                        Utf16String::from_ascii(b"Cannot convert to relative length without an associated element"),
+                        "Cannot convert to relative length without an associated element",
                     ));
                 };
                 let ratio = 1.0 / px_per_unit;
@@ -586,9 +555,10 @@ impl SVGLength {
         // 3. Parse value using the CSS syntax [ <number> | <length> | <percentage> ].
         let Some(new_value) = parse_css_length_value(&value.to_utf16()) else {
             // 4. If parsing failed, then throw a SyntaxError.
-            return Err(Exception::syntax_error(Utf16String::from_ascii(
-                b"Failed to parse value as a <number>, <length> or <percentage>",
-            )));
+            return Err(Exception::dom(
+                "SyntaxError",
+                "Failed to parse value as a <number>, <length> or <percentage>",
+            ));
         };
 
         // 5. Otherwise, parsing succeeded. Set SVGLength's value to the parsed value.

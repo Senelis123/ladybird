@@ -12,6 +12,11 @@ const commands = {
     async values(tabId) {
         const lines = [];
         lines.push(`title: ${await describe(browser.action.getTitle({}))}`);
+        if (browser.pageAction) {
+            await browser.pageAction.show(tabId);
+            const title = await browser.pageAction.getTitle({ tabId });
+            lines.push(`page title: ${title}, shown: ${await browser.pageAction.isShown({ tabId })}`);
+        }
         await browser.action.setTitle({ title: "Global" });
         await browser.action.setTitle({ title: "Tab", tabId });
         lines.push(`title of the tab: ${await describe(browser.action.getTitle({ tabId }))}`);
@@ -98,7 +103,13 @@ const commands = {
         await browser.tabs.update(tabId, { url: "about:blank" });
         await blank;
         load = nextLoad();
-        await browser.runtime.openOptionsPage();
+        try {
+            await browser.runtime.openOptionsPage({ tabId });
+            lines.push("opened options with an unexpected argument");
+        } catch (error) {
+            lines.push(`unexpected options argument: ${error.name}`);
+        }
+        await browser.runtime.openOptionsPage(null);
         lines.push(`options page again in its tab: ${(await load) === tabId}`);
         lines.push(`options tabs: ${browser.extension.getViews({ type: "tab" }).filter(isOptionsPage).length}`);
         channel.close();

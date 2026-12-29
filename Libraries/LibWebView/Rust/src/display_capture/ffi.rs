@@ -184,7 +184,6 @@ pub struct FfiDisplayCaptureEvent {
 #[derive(Clone, Copy)]
 pub enum FfiDisplayCaptureCommandKind {
     StartSelection,
-    CancelSelection,
     RequestChoice,
     WithdrawChoice,
     UseChosenSource,
@@ -253,11 +252,6 @@ impl FfiDisplayCaptureCommand {
                 offer_monitors: surface_kinds.monitors,
                 offer_windows: surface_kinds.windows,
                 ..Self::new(Kind::StartSelection)
-            },
-            Command::CancelSelection { renderer, session } => Self {
-                renderer,
-                session,
-                ..Self::new(Kind::CancelSelection)
             },
             Command::RequestChoice {
                 tab,
@@ -473,10 +467,14 @@ pub unsafe extern "C" fn display_capture_handle_event(
             }
             Kind::SessionEnded => machine.session_ended(event.renderer, event.session),
             Kind::StartFailed => machine.start_failed(event.renderer, event.page, event.session),
-            Kind::DocumentGone => machine.document_gone(DocumentId {
-                namespace_id: event.document_namespace_id,
-                local_id: event.document_local_id,
-            }),
+            Kind::DocumentGone => machine.document_gone(
+                event.renderer,
+                event.page,
+                DocumentId {
+                    namespace_id: event.document_namespace_id,
+                    local_id: event.document_local_id,
+                },
+            ),
             Kind::PageClosed => machine.page_closed(event.renderer, event.page),
             Kind::TabClosed => machine.tab_closed(event.tab),
             Kind::Stop => machine.stop(event.tab),

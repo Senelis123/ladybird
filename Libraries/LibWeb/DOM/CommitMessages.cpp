@@ -13,7 +13,6 @@
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/SVG/SVGElement.h>
 
 namespace Web::DOM {
 
@@ -26,7 +25,13 @@ void CommitMessages::visit_edges(GC::Cell::Visitor& visitor)
 static HTML::LocalNavigable* local_content_navigable(Layout::Node& navigable_container_viewport)
 {
     auto* container = as_if<HTML::NavigableContainer>(navigable_container_viewport.dom_node());
-    return container ? as_if<HTML::LocalNavigable>(container->content_navigable().ptr()) : nullptr;
+    return container ? as_if<HTML::LocalNavigable>(HTML::content_navigable(*container).ptr()) : nullptr;
+}
+
+static CSSPixelSize content_navigable_viewport_size(Layout::Node const& navigable_container_viewport)
+{
+    auto const& container = as<HTML::NavigableContainer>(*navigable_container_viewport.dom_node());
+    return HTML::content_navigable_viewport_rect(container, navigable_container_viewport).size();
 }
 
 Layout::Node* CommitMessages::bound_layout_node(Layout::BegunRead const& read, NodeIdentity identity) const
@@ -48,7 +53,7 @@ void CommitMessages::append(Layout::BegunRead const& read, Layout::RustFFI::FfiC
     case Layout::RustFFI::FfiCommitMessageKind::NavigableContainerViewportCommitted:
         // A viewport the container's content navigable already has would change nothing where it is applied.
         if (auto* box = bound_layout_node(read, identity)) {
-            if (auto* content_navigable = local_content_navigable(*box); content_navigable && content_navigable->viewport_size() == Painting::content_size(*box))
+            if (auto* content_navigable = local_content_navigable(*box); content_navigable && content_navigable->viewport_size() == content_navigable_viewport_size(*box))
                 return;
         }
         m_messages.append({ .identity = identity, .kind = Kind::NavigableContainerViewportCommitted });
@@ -114,7 +119,7 @@ void CommitMessages::apply(Layout::BegunRead const& read, Message const& message
         // the viewport's rect when its document is painted.
         if (auto* box = bound_layout_node(read, message.identity)) {
             if (auto* content_navigable = local_content_navigable(*box))
-                content_navigable->set_viewport_size(Painting::content_size(*box));
+                content_navigable->set_viewport_size(content_navigable_viewport_size(*box));
         }
         return;
     case Kind::ListItemCounterValueRendered:
@@ -128,10 +133,10 @@ void CommitMessages::apply(Layout::BegunRead const& read, Message const& message
     case Kind::SvgResourceReferenced: {
         // Either element may have left the document since the build placed the resource box; the registration only
         // matters while both are still here.
-        auto* resource = as_if<SVG::SVGElement>(message.identity.resolve(m_document).ptr());
+        auto* resource = as_if<Element>(message.identity.resolve(m_document).ptr());
         auto* referencing_element = as_if<Element>(message.other_identity.resolve(m_document).ptr());
-        if (resource && referencing_element)
-            resource->register_resource_box_referencing_element({}, *referencing_element);
+        if (resource && resource->is_svg_element() && referencing_element)
+            RustFFI::rust_svg_element_register_resource_box_referencing_element(resource, referencing_element);
         return;
     }
     case Kind::UnstyledElementReached:
@@ -147,11 +152,11 @@ void CommitMessages::apply(Layout::BegunRead const& read, Message const& message
         return;
     case Kind::StyleDependsOnSizeContainerQuery:
         if (auto* element = as_if<Element>(message.identity.resolve(m_document).ptr()))
-            element->set_style_depends_on_size_container_query();
+            RustFFI::rust_dom_element_set_style_depends_on_size_container_query(element);
         return;
     case Kind::SizeQueryContainerResolvedAgainst:
         if (auto* element = as_if<Element>(message.identity.resolve(m_document).ptr()))
-            element->set_is_size_query_container();
+            RustFFI::rust_dom_element_set_is_size_query_container(element);
         return;
     case Kind::ContainerQueryEvaluationNeededAfterLayout:
         if (auto* element = as_if<Element>(message.identity.resolve(m_document).ptr()))

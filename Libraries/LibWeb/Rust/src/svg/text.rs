@@ -8,14 +8,15 @@
 //! that the href of a `<textPath>` or a `<pattern>` names.
 //! https://svgwg.org/svg2-draft/text.html
 
-use crate::css::parser::value_parser::{parse_attribute_as_css_type, parse_svg_presentation_attribute_as_css_type};
+use crate::css::parser::value_parser::parse_attribute_as_css_type;
 use crate::css::style::host_atoms;
 use crate::css::style_value::StyleValueData;
-use crate::css::value_codes::{VALUE_TYPE_ANGLE, VALUE_TYPE_LENGTH_PERCENTAGE, VALUE_TYPE_NUMBER};
+use crate::css::value_codes::{VALUE_TYPE_LENGTH_PERCENTAGE, VALUE_TYPE_NUMBER};
 use crate::dom::element::Element;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::strings::units_equal_ascii;
+use crate::dom::qualified_name::QualifiedNameImpl;
+use crate::dom::strings::{BorrowedString, units_equal_ascii};
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::{attribute_in_no_namespace, in_quirks_mode};
 use crate::layout::svg_formatting_context::{
@@ -26,6 +27,7 @@ use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 use crate::svg::attribute_parser::parse_svg_number_percentage;
 use crate::svg::paint_servers::referenced_id;
+use crate::svg::referrers::web_svg_request_layout_update;
 use crate::svg::svg_length_value::{LengthValue, parse_css_length_value};
 
 /// A parsed `<number>`, `<length>` or `<percentage>` as layout reads it, or none for any other value, like one with a
@@ -107,21 +109,6 @@ pub fn parse_svg_length_list(input: ak::Utf16StringUnits<'_>) -> Vec<LengthValue
         .collect()
 }
 
-/// Parses a CSS number or angle and returns its value and optional angle unit index.
-pub fn parse_svg_angle(input: ak::Utf16StringUnits<'_>) -> Option<(f32, Option<u8>)> {
-    let input = code_units(input);
-    if let Some(StyleValueData::Number { value }) =
-        parse_svg_presentation_attribute_as_css_type(VALUE_TYPE_NUMBER, &input).as_deref()
-    {
-        return Some((*value as f32, None));
-    }
-    // FIXME: Support math functions, which do not parse to a literal number or angle.
-    match parse_svg_presentation_attribute_as_css_type(VALUE_TYPE_ANGLE, &input).as_deref() {
-        Some(StyleValueData::Angle { value, unit }) => Some((*value as f32, Some(*unit))),
-        _ => None,
-    }
-}
-
 fn length_list_attribute(element: Element<'_>, name: usize) -> Vec<FfiSvgLengthValue> {
     attribute_in_no_namespace(element, name)
         .map_or_else(Vec::new, |value| parse_length_list(&code_units(value.units())))
@@ -201,15 +188,20 @@ pub(crate) fn write_text_facts(
         return;
     };
     if is_text_positioning_element(class_id) || class_id == NodeClassId::SVGTextPathElement {
-        facts.text_length = text_length(view).unwrap_or_default();
+        if let Some(text_length) = text_length(view) {
+            facts.rarer_mut().text_length = text_length;
+        }
         // https://svgwg.org/svg2-draft/text.html#TextElementLengthAdjustAttribute
         // lengthAdjust = "spacing | spacingAndGlyphs"
-        facts.text_length_adjusts_glyphs = attribute_in_no_namespace(view, ak::fly_string_raw!("lengthAdjust"))
-            .is_some_and(|value| units_equal_ascii(value.units(), "spacingAndGlyphs"));
+        if attribute_in_no_namespace(view, ak::fly_string_raw!("lengthAdjust"))
+            .is_some_and(|value| units_equal_ascii(value.units(), "spacingAndGlyphs"))
+        {
+            facts.rarer_mut().text_length_adjusts_glyphs = true;
+        }
     }
     if class_id == NodeClassId::SVGTextPathElement {
         // https://svgwg.org/svg2-draft/text.html#TextPathElementStartOffsetAttribute
-        facts.text_path_start_offset = attribute_in_no_namespace(view, ak::fly_string_raw!("startOffset"))
+        facts.rarer_mut().text_path_start_offset = attribute_in_no_namespace(view, ak::fly_string_raw!("startOffset"))
             .and_then(|value| parse_svg_number_percentage(value.units()))
             .map_or_else(FfiSvgNumberPercentage::default, |(value, is_percentage)| {
                 FfiSvgNumberPercentage {
@@ -217,5 +209,29 @@ pub(crate) fn write_text_facts(
                     is_percentage,
                 }
             });
+    }
+}
+
+/// The attribute change steps of an SVG text content element.
+pub(crate) fn attribute_change_steps(
+    _: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    _old_value: Option<BorrowedString>,
+    value_changed: bool,
+) {
+    if !value_changed || name.namespace().is_some() {
+        return;
+    }
+    let affects_layout = match name.local_name().raw_identity() {
+        ak::fly_string_raw!("textLength") | ak::fly_string_raw!("lengthAdjust") => true,
+        ak::fly_string_raw!("x") | ak::fly_string_raw!("y") | ak::fly_string_raw!("dx") | ak::fly_string_raw!("dy") => {
+            element.class_id().is_a(NodeClassId::SVGTextPositioningElement)
+        }
+        _ => false,
+    };
+    if affects_layout {
+        // SAFETY: The element is live.
+        unsafe { web_svg_request_layout_update(element) };
     }
 }

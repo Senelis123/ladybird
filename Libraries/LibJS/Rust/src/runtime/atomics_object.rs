@@ -21,7 +21,6 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -30,6 +29,7 @@ use crate::runtime::typed_array::{
     validate_typed_array, validate_typed_array_bounds,
 };
 use ak::waiter_list::AtomicWaitResult;
+use libjs_abi::Builtin;
 
 #[repr(C)]
 #[derive(Trace)]
@@ -267,7 +267,7 @@ fn do_wait(
         AtomicWaitResult::TimedOut => "timed-out",
         AtomicWaitResult::Woken => "ok",
     };
-    Ok(Value::from_string(PrimitiveString::create_from_utf8(vm, result)))
+    Ok(Value::from_utf8(vm, result))
 }
 
 // 25.4.3.17 AtomicReadModifyWrite ( typedArray, index, value, op ), https://tc39.es/ecma262/#sec-atomicreadmodifywrite
@@ -323,31 +323,76 @@ impl AtomicsObject {
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        let define = |property_key: &PropertyKey, function, length| {
-            object.define_native_function(vm, realm, property_key, function, length, attr, None);
+        let define = |property_key: &PropertyKey, function, length, builtin| {
+            object.define_native_function(vm, realm, property_key, function, length, attr, builtin);
         };
-        define(&names.add, raw_native!(AtomicsObject::add), 3);
-        define(&names.and_, raw_native!(AtomicsObject::and), 3);
-        define(&names.compareExchange, raw_native!(AtomicsObject::compare_exchange), 4);
-        define(&names.exchange, raw_native!(AtomicsObject::exchange), 3);
-        define(&names.isLockFree, raw_native!(AtomicsObject::is_lock_free), 1);
-        define(&names.load, raw_native!(AtomicsObject::load), 2);
-        define(&names.or_, raw_native!(AtomicsObject::or), 3);
-        define(&names.pause, raw_native!(AtomicsObject::pause), 0);
-        define(&names.store, raw_native!(AtomicsObject::store), 3);
-        define(&names.sub, raw_native!(AtomicsObject::sub), 3);
-        define(&names.wait, raw_native!(AtomicsObject::wait), 4);
-        define(&names.waitAsync, raw_native!(AtomicsObject::wait_async), 4);
-        define(&names.notify, raw_native!(AtomicsObject::notify), 3);
-        define(&names.xor_, raw_native!(AtomicsObject::xor), 3);
+        define(
+            &names.add,
+            raw_native!(AtomicsObject::add),
+            3,
+            Some(Builtin::AtomicsAdd),
+        );
+        define(
+            &names.and_,
+            raw_native!(AtomicsObject::and),
+            3,
+            Some(Builtin::AtomicsAnd),
+        );
+        define(
+            &names.compareExchange,
+            raw_native!(AtomicsObject::compare_exchange),
+            4,
+            Some(Builtin::AtomicsCompareExchange),
+        );
+        define(
+            &names.exchange,
+            raw_native!(AtomicsObject::exchange),
+            3,
+            Some(Builtin::AtomicsExchange),
+        );
+        define(
+            &names.isLockFree,
+            raw_native!(AtomicsObject::is_lock_free),
+            1,
+            Some(Builtin::AtomicsIsLockFree),
+        );
+        define(
+            &names.load,
+            raw_native!(AtomicsObject::load),
+            2,
+            Some(Builtin::AtomicsLoad),
+        );
+        define(&names.or_, raw_native!(AtomicsObject::or), 3, Some(Builtin::AtomicsOr));
+        define(
+            &names.pause,
+            raw_native!(AtomicsObject::pause),
+            0,
+            Some(Builtin::AtomicsPause),
+        );
+        define(
+            &names.store,
+            raw_native!(AtomicsObject::store),
+            3,
+            Some(Builtin::AtomicsStore),
+        );
+        define(
+            &names.sub,
+            raw_native!(AtomicsObject::sub),
+            3,
+            Some(Builtin::AtomicsSub),
+        );
+        define(&names.wait, raw_native!(AtomicsObject::wait), 4, None);
+        define(&names.waitAsync, raw_native!(AtomicsObject::wait_async), 4, None);
+        define(&names.notify, raw_native!(AtomicsObject::notify), 3, None);
+        define(
+            &names.xor_,
+            raw_native!(AtomicsObject::xor),
+            3,
+            Some(Builtin::AtomicsXor),
+        );
 
         // 25.4.18 Atomics [ %Symbol.toStringTag% ], https://tc39.es/ecma262/#sec-atomics-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Atomics")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Atomics");
     }
 
     // 25.4.4 Atomics.add ( typedArray, index, value ), https://tc39.es/ecma262/#sec-atomics.add
@@ -422,16 +467,11 @@ impl AtomicsObject {
         // AD-HOC: A single sequentially-consistent compare-exchange on the live block implements both branches: for a
         //         shared block, it's the required atomic operation (step 12.a); for a non-shared block, there's no
         //         concurrency — so it's equivalent to the plain read-compare-store (steps 13.a-b).
-        let mut raw_bytes_read =
+        let raw_bytes_read =
             buffer.atomic_compare_exchange(byte_index_in_buffer, element_size, expected_bytes, replacement_bytes);
 
         // 14. Return RawBytesToNumeric(elementType, rawBytesRead, isLittleEndian).
-        Ok(raw_bytes_to_numeric(
-            vm,
-            element_type,
-            &mut raw_bytes_read[..element_size],
-            is_little_endian,
-        ))
+        Ok(raw_bytes_to_numeric(vm, element_type, raw_bytes_read, is_little_endian))
     }
 
     // 25.4.7 Atomics.exchange ( typedArray, index, value ), https://tc39.es/ecma262/#sec-atomics.exchange
@@ -442,6 +482,7 @@ impl AtomicsObject {
     // 25.4.8 Atomics.isLockFree ( size ), https://tc39.es/ecma262/#sec-atomics.islockfree
     fn is_lock_free(vm: &Vm) -> ThrowCompletionOr<Value> {
         let size = vm.argument(0).to_integer_or_infinity(vm)?;
+        // NB: Compiled code tests int32 sizes against `libjs_abi::atomics::LOCK_FREE_SIZES`, which says the same.
         if size == 1.0 {
             return Ok(Value::from_bool(cfg!(target_has_atomic = "8")));
         }

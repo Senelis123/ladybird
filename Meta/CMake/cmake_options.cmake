@@ -36,13 +36,14 @@ endif()
 
 option(ENABLE_GUI_TARGETS "Enable building GUI targets" ON)
 option(LADYBIRD_BUILD_QT "Build and bundle Qt with vcpkg on Linux" OFF)
+option(LADYBIRD_BUNDLED_QT "Qt is built for and shipped with Ladybird, as in the Flatpak, rather than the system's" OFF)
 option(ENABLE_INSTALL_HEADERS "Enable installing headers" ON)
 option(ENABLE_INSTALL_FREEDESKTOP_FILES "Enable installing .desktop and .service files" ${freedesktop_files_default})
 option(LADYBIRD_ENABLE_CPPTRACE "Enable use of cpptrace as the default library for stacktraces. If not available falls back to backtrace.h" ON)
 option(LADYBIRD_ENABLE_UPDATE_CHECK "Check for newer releases of Ladybird" ON)
 option(LADYBIRD_ENABLE_SPARKLE "Update the macOS app with Sparkle" ON)
 if (NOT LADYBIRD_ENABLE_UPDATE_CHECK)
-    # Sparkle only installs the releases that the update check finds.
+    # Sparkle only installs releases found by the update check.
     set(LADYBIRD_ENABLE_SPARKLE OFF)
 endif()
 option(LADYBIRD_GENERATE_DSYM "Generate dSYM bundles for binaries and libraries (macOS only)" OFF)

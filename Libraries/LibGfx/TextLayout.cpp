@@ -11,6 +11,7 @@
 #include <AK/Array.h>
 #include <AK/StdLibExtras.h>
 #include <LibUnicode/CharacterTypes.h>
+#include <LibUnicode/Normalize.h>
 #include <LibUnicode/TextMapping.h>
 #include <RustFFI.h>
 #include <harfbuzz/hb-aat.h>
@@ -21,6 +22,7 @@
 extern "C" {
 bool ladybird_gfx_code_point_has_cursive_script_extension(u32);
 bool ladybird_gfx_code_point_is_default_ignorable(u32);
+u32 ladybird_gfx_single_nfc_character(u16 const*, size_t);
 }
 
 // Whether one of the script extensions of the code point is a cursive script:
@@ -40,6 +42,13 @@ extern "C" bool ladybird_gfx_code_point_has_cursive_script_extension(u32 code_po
 extern "C" bool ladybird_gfx_code_point_is_default_ignorable(u32 code_point)
 {
     return Unicode::code_point_has_default_ignorable_code_point_property(code_point);
+}
+
+extern "C" u32 ladybird_gfx_single_nfc_character(u16 const* text, size_t length)
+{
+    auto normalized = Unicode::normalize(Utf16View { reinterpret_cast<char16_t const*>(text), length }, Unicode::NormalizationForm::NFC);
+    auto view = normalized.utf16_view();
+    return view.length_in_code_points() == 1 ? view.code_point_at(0) : 0;
 }
 
 // The text in the case of the mapping, as the locale maps it, which a small caps variant shapes. Defined in the
@@ -171,6 +180,7 @@ static_assert(sizeof(hb_direction_t) == sizeof(u32));
 static_assert(sizeof(hb_script_t) == sizeof(u32));
 static_assert(sizeof(hb_ot_math_constant_t) == sizeof(u32));
 static_assert(sizeof(hb_ot_math_glyph_part_flags_t) == sizeof(u32));
+static_assert(sizeof(hb_ot_color_palette_flags_t) == sizeof(u32));
 static_assert(sizeof(hb_ot_metrics_tag_t) == sizeof(u32));
 static_assert(sizeof(hb_memory_mode_t) == sizeof(u32));
 static_assert(sizeof(hb_ot_layout_baseline_tag_t) == sizeof(u32));
@@ -196,6 +206,8 @@ static_assert(Gfx::FFI::SCRIPT_PHAGS_PA == static_cast<u32>(HB_SCRIPT_PHAGS_PA))
 static_assert(Gfx::FFI::SCRIPT_SYRIAC == static_cast<u32>(HB_SCRIPT_SYRIAC));
 static_assert(Gfx::FFI::GLYPH_FLAG_UNSAFE_TO_BREAK == static_cast<u32>(HB_GLYPH_FLAG_UNSAFE_TO_BREAK));
 static_assert(Gfx::FFI::GLYPH_FLAG_DEFINED == static_cast<u32>(HB_GLYPH_FLAG_DEFINED));
+static_assert(Gfx::FFI::COLOR_PALETTE_USABLE_WITH_LIGHT_BACKGROUND == static_cast<u32>(HB_OT_COLOR_PALETTE_FLAG_USABLE_WITH_LIGHT_BACKGROUND));
+static_assert(Gfx::FFI::COLOR_PALETTE_USABLE_WITH_DARK_BACKGROUND == static_cast<u32>(HB_OT_COLOR_PALETTE_FLAG_USABLE_WITH_DARK_BACKGROUND));
 static_assert(Gfx::FFI::FEATURE_GLOBAL_END == HB_FEATURE_GLOBAL_END);
 static_assert(Gfx::FFI::OT_MATH_CONSTANT_SCRIPT_PERCENT_SCALE_DOWN == static_cast<u32>(HB_OT_MATH_CONSTANT_SCRIPT_PERCENT_SCALE_DOWN));
 static_assert(Gfx::FFI::OT_MATH_CONSTANT_SCRIPT_SCRIPT_PERCENT_SCALE_DOWN == static_cast<u32>(HB_OT_MATH_CONSTANT_SCRIPT_SCRIPT_PERCENT_SCALE_DOWN));
@@ -211,6 +223,8 @@ static_assert(Gfx::FFI::AAT_LAYOUT_FEATURE_SELECTOR_UPPER_CASE_SMALL_CAPS == sta
 static_assert(Gfx::FFI::OT_METRICS_TAG_CAP_HEIGHT == static_cast<u32>(HB_OT_METRICS_TAG_CAP_HEIGHT));
 static_assert(Gfx::FFI::MEMORY_MODE_READONLY == static_cast<u32>(HB_MEMORY_MODE_READONLY));
 static_assert(Gfx::FFI::OT_NAME_ID_FONT_FAMILY == static_cast<u32>(HB_OT_NAME_ID_FONT_FAMILY));
+static_assert(Gfx::FFI::OT_NAME_ID_FULL_NAME == static_cast<u32>(HB_OT_NAME_ID_FULL_NAME));
+static_assert(Gfx::FFI::OT_NAME_ID_POSTSCRIPT_NAME == static_cast<u32>(HB_OT_NAME_ID_POSTSCRIPT_NAME));
 static_assert(Gfx::FFI::OT_NAME_ID_TYPOGRAPHIC_FAMILY == static_cast<u32>(HB_OT_NAME_ID_TYPOGRAPHIC_FAMILY));
 static_assert(Gfx::FFI::OT_NAME_ID_WWS_FAMILY == static_cast<u32>(HB_OT_NAME_ID_WWS_FAMILY));
 static_assert(Gfx::FFI::OT_TAG_VAR_AXIS_ITALIC == static_cast<u32>(HB_OT_TAG_VAR_AXIS_ITALIC));

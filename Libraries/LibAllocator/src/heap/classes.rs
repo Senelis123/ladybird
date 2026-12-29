@@ -13,14 +13,23 @@ use crate::PARTITIONS;
 pub(super) const CLASSES: usize = 40;
 pub(super) const LIMIT: usize = 1024;
 pub(super) const COUNT: usize = PARTITIONS * CLASSES;
-// Threads take slots from separate bins so that they neither wait for one
-// another nor share cache lines in a slab. Bin `shard * COUNT + i` holds
-// class i for its shard.
-// NB: Each shard holds partly filled slabs and free runs of its own, which
-//     costs a process with many threads tens of megabytes. Locks are cheap
-//     enough elsewhere for all threads to share one shard.
-pub(super) const SHARDS: usize = if cfg!(windows) { 8 } else { 1 };
-pub(super) const BINS: usize = SHARDS * COUNT;
+// Threads can take slots from separate bins so that they neither wait for
+// one another nor share cache lines in a slab. Bin `shard * COUNT + i`
+// holds class i for its shard.
+// NB: Each shard holds partly filled slabs of its own, which costs a process
+//     with many threads tens of megabytes. Thread caches keep most requests
+//     away from the bins, and locks are cheap enough outside Windows for all
+//     threads to share one shard.
+pub(super) const BIN_SHARDS: usize = if cfg!(windows) { 8 } else { 1 };
+pub(super) const BINS: usize = BIN_SHARDS * COUNT;
+// Runs have no thread cache, so every request takes a lock. Threads that
+// compute styles in parallel wait for each other without shards here.
+pub(super) const RUN_SHARDS: usize = if cfg!(windows) { 8 } else { 4 };
+pub(super) const SHARDS: usize = if BIN_SHARDS > RUN_SHARDS {
+    BIN_SHARDS
+} else {
+    RUN_SHARDS
+};
 
 pub(super) const SIZES: [usize; CLASSES] = {
     let mut sizes = [LIMIT; CLASSES];
@@ -44,13 +53,14 @@ pub(super) const SIZES: [usize; CLASSES] = {
     sizes
 };
 
-static BY_SIZE: [u8; LIMIT / 8 + 1] = {
-    let mut table = [0; LIMIT / 8 + 1];
+// Entry n is the class for slots of n * 8 + 1 to (n + 1) * 8 bytes.
+static BY_SIZE: [u8; LIMIT / 8] = {
+    let mut table = [0; LIMIT / 8];
     let mut first = 0;
     let mut i = 0;
     while i < CLASSES {
         let size = SIZES[i];
-        while first <= size / 8 {
+        while first < size / 8 {
             table[first] = i as u8;
             first += 1;
         }
@@ -62,15 +72,20 @@ static BY_SIZE: [u8; LIMIT / 8 + 1] = {
 #[inline]
 pub(super) fn index(partition: usize, bytes: usize, alignment: usize) -> Option<usize> {
     debug_assert!(alignment.is_power_of_two());
-    if bytes > LIMIT || alignment > LIMIT {
-        return None;
-    }
+    const _: () = assert!(LIMIT.is_power_of_two());
+    // This is one less than the size rounded up to the alignment. It lies
+    // outside the table if the size or the alignment exceeds the limit.
     // Both the alignment and the step between size classes are powers
     // of two. Rounding up to a class preserves the requested alignment.
-    let mask = alignment.max(8) - 1;
-    let aligned = (bytes.max(1) + mask) & !mask;
-    let class = BY_SIZE[aligned / 8];
+    let last_byte = bytes.saturating_sub(1) | (alignment - 1);
+    let class = *BY_SIZE.get(last_byte / 8)?;
     Some(partition * CLASSES + class as usize)
+}
+
+// The index of a bin within its shard, for the thread cache's stacks.
+#[inline]
+pub(super) const fn index_in_shard(bin: usize) -> usize {
+    if BIN_SHARDS == 1 { bin } else { bin % COUNT }
 }
 
 #[inline]

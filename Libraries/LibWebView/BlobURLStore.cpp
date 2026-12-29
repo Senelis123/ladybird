@@ -103,9 +103,13 @@ void BlobURLStore::remove_entries_added_by(BlobURLEntryOwner const& owner)
     if (!owner_to_remove)
         return;
 
-    m_entries.remove_all_matching([&](auto const&, auto const& entry) {
+    m_entries.remove_all_matching([&](auto const&, auto& entry) {
         if (owner_pointer(entry.added_by) != owner_to_remove)
             return false;
+        if (entry.handles > 0) {
+            entry.revoked = true;
+            return false;
+        }
         if (auto token = token_of(entry.entry); token.has_value())
             m_entry_urls_by_token.remove(*token);
         return true;
@@ -199,6 +203,14 @@ Optional<Web::FileAPI::SerializedBlobURLEntry> BlobURLStore::resolve(Utf16String
     return entry->entry;
 }
 
+Optional<URL::Origin> BlobURLStore::origin_of_entry(URL::BlobURLEntry::Token token) const
+{
+    auto url = m_entry_urls_by_token.get(token);
+    if (!url.has_value())
+        return {};
+    return m_entries.get(*url).map([](auto const& entry) { return entry.entry.origin; });
+}
+
 bool BlobURLStore::is_entry_of_local_file_content(Utf16String const& url, URL::Origin const& origin) const
 {
     auto entry = m_entries.get(url);
@@ -234,6 +246,16 @@ Optional<Web::FileAPI::SerializedBlobURLEntry> rebind_blob_url_entry(BlobURLStor
         });
     url.set_blob_url_entry(URL::BlobURLEntry { .object = move(object), .environment = { .origin = entry->origin } });
     return entry;
+}
+
+Optional<Web::FileAPI::SerializedBlobURLEntry> rebind_blob_url_entry_named_by_process(BlobURLStore const* store, URL::URL& url, Function<bool(URL::Origin const&)> const& may_have_entries_of)
+{
+    if (auto token = held_token(url); token.has_value()) {
+        auto entry_origin = store ? store->origin_of_entry(*token) : Optional<URL::Origin> {};
+        if (!entry_origin.has_value() || !may_have_entries_of(*entry_origin))
+            url.set_blob_url_entry({});
+    }
+    return rebind_blob_url_entry(store, url);
 }
 
 BlobURLHandle::BlobURLHandle(BlobURLStore& store, URL::BlobURLEntry::Token token)

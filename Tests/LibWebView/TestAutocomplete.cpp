@@ -77,12 +77,13 @@ public:
         }
         auto url = engine.suggestions_url_for_query(query);
         WebView::UIRequestSession session(is_private);
-        auto client = session.client();
-        if (!url.has_value() || client.is_error()) {
+        RefPtr<Requests::Request> request;
+        if (url.has_value())
+            request = session.start_request("GET"sv, *url, HTTP::HeaderList::create(), {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes);
+        if (!request) {
             on_response({ .had_network_error = true, .response_code = {}, .content_type = {}, .body = {} });
             return [] { };
         }
-        auto request = client.value()->start_request("GET"sv, *url, HTTP::Cookie::SameSiteContext::same_site());
         auto request_id = m_next_request_id++;
         request->set_buffered_request_finished_callback(
             [session = move(session), this, request_id, on_response = move(on_response)](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error,
@@ -153,7 +154,7 @@ TEST_CASE(autocomplete)
 
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
-    WebView::Application::settings().set_search_engine_settings({});
+    WebView::Application::settings().apply_changes(R"({"searchEngine":{"engine":null,"suggestions":false}})"sv);
     auto saw_bookmark = false;
     auto bookmark_query_completed = false;
     {
@@ -284,6 +285,25 @@ TEST_CASE(autocomplete)
     }
 
     {
+        WebView::Autocomplete autocomplete { *app, WebView::IsPrivate::No };
+        bool completed = false;
+        autocomplete.on_autocomplete_query_complete = [&](auto, auto const& suggestions, WebView::AutocompleteResultKind kind) {
+            if (kind != WebView::AutocompleteResultKind::Final)
+                return;
+            VERIFY(!suggestions.is_empty());
+            EXPECT_EQ(suggestions.first().source, WebView::AutocompleteSuggestionSource::LiteralURL);
+            EXPECT_EQ(suggestions.first().text, "unknown:value"sv);
+            EXPECT(suggestions.contains([](auto const& suggestion) {
+                return suggestion.source == WebView::AutocompleteSuggestionSource::ChooseSearchEngine && !suggestion.can_be_automatically_selected;
+            }));
+            completed = true;
+        };
+        autocomplete.query_autocomplete_engine(106, "unknown:value"_string);
+        app->complete_next_external_url_handler_query(false);
+        Core::EventLoop::current().spin_until([&] { return completed; });
+    }
+
+    {
         auto history = WebView::HistoryStore::create();
         WebView::Autocomplete autocomplete { *app, WebView::IsPrivate::No };
         Vector<WebView::AutocompleteBookmark> bookmarks;
@@ -316,9 +336,7 @@ TEST_CASE(autocomplete)
             bookmarks.append({ .url = MUST(String::formatted("https://{}.example/", host)), .title = "db"_string, .folder = {}, .favicon_png = {} });
         check_default("db"_string, "http://db/"sv, Source::ChooseSearchEngine);
 
-        WebView::Application::settings().set_search_engine_settings({
-            .engine = WebView::Application::settings().find_search_engine_by_name("Google"sv),
-        });
+        WebView::Application::settings().apply_changes(R"({"searchEngine":{"engine":"Google"}})"sv);
         check_default("db"_string, "http://db/"sv);
         bookmarks.clear();
 
@@ -538,15 +556,15 @@ TEST_CASE(autocomplete)
     // A closed loopback port makes the request fail fast and deterministically, with no real network.
     // Its on_finish synchronously delivers the final result. A data: URL cannot be used because the request
     // server's DNS path requires a host.
-    WebView::Application::settings().add_custom_search_engine(WebView::SearchEngine {
-        .name = "Test"_string,
-        .query_url = "http://127.0.0.1:47919/search?q=%s"_string,
-        .suggestions_url = "http://127.0.0.1:47919/suggest?q=%s"_string,
-    });
-    WebView::Application::settings().set_search_engine_settings({
-        .engine = WebView::Application::settings().find_search_engine_by_name("Test"sv),
-        .suggestions = true,
-    });
+    WebView::Application::settings().apply_changes(R"({"searchEngine":{
+        "custom": [{
+            "name": "Test",
+            "url": "http://127.0.0.1:47919/search?q=%s",
+            "suggestionsUrl": "http://127.0.0.1:47919/suggest?q=%s"
+        }],
+        "engine": "Test",
+        "suggestions": true
+    }})"sv);
 
     WebView::Autocomplete autocomplete { *app, WebView::IsPrivate::No };
     auto request_completed = false;
@@ -663,7 +681,7 @@ TEST_CASE(autocomplete)
     // A service without a history database of its own leaves extension searches to the store of the UI.
     {
         auto search_completed = false;
-        app->autocomplete_service().search_history({ .id = 1, .text = "lady"_string, .visited_since = {}, .visited_until = {}, .max_results = 10 }, [&](auto entries) {
+        app->autocomplete_service().search_history({ .text = "lady"_string, .visited_since_in_milliseconds = 0, .visited_until_in_milliseconds = 0, .max_results = 10 }, [&](auto entries) {
             VERIFY(!entries.has_value());
             search_completed = true;
         });

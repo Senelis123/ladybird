@@ -244,6 +244,8 @@ pub const SCRIPT_PHAGS_PA: u32 = 0x50686167;
 pub const SCRIPT_SYRIAC: u32 = 0x53797263;
 
 /// `HB_GLYPH_FLAG_UNSAFE_TO_BREAK` of `hb_glyph_flags_t`
+pub const COLOR_PALETTE_USABLE_WITH_LIGHT_BACKGROUND: u32 = 1;
+pub const COLOR_PALETTE_USABLE_WITH_DARK_BACKGROUND: u32 = 2;
 pub const GLYPH_FLAG_UNSAFE_TO_BREAK: u32 = 0x1;
 /// `HB_GLYPH_FLAG_DEFINED`, every flag the version defines
 pub const GLYPH_FLAG_DEFINED: u32 = 0x7;
@@ -392,6 +394,11 @@ impl HarfBuzzFont {
         unsafe { hb_font_get_glyph_h_advance(self.as_ptr(), glyph) }
     }
 
+    pub fn vertical_advance(&self, glyph: u32) -> i32 {
+        // SAFETY: See above.
+        unsafe { hb_font_get_glyph_v_advance(self.as_ptr(), glyph) }
+    }
+
     pub fn glyph_extents(&self, glyph: u32) -> Option<HbGlyphExtents> {
         let mut extents = HbGlyphExtents::default();
         // SAFETY: See above.
@@ -492,6 +499,8 @@ mod ffi {
         pub fn hb_face_count(blob: *mut HbBlob) -> c_uint;
         pub fn hb_face_create(blob: *mut HbBlob, index: c_uint) -> *mut HbFace;
         pub fn hb_face_destroy(face: *mut HbFace);
+        #[cfg(feature = "core-text")]
+        pub fn hb_face_set_index(face: *mut HbFace, index: c_uint);
         pub fn hb_face_make_immutable(face: *mut HbFace);
         pub fn hb_face_get_index(face: *const HbFace) -> c_uint;
         pub fn hb_face_get_upem(face: *const HbFace) -> c_uint;
@@ -506,6 +515,11 @@ mod ffi {
             table_tags: *mut u32,
         ) -> c_uint;
 
+        #[cfg(feature = "core-text")]
+        pub fn hb_ot_color_has_png(face: *mut HbFace) -> c_int;
+        pub fn hb_ot_color_palette_get_count(face: *mut HbFace) -> c_uint;
+        pub fn hb_ot_color_palette_get_flags(face: *mut HbFace, palette_index: c_uint) -> u32;
+
         pub fn hb_font_create(face: *mut HbFace) -> *mut HbFont;
         pub fn hb_font_destroy(font: *mut HbFont);
         pub fn hb_font_set_var_coords_normalized(font: *mut HbFont, coords: *const c_int, coords_length: c_uint);
@@ -516,8 +530,11 @@ mod ffi {
         pub fn hb_font_set_synthetic_slant(font: *mut HbFont, slant: f32);
         pub fn hb_font_get_face(font: *mut HbFont) -> *mut HbFace;
         pub fn hb_font_get_scale(font: *mut HbFont, x_scale: *mut c_int, y_scale: *mut c_int);
+        pub fn hb_font_get_variation_glyph(font: *mut HbFont, code_point: u32, selector: u32, glyph: *mut u32)
+        -> c_int;
         pub fn hb_font_get_nominal_glyph(font: *mut HbFont, code_point: u32, glyph: *mut u32) -> c_int;
         pub fn hb_font_get_glyph_h_advance(font: *mut HbFont, glyph: u32) -> i32;
+        pub fn hb_font_get_glyph_v_advance(font: *mut HbFont, glyph: u32) -> i32;
         pub fn hb_font_get_glyph_extents(font: *mut HbFont, glyph: u32, extents: *mut HbGlyphExtents) -> c_int;
         pub fn hb_font_draw_glyph(font: *mut HbFont, glyph: u32, draw_funcs: *mut HbDrawFuncs, draw_data: *mut c_void);
 

@@ -8,7 +8,7 @@
 //! fixed at compile time. Only the stack lengths change at run time.
 
 use super::{PARTITIONS, Shared, classes, os};
-use classes::{COUNT, SHARDS};
+use classes::{BIN_SHARDS, COUNT, RUN_SHARDS, SHARDS};
 use core::hint::select_unpredictable;
 use core::ptr::null_mut;
 
@@ -24,9 +24,10 @@ struct Delayed {
 }
 
 #[repr(C)]
-pub(super) struct Cache {
+pub(crate) struct Cache {
     // The first bin of this thread's shard.
     shard: usize,
+    run_shard: usize,
     shuffle: Shuffle,
     next: [u8; PARTITIONS],
     delayed: [[Delayed; DELAY]; PARTITIONS],
@@ -42,7 +43,7 @@ const LENGTH: usize = size_of::<Cache>() + SLOTS * size_of::<*mut u8>();
 
 impl Cache {
     // Returns null if the system is out of memory. A new cache is empty.
-    pub fn create() -> *mut Self {
+    pub(super) fn create() -> *mut Self {
         let base = os::reserve(LENGTH);
         if base.is_null() {
             return null_mut();
@@ -61,7 +62,7 @@ impl Cache {
     }
 
     // SAFETY: cache came from create(), and its owner is done with it.
-    pub unsafe fn destroy(cache: *mut Self) {
+    pub(super) unsafe fn destroy(cache: *mut Self) {
         // SAFETY: The caller keeps the contract.
         unsafe { os::unmap(cache.cast(), LENGTH) };
     }
@@ -92,7 +93,7 @@ impl Cache {
     }
 
     // The first cache, normally the main thread's, has a shard to itself.
-    pub const fn nth_shard(n: usize) -> usize {
+    pub(super) const fn nth_shard(n: usize) -> usize {
         match SHARDS - 1 {
             0 => 0,
             _ if n == 0 => 0,
@@ -100,27 +101,25 @@ impl Cache {
         }
     }
 
-    pub fn set_shard(&mut self, shard: usize) {
-        self.shard = shard * COUNT;
+    pub(super) fn set_shard(&mut self, shard: usize) {
+        self.shard = shard % BIN_SHARDS * COUNT;
+        self.run_shard = shard % RUN_SHARDS;
     }
 
     #[inline]
-    pub fn shard(&self) -> usize {
-        self.shard / COUNT
+    pub(super) fn run_shard(&self) -> usize {
+        self.run_shard
     }
 
-    #[inline]
-    pub fn take(&mut self, state: &Shared, i: usize) -> *mut u8 {
-        if self.lengths[i] == 0 {
-            return self.refill(state, i);
-        }
-        self.lengths[i] -= 1;
+    #[inline(always)]
+    pub(super) fn take(&mut self, i: usize) -> Option<*mut u8> {
+        let length = self.lengths[i].checked_sub(1)?;
+        self.lengths[i] = length;
         // SAFETY: The stack is in use, and this is its last entry.
-        unsafe { *self.slots.add(OFFSETS[i] as usize + self.lengths[i] as usize) }
+        Some(unsafe { *self.slots.add(OFFSETS[i] as usize + length as usize) })
     }
 
-    #[inline(never)]
-    fn refill(&mut self, state: &Shared, i: usize) -> *mut u8 {
+    pub(super) fn refill(&mut self, state: &Shared, i: usize) -> *mut u8 {
         if !self.open(i) {
             return state.take_one(self.shard + i);
         }
@@ -141,9 +140,9 @@ impl Cache {
 
     // The stacks hold slots by class. A slot can belong to any shard's bin.
     #[inline]
-    pub fn put(&mut self, state: &Shared, p: *mut u8, bin: usize) {
+    pub(super) fn put(&mut self, state: &Shared, p: *mut u8, bin: usize) {
         // A queued slot stays assigned in the central bitmap but has no live mark.
-        let domain = bin % COUNT / classes::CLASSES;
+        let domain = classes::index_in_shard(bin) / classes::CLASSES;
         debug_assert_eq!(domain, (p.addr() - state.data.addr()) / state.layout.slab_stride);
         let next = &mut self.next[domain];
         let index = *next as usize % DELAY;
@@ -152,31 +151,42 @@ impl Cache {
         if oldest.p.is_null() {
             return;
         }
-        let i = oldest.bin % COUNT;
-        if self.lengths[i] == self.limits[i] && !self.make_room(state, i) {
-            return state.put_one(oldest.bin, oldest.p);
+        let i = classes::index_in_shard(oldest.bin);
+        if self.lengths[i] == self.limits[i] {
+            return self.make_room_and_push(state, i, oldest);
         }
         // SAFETY: The stack is open and has room for another entry.
-        unsafe { *self.slots.add(OFFSETS[i] as usize + self.lengths[i] as usize) = oldest.p };
+        unsafe { self.push(i, oldest.p) };
+    }
+
+    // SAFETY: The stack must be open and have room for another entry.
+    #[inline(always)]
+    unsafe fn push(&mut self, i: usize, p: *mut u8) {
+        // SAFETY: The caller keeps the contract.
+        unsafe { *self.slots.add(OFFSETS[i] as usize + self.lengths[i] as usize) = p };
         self.lengths[i] += 1;
     }
 
     // The stack is full or was never used.
     #[inline(never)]
-    fn make_room(&mut self, state: &Shared, i: usize) -> bool {
-        if self.limits[i] == 0 {
-            return self.open(i);
+    fn make_room_and_push(&mut self, state: &Shared, i: usize, slot: Delayed) {
+        if self.limits[i] != 0 {
+            self.drain(state, i);
+        } else if !self.open(i) {
+            return state.put_one(slot.bin, slot.p);
         }
-        self.drain(state, i);
-        true
+        // SAFETY: The stack is open and is now not full.
+        unsafe { self.push(i, slot.p) };
     }
 
-    // A full stack returns its older half. Keeping the rest means a thread
-    // that alternates between freeing and allocating does not go straight
-    // back to the bin lock for a refill.
+    // A full stack returns about half of its slots. Keeping the rest means a
+    // thread that alternates between freeing and allocating does not go
+    // straight back to the bin lock for a refill. Return those at the higher
+    // addresses, where the bins want slabs to empty.
     fn drain(&mut self, state: &Shared, i: usize) {
         let length = self.lengths[i] as usize;
-        let count = length.div_ceil(2);
+        // SAFETY: This thread owns the stack and holds no reference to it.
+        let count = move_higher_half_to_front(unsafe { &mut (&mut *self.stack(i))[..length] });
         self.release(state, i, count);
         // SAFETY: This thread owns the stack and holds no reference to it.
         unsafe { &mut *self.stack(i) }.copy_within(count..length, 0);
@@ -193,6 +203,10 @@ impl Cache {
         let own_bin = self.shard + i;
         // SAFETY: As above. Nothing below accesses the stack another way.
         let items = &mut unsafe { &mut *self.stack(i) }[..count];
+        if BIN_SHARDS == 1 {
+            state.bin(own_bin, |bin, r| bin.put(r, items));
+            return;
+        }
         let mut own = 0;
         for k in 0..count {
             if state.tag(items[k]).index == own_bin {
@@ -218,7 +232,7 @@ impl Cache {
         }
     }
 
-    pub fn flush(&mut self, state: &Shared) {
+    pub(super) fn flush(&mut self, state: &Shared) {
         for saved in self.delayed.as_flattened_mut() {
             if !saved.p.is_null() {
                 state.put_one(saved.bin, saved.p);
@@ -232,7 +246,7 @@ impl Cache {
         }
     }
 
-    pub fn did_fork(&mut self, state: &Shared) {
+    pub(super) fn did_fork(&mut self, state: &Shared) {
         self.flush(state);
         self.shuffle.clear();
     }
@@ -257,6 +271,55 @@ const OFFSETS: [u16; classes::COUNT + 1] = {
 };
 const SLOTS: usize = OFFSETS[classes::COUNT] as usize;
 
+// Split around the mean of a few entries, which costs less than finding the
+// median. Returns the length of the higher part, which is at least a quarter
+// of the slots, so that a thread does not drain its stack again right away.
+fn move_higher_half_to_front(slots: &mut [*mut u8]) -> usize {
+    let length = slots.len();
+    // User space addresses have room to add four.
+    let sample = |k: usize| slots[k * (length - 1) / 3].addr();
+    let pivot = (sample(0) + sample(1) + sample(2) + sample(3)) / 4;
+    let mut count = 0;
+    // Which part a slot is in is hard to predict, so swap without a branch.
+    for k in 0..length {
+        let slot = slots[k];
+        slots.swap(k, count);
+        count += usize::from(slot.addr() >= pivot);
+    }
+    if count < length.div_ceil(4) {
+        // A few far higher addresses pulled the mean up.
+        count = length.div_ceil(2);
+        slots.select_nth_unstable_by(count - 1, |a, b| b.cmp(a));
+    }
+    count
+}
+
+#[test]
+fn draining_returns_higher_addresses() {
+    for length in 2..=128_usize {
+        for step in [0, 1, 37, 1 << 20] {
+            let mut slots: std::vec::Vec<_> = (0..length)
+                .map(|k| core::ptr::without_provenance_mut::<u8>(4096 + k * step % 128 * 64))
+                .collect();
+            if step == 1 << 20 {
+                // One slot far above all others must not make drains tiny.
+                for (k, slot) in slots.iter_mut().enumerate() {
+                    *slot = slot.wrapping_add(k * 64);
+                }
+                slots[length - 1] = slots[length - 1].wrapping_add(1 << 30);
+            }
+            let mut expected = slots.clone();
+            let count = move_higher_half_to_front(&mut slots);
+            assert!(count >= length.div_ceil(4));
+            let (higher, lower) = slots.split_at(count);
+            assert!(lower.iter().all(|low| higher.iter().all(|high| low < high)));
+            expected.sort();
+            slots.sort();
+            assert_eq!(slots, expected);
+        }
+    }
+}
+
 // Draw a uniform permutation of a refill after releasing the bin lock.
 // An empty reservoir, including after fork, fetches fresh OS randomness.
 struct Shuffle {
@@ -279,26 +342,29 @@ impl Shuffle {
         let mask = !(page - 1);
         let mut previous = 0;
         let mut first = 0;
+        // Keep the position out of memory while the loop writes to the batch.
+        let mut left = self.left;
         for i in 0..batch.len() {
             let current = batch[i].addr() & mask;
             first = select_unpredictable(current == previous, first, i);
             previous = current;
-            let j = first + self.pick(i - first + 1);
+            let j = first + self.pick(&mut left, i - first + 1);
             batch.swap(i, j);
         }
+        self.left = left;
     }
 
     // Lemire's method: the high byte of byte * n is uniform once products
     // whose low byte falls in the incomplete group are rejected.
     #[inline(always)]
-    fn pick(&mut self, n: usize) -> usize {
+    fn pick(&mut self, left: &mut usize, n: usize) -> usize {
         loop {
-            if self.left == 0 {
+            if *left == 0 {
                 os::random(&mut self.bytes);
-                self.left = self.bytes.len();
+                *left = self.bytes.len();
             }
-            self.left -= 1;
-            let product = self.bytes[self.left % 256] as usize * n;
+            *left -= 1;
+            let product = self.bytes[*left % 256] as usize * n;
             let low = product & 0xff;
             if low >= n || low >= 256 % n {
                 return product >> 8;

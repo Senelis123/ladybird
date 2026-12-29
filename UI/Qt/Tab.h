@@ -25,6 +25,8 @@
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
+#include <UI/Qt/NotificationBar.h>
+#include <UI/Qt/PageDialogs.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
 
@@ -47,8 +49,6 @@ class BookmarkPopover;
 class BrowserWindow;
 enum class ChromeIcon;
 class MessagePopover;
-class NotificationBar;
-class PageDialogs;
 class PagePrompts;
 
 class HyperlinkLabel final : public QLabel {
@@ -73,9 +73,16 @@ struct DeferredTab {
     // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
     Optional<WebView::SessionHistorySnapshot> history;
     Optional<u64> discarded_tab_state_id;
+    bool allow_scripts_to_close { false };
     // A tab that the user just opened has no history yet, so it goes to its URL, or starts the navigation that opened
     // it, instead.
     Variant<Empty, URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load;
+    RefPtr<SavedSessionValues> extension_values {};
+};
+
+struct InitialTabState {
+    RefPtr<SavedSessionValues> extension_values {};
+    Optional<Hub::TabToDuplicate> duplicate {};
 };
 
 class Popover;
@@ -88,7 +95,7 @@ class Tab final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    Tab(BrowserWindow* window, Optional<u64> hub_view_id = {});
+    Tab(BrowserWindow* window, Optional<u64> hub_view_id = {}, InitialTabState = {});
     Tab(BrowserWindow* window, DeferredTab);
     virtual ~Tab() override;
 
@@ -104,11 +111,16 @@ public:
     }
 
     bool is_loaded() const { return m_view != nullptr; }
+    RefPtr<SavedSessionValues> deferred_extension_values() const { return m_deferred_tab.has_value() ? m_deferred_tab->extension_values : m_extension_values_for_retry; }
     bool is_pointer_over_link() const { return !m_hover_text.isEmpty(); }
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
     void ensure_loaded();
 
     URL::URL url() const;
+    bool is_new_tab_page() const;
+
+    // The Hub keeps a discarded tab's state under the ID of its last view.
+    Optional<u64> last_view_id() const { return is_loaded() ? Optional<u64> { view().view_id() } : m_deferred_tab->discarded_tab_state_id; }
 
     Optional<SessionTabId> session_tab_id() const;
     void set_session_tab_id(SessionTabId);
@@ -120,7 +132,6 @@ public:
     void did_get_real_size() { m_has_had_real_size = true; }
 
     void navigate(URL::URL const&);
-    void load_html(StringView);
 
     void open_file();
 
@@ -128,8 +139,21 @@ public:
     void find_previous();
     void find_next();
 
-    void request_close();
+    enum class CloseDecision {
+        Approved,
+        Refused,
+        Interrupted,
+    };
+    // With a callback, the caller receives the close decision and removes the tab on approval.
+    void request_close(Function<void(Tab&, CloseDecision)> on_decision = {});
+    void clear_close_decision_callback()
+    {
+        ++m_close_generation;
+        m_on_close_decision = {};
+    }
+    bool has_pending_close_request() const;
     void request_window_close_preflight(Function<void(bool)> on_complete);
+    bool is_window_close_preflight_current() const;
     void cancel_window_close_preflight();
     Function<void()> prepare_for_window_close();
 
@@ -163,11 +187,16 @@ public:
     bool is_in_report_review() const { return m_report_review_navigation_listener.has_value(); }
     // Whether the UI lets the tab be discarded, as a tab that reviews a report would lose the report, which only its page
     // holds, and one with an unfinished edit of its address would lose the edit.
-    bool may_be_discarded() const { return is_loaded() && !m_is_pinned && !is_in_report_review() && !location_edit_with_parked_editing() && m_session_tab_id.has_value(); }
+    bool may_be_discarded() const
+    {
+        return is_loaded() && !m_is_pinned && !has_pending_close_request() && !m_page_dialogs->is_asking_user_to_leave()
+            && !is_in_report_review() && !location_edit_with_parked_editing() && m_session_tab_id.has_value();
+    }
     // Another tab stands in for one that was discarded, and takes its place wherever this tab refers to it.
     void did_replace_tab(Tab const& old_tab, Tab& new_tab);
 
     bool is_pinned() const { return m_is_pinned; }
+    bool can_be_pinned() const;
     // BrowserWindow pins and unpins tabs, since it keeps each window's pinned tabs at the start of its strip.
     void set_pinned(bool);
 
@@ -202,12 +231,15 @@ signals:
 private:
     void create_tab_shell();
     void create_tab_context_menu();
-    void initialize(Optional<u64> hub_view_id);
+    void initialize(Optional<u64> hub_view_id, InitialTabState);
     FindInPageWidget& ensure_find_in_page();
 
-    void dismiss_host_suggestion();
+    void did_start_user_navigation();
+    void dismiss_location_bar_notification();
+    void show_location_bar_notification(QString const&, Vector<NotificationBar::Button>, Function<void()> on_link = {});
     void show_host_suggestion(URL::URL const&);
-    void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind);
+    void show_location_bar_error(QString const&);
+    void location_edit_return_pressed(String input, WebView::OmniboxDestination);
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void hideEvent(QHideEvent*) override;
     virtual void showEvent(QShowEvent*) override;
@@ -230,6 +262,8 @@ private:
     void position_private_session_popover();
     QWidget& site_settings_anchor() const;
     void hide_hover_label();
+    // The user sees the address of the page while answering what the browser asks for it.
+    void leave_fullscreen_to_ask_user();
     bool hover_text_belongs_on_right(QPoint pointer) const;
     QImage render_hover_text(QString const&) const;
     void set_loading(bool);
@@ -255,7 +289,7 @@ private:
     };
     Optional<SingleWordSearch> m_single_word_search;
     WebView::SingleWordHostLookup m_host_lookup;
-    NotificationBar* m_host_suggestion { nullptr };
+    NotificationBar* m_location_bar_notification { nullptr };
     FindInPageWidget* m_find_in_page { nullptr };
     Optional<WakeLock::DisplaySleepInhibitor> m_screen_display_sleep_inhibitor;
     BrowserWindow* m_window { nullptr };
@@ -291,11 +325,14 @@ private:
     PageDialogs* m_page_dialogs { nullptr };
     OwnPtr<PagePrompts> m_page_prompts;
 
+    Function<void(Tab&, CloseDecision)> m_on_close_decision;
+    u64 m_close_generation { 0 };
     bool m_window_is_closing { false };
     bool m_is_pinned { false };
 
     Optional<SessionTabId> m_session_tab_id;
     Optional<DeferredTab> m_deferred_tab;
+    RefPtr<SavedSessionValues> m_extension_values_for_retry;
 };
 
 }

@@ -321,6 +321,7 @@ static CanUnloadState can_unload_state(WebView::ProcessTabSnapshot const& tab)
         Description { DiscardBlockers::NotRestorable, QT_TRANSLATE_NOOP("QObject", "Its window doesn't keep its history") },
         Description { DiscardBlockers::Visible, QT_TRANSLATE_NOOP("QObject", "It's visible") },
         Description { DiscardBlockers::Pinned, QT_TRANSLATE_NOOP("QObject", "It's pinned") },
+        Description { DiscardBlockers::KeptByExtension, QT_TRANSLATE_NOOP("QObject", "An extension asked to keep it loaded") },
         Description { DiscardBlockers::CurrentTabOfWindow, QT_TRANSLATE_NOOP("QObject", "It's the current tab of its window") },
         Description { DiscardBlockers::Loading, QT_TRANSLATE_NOOP("QObject", "It's loading") },
         Description { DiscardBlockers::Crashed, QT_TRANSLATE_NOOP("QObject", "It crashed") },
@@ -636,32 +637,12 @@ QLabel#LadybirdTaskManagerTitle {{
     color: {3};
     font-weight: 600;
 }}
-QLineEdit#LadybirdTaskManagerFilter {{
-    color: {3};
-    background: {4};
-    border: none;
-    border-radius: 7px;
-    padding: 0 8px;
-}}
 QWidget#LadybirdTaskManagerFooter {{
     background: {0};
     border-top: 1px solid {2};
 }}
 QLabel#LadybirdTaskManagerSummary {{
-    color: {5};
-}}
-QPushButton#LadybirdTaskManagerEndButton {{
-    color: {3};
-    background: {4};
-    border: none;
-    border-radius: 7px;
-    padding: 0 14px;
-}}
-QPushButton#LadybirdTaskManagerEndButton:pressed {{
-    background: {6};
-}}
-QPushButton#LadybirdTaskManagerEndButton:disabled {{
-    color: {5};
+    color: {4};
 }}
 QTreeWidget {{
     background: {0};
@@ -673,8 +654,9 @@ QTreeWidget::item {{
     padding: 0px 4px;
 }}
 )",
-                               color(panel.page), color(Theme::chrome().toolbar), color(panel.separator), color(panel.text), color(panel.control),
-                               color(panel.muted), color(panel.pressed))
+                               color(panel.page), color(Theme::chrome().toolbar), color(panel.separator), color(panel.text), color(panel.muted))
+        + ChromeStyle::panel_button_style_sheet("QPushButton#LadybirdTaskManagerEndButton")
+        + ChromeStyle::panel_field_style_sheet("QLineEdit#LadybirdTaskManagerFilter")
         + ChromeStyle::panel_text_selection_style_sheet({ "QLineEdit#LadybirdTaskManagerFilter" }, panel.text));
 
     // NB: The tree draws the selected row's fill itself, so the style's highlight under the branch area is left clear.
@@ -1124,22 +1106,31 @@ void ProcessManagerWindow::end_selection()
         return;
 
     // Ending a site ends the processes that show it.
-    Vector<QTreeWidgetItem*> items;
+    struct Process {
+        pid_t pid { 0 };
+        u64 child_id { 0 };
+    };
+    Vector<Process> processes;
+    auto append_process = [&](QTreeWidgetItem const* item) {
+        processes.append({ static_cast<pid_t>(item->data(PID, Qt::UserRole).toLongLong()), item->data(PID, ChildIDRole).toULongLong() });
+    };
     auto* selected = m_processes->currentItem();
     if (row_kind(selected) == RowKind::Site) {
         for (int i = 0; i < selected->childCount(); ++i) {
             if (row_kind(selected->child(i)) == RowKind::Process)
-                items.append(selected->child(i));
+                append_process(selected->child(i));
         }
     } else {
-        items.append(selected);
+        append_process(selected);
     }
 
-    for (auto* item : items) {
-        auto pid = static_cast<pid_t>(item->data(PID, Qt::UserRole).toLongLong());
-        auto child_id = item->data(PID, ChildIDRole).toULongLong();
-        if (!m_source.end_process(child_id))
-            QMessageBox::warning(this, tr("Unable to end process"), qformatted("Could not end process {}", pid));
+    // NB: The message runs an event loop of its own, in which refresh() replaces every item.
+    for (auto const& [pid, child_id] : processes) {
+        if (!m_source.end_process(child_id)) {
+            QMessageBox dialog(QMessageBox::Warning, tr("Unable to end process"), qformatted("Could not end process {}", pid), QMessageBox::Ok, this);
+            dialog.setStyleSheet(ChromeStyle::panel_button_style_sheet("QPushButton", ":default"));
+            dialog.exec();
+        }
     }
     m_processes->clearSelection();
     refresh();

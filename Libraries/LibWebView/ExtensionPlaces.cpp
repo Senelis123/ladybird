@@ -9,14 +9,16 @@
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/NeverDestroyed.h>
-#include <AK/NonnullRefPtr.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BookmarkStore.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/FaviconStore.h>
 #include <LibWebView/HistoryStore.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentPage.h>
 
 namespace WebView::ExtensionPlaces {
@@ -24,48 +26,24 @@ namespace WebView::ExtensionPlaces {
 // The most calls of an extension that wait for the UI at once. Others reject until the UI answers some.
 static constexpr size_t max_pending_requests_per_extension = 64;
 
-struct PendingRequest {
-    enum class Kind : u8 {
-        HistorySearch,
-        Bookmarks,
-        ClosedTabs,
-        RestoreClosedTab,
-    };
-    Kind kind { Kind::HistorySearch };
-    NonnullRefPtr<WebContentPage> page;
-    Web::HTML::CrossProcessId document_id;
-    u64 request_id { 0 };
+static NeverDestroyed<HashMap<String, size_t>> s_pending_counts;
+static NeverDestroyed<UI> s_ui;
+
+void set_ui(UI ui)
+{
+    *s_ui = move(ui);
+}
+
+struct Request {
+    ExtensionAPIReply reply;
     String extension_id;
-    // For history.search() and sessions.getRecentlyClosed(), the most entries that it answers with.
-    u64 max_results { 0 };
-    // For a function of the bookmarks API, its name and arguments.
-    String bookmarks_function;
-    String arguments_json;
+
+    void did_receive_reply() const
+    {
+        if (--s_pending_counts->find(extension_id)->value == 0)
+            s_pending_counts->remove(extension_id);
+    }
 };
-
-static HashMap<u64, PendingRequest>& pending_requests()
-{
-    static NeverDestroyed<HashMap<u64, PendingRequest>> requests;
-    return *requests;
-}
-
-static Function<void(ExtensionHistorySearch const&)>& ui_history_search_handler()
-{
-    static NeverDestroyed<Function<void(ExtensionHistorySearch const&)>> handler;
-    return *handler;
-}
-
-static Function<void(u64)>& ui_bookmarks_handler()
-{
-    static NeverDestroyed<Function<void(u64)>> handler;
-    return *handler;
-}
-
-static Function<void(u64, bool, Optional<u64>)>& ui_sessions_handler()
-{
-    static NeverDestroyed<Function<void(u64, bool, Optional<u64>)>> handler;
-    return *handler;
-}
 
 static bool is_test_mode()
 {
@@ -82,12 +60,38 @@ static HistoryStore& history_store_for_testing()
     return **store;
 }
 
-// The bookmarks of the tests, as the JSON of their items. A normal browser never has them.
-static String& bookmarks_for_testing()
+// Each test extension has its own bookmark tree so parallel tests can edit it independently.
+struct TestBookmarks {
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit TestBookmarks(JsonArray const& items)
+        : store(BookmarkStore::create_transient(items, *favicons))
+        , observer(store)
+    {
+    }
+
+    NonnullOwnPtr<FaviconStore> favicons { FaviconStore::create() };
+    BookmarkStore store;
+    struct Observer final : BookmarkStoreObserver {
+        using BookmarkStoreObserver::BookmarkStoreObserver;
+        virtual void bookmark_changed(BookmarkChange const& change) override
+        {
+            ExtensionPlaces::bookmark_changed(bookmark_change_json(change));
+        }
+    } observer;
+};
+
+static NeverDestroyed<HashMap<u64, NonnullOwnPtr<TestBookmarks>>> s_test_bookmarks;
+
+static BookmarkStore& bookmarks_for_testing(Extension const& extension)
 {
     VERIFY(is_test_mode());
-    static NeverDestroyed<String> items_json { "[]"_string };
-    return *items_json;
+    return s_test_bookmarks->ensure(extension.load_serial(), [] { return make<TestBookmarks>(JsonArray {}); })->store;
+}
+
+void extension_did_unload(Extension const& extension)
+{
+    s_test_bookmarks->remove(extension.load_serial());
 }
 
 // The closed tabs of the tests, most recently closed first, as the UI tells of them, for each extension, so that copies
@@ -105,13 +109,6 @@ static Vector<ClosedTabForTesting>& closed_tabs_for_testing(String const& extens
     return closed_tabs->ensure(extension_id);
 }
 
-static void respond(PendingRequest const& request, Optional<String> error, Optional<String> json)
-{
-    if (!request.page->is_open())
-        return;
-    request.page->async_deliver_extension_api_response(request.document_id, {}, request.request_id, move(error), move(json));
-}
-
 static JsonObject page_json(ExtensionHistoryPage const& page)
 {
     JsonObject object;
@@ -119,100 +116,146 @@ static JsonObject page_json(ExtensionHistoryPage const& page)
     if (page.title.has_value())
         object.set("title"sv, *page.title);
     object.set("visitCount"sv, page.visit_count);
-    object.set("lastVisitTime"sv, page.last_visit_time.milliseconds_since_epoch());
+    object.set("typedCount"sv, page.typed_count);
+    object.set("lastVisitTime"sv, page.last_visit_time_in_milliseconds);
     return object;
 }
 
-static ExtensionHistoryPage page_of(HistoryEntry const& entry)
+ExtensionHistoryPage history_page(HistoryEntry const& entry)
 {
-    return { .url = entry.url, .title = entry.title, .visit_count = entry.visit_count, .last_visit_time = entry.last_visited_time };
+    return {
+        .url = entry.url,
+        .title = entry.title,
+        .visit_count = entry.visit_count,
+        .typed_count = entry.direct_visit_count,
+        .last_visit_time_in_milliseconds = entry.last_visited_time.milliseconds_since_epoch(),
+    };
 }
 
-static void search_history(ExtensionHistorySearch const& search)
+static bool add_visit_for_testing(ExtensionHistoryVisit const& visit)
 {
-    if (ui_history_search_handler()) {
-        ui_history_search_handler()(search);
-        return;
-    }
-    // NB: Without a UI, only tests have a history.
-    if (!is_test_mode()) {
-        auto request = pending_requests().take(search.id);
-        if (request.has_value())
-            respond(*request, "The history is not available"_string, {});
-        return;
-    }
-    auto entries = history_store_for_testing().list_entries(search.text, 0, search.max_results, { .visited_since = search.visited_since, .visited_until = search.visited_until, .with_favicons = false, .match_each_word = true });
+    auto recorded = history_store_for_testing().record_visit(visit.url, visit.title, UnixDateTime::from_milliseconds_since_epoch(visit.time_in_milliseconds), visit.transition);
+    if (!recorded.entry.has_value())
+        return false;
+    history_page_visited(history_page(*recorded.entry), recorded.title_changed);
+    return true;
+}
+
+static bool remove_history_entry_for_testing(URL::URL const& url)
+{
+    auto result = history_store_for_testing().remove_entry_for_url(url);
+    if (result == HistoryStore::Removal::Removed)
+        history_pages_removed(false, { url.serialize(URL::ExcludeFragment::Yes) });
+    return result != HistoryStore::Removal::Failed;
+}
+
+static Vector<ExtensionHistoryPage> search_history_for_testing(ExtensionHistorySearch const& search)
+{
+    auto entries = history_store_for_testing().list_entries(search.text, 0, search.max_results, { .visited_since = UnixDateTime::from_milliseconds_since_epoch(search.visited_since_in_milliseconds), .visited_until = UnixDateTime::from_milliseconds_since_epoch(search.visited_until_in_milliseconds), .with_favicons = false, .match_each_word = true });
     Vector<ExtensionHistoryPage> pages;
     for (auto const& entry : entries)
-        pages.append(page_of(entry));
-    history_search_done(search.id, pages);
+        pages.append(history_page(entry));
+    return pages;
 }
 
-static void read_bookmarks(u64 id)
+static String read_closed_tabs_for_testing(String const& extension_id)
 {
-    if (ui_bookmarks_handler()) {
-        ui_bookmarks_handler()(id);
-        return;
-    }
-    // NB: Without a UI, only tests have bookmarks.
-    if (!is_test_mode()) {
-        auto request = pending_requests().take(id);
-        if (request.has_value())
-            respond(*request, "The bookmarks are not available"_string, {});
-        return;
-    }
-    bookmarks_read(id, bookmarks_for_testing());
-}
-
-static void ask_ui_for_sessions(u64 id, bool restore, Optional<u64> closed_tab_id)
-{
-    if (ui_sessions_handler()) {
-        ui_sessions_handler()(id, restore, closed_tab_id);
-        return;
-    }
-    // NB: Without a UI, only tests have closed tabs, and nothing reopens them.
-    if (!is_test_mode() || restore) {
-        if (auto request = pending_requests().take(id); request.has_value())
-            respond(*request, "The closed tabs are not available"_string, {});
-        return;
-    }
     JsonArray array;
-    auto request = pending_requests().get(id);
-    if (!request.has_value())
-        return;
-    for (auto const& closed_tab : closed_tabs_for_testing(request->extension_id)) {
+    for (auto const& closed_tab : closed_tabs_for_testing(extension_id)) {
         JsonObject object;
         object.set("id"sv, closed_tab.id);
         object.set("url"sv, closed_tab.url);
         object.set("closedAt"sv, closed_tab.closed_at);
         array.must_append(move(object));
     }
-    closed_tabs_read(id, array.serialized());
+    return array.serialized();
 }
 
-void handle_request(WebContentPage& page, Extension const& extension, Web::HTML::CrossProcessId document_id, u64 request_id, StringView namespace_name, StringView function_name, StringView arguments_json)
+static void respond(Request const& request, ExtensionAPIAnswer const& answer)
 {
-    auto reject = [&](String error) {
-        page.async_deliver_extension_api_response(document_id, {}, request_id, move(error), {});
-    };
-    size_t pending_count = 0;
-    for (auto const& [id, pending] : pending_requests()) {
-        if (pending.extension_id == extension.id())
-            ++pending_count;
+    if (answer.kind == ExtensionAPIAnswer::Kind::Result)
+        request.reply({}, answer.value);
+    else
+        request.reply(answer.value, {});
+}
+
+static void closed_tab_restored(Request request, Optional<String> const& error, u64 tab_id)
+{
+    request.did_receive_reply();
+    if (error.has_value()) {
+        request.reply(*error, {});
+        return;
     }
-    if (pending_count >= max_pending_requests_per_extension) {
+    // NB: The UI tells the Hub where the tab is after it answers, so the Session waits for that, and then shows the tab
+    //     as tabs.get() does. As in other browsers, the tab was restored even if it is gone by then.
+    ExtensionTabs::when_tab_placed(tab_id, [request = move(request)](ViewImplementation const* tab) {
+        auto last_modified = UnixDateTime::now().milliseconds_since_epoch();
+        auto extension = Application::extension_registry().find_by_id(request.extension_id);
+        Optional<String> tab_json;
+        if (extension && tab)
+            tab_json = ExtensionTabs::tab_json(*extension, *tab);
+        if (tab_json.has_value())
+            request.reply({}, MUST(String::formatted("{{\"lastModified\":{},\"tab\":{}}}", last_modified, *tab_json)));
+        else
+            request.reply({}, MUST(String::formatted("{{\"lastModified\":{}}}", last_modified)));
+    });
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/history/deleteUrl
+static ErrorOr<URL::URL, String> history_url_to_remove(Extension const& extension, StringView arguments_json)
+{
+    if (!extension.has_api_permission("history"sv))
+        return "The extension does not have the history permission"_string;
+    auto arguments = JsonValue::from_string(arguments_json);
+    if (arguments.is_error() || !arguments.value().is_array())
+        return "Invalid arguments"_string;
+    auto const& array = arguments.value().as_array();
+    if (array.size() != 1 || !array[0].is_string())
+        return "Expected a URL"_string;
+    auto url = URL::Parser::basic_parse(array[0].as_string());
+    if (!url.has_value())
+        return "Invalid URL"_string;
+    // Use the same key as the store when checking whether the page is bookmarked.
+    url->set_fragment({});
+    return url.release_value();
+}
+
+void handle_request(Extension const& extension, ExtensionAPIReply reply, StringView namespace_name, StringView function_name, StringView arguments_json)
+{
+    auto reject = [&](String const& error) {
+        reply(error, {});
+    };
+    if (s_pending_counts->get(extension.id()).value_or(0) >= max_pending_requests_per_extension) {
         reject(MUST(String::formatted("Too many calls of the {} API wait for their answer", namespace_name)));
         return;
     }
-    static u64 s_next_id = 1;
-    auto id = s_next_id++;
+    auto begin = [&] {
+        ++s_pending_counts->ensure(extension.id());
+        return Request { move(reply), extension.id() };
+    };
     if (namespace_name == "bookmarks"sv) {
-        if (auto error = extension.bookmarks_check(function_name, arguments_json); error.has_value()) {
-            reject(error.release_value());
-            return;
-        }
-        pending_requests().set(id, { PendingRequest::Kind::Bookmarks, page, document_id, request_id, extension.id(), 0, MUST(String::from_utf8(function_name)), MUST(String::from_utf8(arguments_json)) });
-        read_bookmarks(id);
+        auto edit = extension.bookmarks_request(function_name, arguments_json);
+        if (edit.is_error())
+            return reject(edit.release_error());
+        auto done = [request = begin(), function = MUST(String::from_utf8(function_name)), arguments = MUST(String::from_utf8(arguments_json))](IPC::ReplyOr<String> items) {
+            request.did_receive_reply();
+            if (items.is_error())
+                return request.reply("The bookmarks are not available"_string, {});
+            respond(request, Extension::bookmarks_result(function, arguments, items.value()));
+        };
+        if (edit.value().has_value()) {
+            if (s_ui->edit_bookmarks)
+                s_ui->edit_bookmarks(*edit.value(), move(done));
+            else if (is_test_mode())
+                done(edit_bookmarks(bookmarks_for_testing(extension), *edit.value()));
+            else
+                done(IPC::ReplyError::PeerDisconnected);
+        } else if (s_ui->read_bookmarks)
+            s_ui->read_bookmarks(move(done));
+        else if (is_test_mode())
+            done(bookmarks_for_testing(extension).serialize_items().serialized());
+        else
+            done(IPC::ReplyError::PeerDisconnected);
         return;
     }
     if (namespace_name == "sessions"sv) {
@@ -222,9 +265,63 @@ void handle_request(WebContentPage& page, Extension const& extension, Web::HTML:
             return;
         }
         auto const& value = sessions_request.value();
-        auto kind = value.restore ? PendingRequest::Kind::RestoreClosedTab : PendingRequest::Kind::ClosedTabs;
-        pending_requests().set(id, { kind, page, document_id, request_id, extension.id(), value.max_results, {}, {} });
-        ask_ui_for_sessions(id, value.restore, value.closed_tab_id);
+        if (value.restore) {
+            if (!s_ui->restore_closed_tab)
+                return reject("The closed tabs are not available"_string);
+            s_ui->restore_closed_tab(value.closed_tab_id, [request = begin()](auto error, u64 tab_id) mutable {
+                closed_tab_restored(move(request), error, tab_id);
+            });
+            return;
+        }
+        auto done = [request = begin(), max_results = value.max_results](IPC::ReplyOr<String> tabs) {
+            request.did_receive_reply();
+            if (tabs.is_error())
+                return request.reply("The closed tabs are not available"_string, {});
+            auto extension = Application::extension_registry().find_by_id(request.extension_id);
+            if (!extension)
+                return request.reply("The extension is not loaded"_string, {});
+            respond(request, extension->sessions_recently_closed_result(tabs.value(), max_results));
+        };
+        if (s_ui->read_closed_tabs)
+            s_ui->read_closed_tabs(move(done));
+        else if (is_test_mode())
+            done(read_closed_tabs_for_testing(extension.id()));
+        else
+            done(IPC::ReplyError::PeerDisconnected);
+        return;
+    }
+    auto begin_history_change = [&] {
+        return [request = begin()](IPC::ReplyOr<bool> success) {
+            request.did_receive_reply();
+            if (success.is_error() || !success.value())
+                return request.reply("Could not change history"_string, {});
+            request.reply({}, "null"_string);
+        };
+    };
+    if (namespace_name == "history"sv && function_name == "deleteUrl"sv) {
+        auto url = history_url_to_remove(extension, arguments_json);
+        if (url.is_error())
+            return reject(url.release_error());
+        auto done = begin_history_change();
+        if (s_ui->remove_history_entry)
+            s_ui->remove_history_entry(url.value(), move(done));
+        else if (is_test_mode())
+            done(remove_history_entry_for_testing(url.value()));
+        else
+            done(IPC::ReplyError::PeerDisconnected);
+        return;
+    }
+    if (namespace_name == "history"sv && function_name == "addUrl"sv) {
+        auto visit = extension.history_visit(arguments_json);
+        if (visit.is_error())
+            return reject(visit.release_error());
+        auto done = begin_history_change();
+        if (s_ui->add_history_visit)
+            s_ui->add_history_visit(visit.value(), move(done));
+        else if (is_test_mode())
+            done(add_visit_for_testing(visit.value()));
+        else
+            done(IPC::ReplyError::PeerDisconnected);
         return;
     }
     if (namespace_name != "history"sv || function_name != "search"sv) {
@@ -236,92 +333,35 @@ void handle_request(WebContentPage& page, Extension const& extension, Web::HTML:
         reject(search.release_error());
         return;
     }
-    search.value().id = id;
-    pending_requests().set(id, { PendingRequest::Kind::HistorySearch, page, document_id, request_id, extension.id(), search.value().max_results, {}, {} });
-    search_history(search.value());
-}
-
-void set_ui_history_search_handler(Function<void(ExtensionHistorySearch const&)> handler)
-{
-    ui_history_search_handler() = move(handler);
-    if (ui_history_search_handler())
-        return;
-    auto requests = pending_requests();
-    for (auto const& [id, request] : requests) {
-        if (request.kind == PendingRequest::Kind::HistorySearch) {
-            pending_requests().remove(id);
-            respond(request, "The history is not available"_string, {});
-        }
-    }
-}
-
-void set_ui_bookmarks_handler(Function<void(u64)> handler)
-{
-    ui_bookmarks_handler() = move(handler);
-    if (ui_bookmarks_handler())
-        return;
-    auto requests = pending_requests();
-    for (auto const& [id, request] : requests) {
-        if (request.kind == PendingRequest::Kind::Bookmarks) {
-            pending_requests().remove(id);
-            respond(request, "The bookmarks are not available"_string, {});
-        }
-    }
-}
-
-void set_ui_sessions_handler(Function<void(u64, bool, Optional<u64>)> handler)
-{
-    ui_sessions_handler() = move(handler);
-    if (ui_sessions_handler())
-        return;
-    auto requests = pending_requests();
-    for (auto const& [id, request] : requests) {
-        if (request.kind == PendingRequest::Kind::ClosedTabs || request.kind == PendingRequest::Kind::RestoreClosedTab) {
-            pending_requests().remove(id);
-            respond(request, "The closed tabs are not available"_string, {});
-        }
-    }
-}
-
-void closed_tabs_read(u64 request_id, String const& closed_tabs_json)
-{
-    auto request = pending_requests().take(request_id);
-    if (!request.has_value() || request->kind != PendingRequest::Kind::ClosedTabs)
-        return;
-    auto extension = Application::extension_registry().find_by_id(request->extension_id);
-    if (!extension) {
-        respond(*request, "The extension is not loaded"_string, {});
-        return;
-    }
-    auto answer = extension->sessions_recently_closed_result(closed_tabs_json, request->max_results);
-    if (answer.kind == ExtensionAPIAnswer::Kind::Result)
-        respond(*request, {}, move(answer.value));
+    auto done = [request = begin(), max_results = search.value().max_results](IPC::ReplyOr<Vector<ExtensionHistoryPage>> pages) {
+        request.did_receive_reply();
+        if (pages.is_error())
+            return request.reply("The history is not available"_string, {});
+        JsonArray array;
+        for (size_t i = 0; i < pages.value().size() && i < max_results; ++i)
+            array.must_append(page_json(pages.value()[i]));
+        request.reply({}, Extension::history_search_result(array.serialized(), max_results));
+    };
+    if (s_ui->search_history)
+        s_ui->search_history(search.value(), move(done));
+    else if (is_test_mode())
+        done(search_history_for_testing(search.value()));
     else
-        respond(*request, move(answer.value), {});
+        done(IPC::ReplyError::PeerDisconnected);
 }
 
-void closed_tab_restored(u64 request_id, Optional<String> const& error, u64 tab_id)
+void keep_session_values(u64 source, bool is_window)
 {
-    auto request = pending_requests().take(request_id);
-    if (!request.has_value() || request->kind != PendingRequest::Kind::RestoreClosedTab)
-        return;
-    if (error.has_value()) {
-        respond(*request, *error, {});
-        return;
-    }
-    // NB: The UI tells the Hub where the tab is after it answers, so the Session waits for that, and then shows the tab
-    //     as tabs.get() does. As in other browsers, the tab was restored even if it is gone by then.
-    ExtensionTabs::when_tab_placed(tab_id, [request = request.release_value()](ViewImplementation const* tab) {
-        auto last_modified = UnixDateTime::now().milliseconds_since_epoch();
-        auto extension = Application::extension_registry().find_by_id(request.extension_id);
-        Optional<String> tab_json;
-        if (extension && tab)
-            tab_json = ExtensionTabs::tab_json(*extension, *tab);
-        if (tab_json.has_value())
-            respond(request, {}, MUST(String::formatted("{{\"lastModified\":{},\"tab\":{}}}", last_modified, *tab_json)));
-        else
-            respond(request, {}, MUST(String::formatted("{{\"lastModified\":{}}}", last_modified)));
-    });
+    for (auto const& extension : Application::extension_registry().extensions())
+        extension->keep_session_values(source, is_window);
+}
+
+void release_session_values(u64 source, bool is_window, Optional<u64> destination)
+{
+    if (!is_window && destination.has_value() && !ViewImplementation::find_view_by_id(*destination).has_value())
+        destination.clear();
+    for (auto const& extension : Application::extension_registry().extensions())
+        extension->release_session_values(source, is_window, destination);
 }
 
 static void fire_sessions_changed(Extension const& extension)
@@ -337,43 +377,34 @@ void closed_tabs_changed()
     }
 }
 
-void bookmarks_read(u64 request_id, String const& items_json)
-{
-    auto request = pending_requests().take(request_id);
-    if (!request.has_value() || request->kind != PendingRequest::Kind::Bookmarks)
-        return;
-    auto answer = Extension::bookmarks_result(request->bookmarks_function, request->arguments_json, items_json);
-    if (answer.kind == ExtensionAPIAnswer::Kind::Result)
-        respond(*request, {}, move(answer.value));
-    else
-        respond(*request, move(answer.value), {});
-}
-
-void history_search_done(u64 search_id, Vector<ExtensionHistoryPage> const& pages)
-{
-    auto request = pending_requests().take(search_id);
-    if (!request.has_value() || request->kind != PendingRequest::Kind::HistorySearch)
-        return;
-    JsonArray array;
-    for (size_t i = 0; i < pages.size() && i < request->max_results; ++i)
-        array.must_append(page_json(pages[i]));
-    respond(*request, {}, Extension::history_search_result(array.serialized(), static_cast<u32>(request->max_results)));
-}
-
-static void fire_history_event(StringView event_name, String const& arguments)
+static void fire_event(StringView permission, StringView event_name, String const& arguments)
 {
     auto name = MUST(String::from_utf8(event_name));
     for (auto const& extension : Application::extension_registry().extensions()) {
-        if (!extension->is_loaded() || !extension->has_api_permission("history"sv))
+        if (!extension->is_loaded() || !extension->has_api_permission(permission))
             continue;
         WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) { page.async_deliver_extension_event(document_id, {}, 0, name, arguments); }, WebContentPage::IncludeDocumentsToCommit::Yes);
     }
 }
 
-void history_page_visited(ExtensionHistoryPage const& page)
+void bookmark_changed(String const& change_json)
+{
+    Extension::for_each_bookmark_event(change_json, [](StringView name, String const& arguments) {
+        fire_event("bookmarks"sv, name, arguments);
+    });
+}
+
+void history_page_visited(ExtensionHistoryPage const& page, bool title_changed)
 {
     if (auto arguments = Extension::history_visited_event(page_json(page).serialized()); arguments.has_value())
-        fire_history_event("history.onVisited"sv, *arguments);
+        fire_event("history"sv, "history.onVisited"sv, *arguments);
+    if (title_changed && page.title.has_value())
+        history_title_changed(page.url, *page.title);
+}
+
+void history_title_changed(StringView url, StringView title)
+{
+    fire_event("history"sv, "history.onTitleChanged"sv, Extension::history_title_changed_event(url, title));
 }
 
 void history_pages_removed(bool all_history, Vector<String> const& urls)
@@ -381,19 +412,38 @@ void history_pages_removed(bool all_history, Vector<String> const& urls)
     JsonArray array;
     for (auto const& url : urls)
         array.must_append(url);
-    fire_history_event("history.onVisitRemoved"sv, Extension::history_visit_removed_event(all_history, array.serialized()));
+    fire_event("history"sv, "history.onVisitRemoved"sv, Extension::history_visit_removed_event(all_history, array.serialized()));
 }
 
 String play_ui_for_testing(StringView action, StringView json)
 {
-    if (action == "bookmarks-set"sv) {
-        bookmarks_for_testing() = MUST(String::from_utf8(json));
+    if (action == "bookmarks-change"sv) {
+        bookmark_changed(MUST(String::from_utf8(json)));
         return {};
     }
     auto parsed = JsonValue::from_string(json);
     if (parsed.is_error() || !parsed.value().is_object())
         return "Invalid JSON"_string;
     auto const& object = parsed.value().as_object();
+    if (action == "bookmarks-set"sv) {
+        auto extension = Application::extension_registry().find_by_id(object.get_string("extension"sv).value_or({}));
+        auto items = object.get_array("items"sv);
+        if (!extension || !items.has_value())
+            return "Expected an extension and its bookmarks"_string;
+        s_test_bookmarks->set(extension->load_serial(), make<TestBookmarks>(*items));
+        return {};
+    }
+    if (action.is_one_of("sessions-keep-values"sv, "sessions-release-values"sv)) {
+        auto source = object.get_u64("source"sv);
+        if (!source.has_value())
+            return "Invalid source"_string;
+        auto is_window = object.get_bool("window"sv).value_or(false);
+        if (action == "sessions-keep-values"sv)
+            keep_session_values(*source, is_window);
+        else
+            release_session_values(*source, is_window, object.get_u64("destination"sv));
+        return {};
+    }
     auto url = URL::Parser::basic_parse(object.get_string("url"sv).value_or({}));
     if (!url.has_value())
         return "Invalid URL"_string;
@@ -412,18 +462,20 @@ String play_ui_for_testing(StringView action, StringView json)
     }
     auto& store = history_store_for_testing();
     if (action == "history-visit"sv) {
-        auto time = UnixDateTime::from_milliseconds_since_epoch(object.get_i64("time"sv).value_or(0));
+        auto time = object.get_i64("time"sv).value_or(0);
         auto title = object.get_string("title"sv);
-        store.record_visit(*url, title.has_value() ? Optional<String> { *title } : OptionalNone {}, time);
-        if (auto entry = store.entry_for_url(*url); entry.has_value())
-            history_page_visited(page_of(*entry));
+        auto transition = object.get_bool("typed"sv).value_or(false) ? HistoryVisitTransition::Omnibox : HistoryVisitTransition::Link;
+        add_visit_for_testing({ *url, title.has_value() ? Optional<String> { *title } : OptionalNone {}, time, transition });
+        return {};
+    }
+    if (action == "history-title"sv) {
+        auto title = object.get_string("title"sv).value_or({});
+        if (auto changed_url = store.update_title(*url, title); changed_url.has_value())
+            history_title_changed(*changed_url, title);
         return {};
     }
     if (action == "history-remove"sv) {
-        if (auto entry = store.entry_for_url(*url); entry.has_value()) {
-            store.remove_entry_for_url(*url);
-            history_pages_removed(false, { entry->url });
-        }
+        remove_history_entry_for_testing(*url);
         return {};
     }
     return "Unknown action"_string;

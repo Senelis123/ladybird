@@ -116,7 +116,7 @@ public:
     void update_extensions_button();
     void open_extension_popup(RemoteView const& owner_view, u64 view_id, String const& extension_id, QString const& extension_name, Gfx::IntSize page_size);
 
-    void set_update_button_label(Optional<QString> const&);
+    void set_update_button(Optional<QString> const& label, bool is_enabled);
     void show_update_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> link, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept);
     void show_update_check_result_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept = { "OK", {} });
 
@@ -151,6 +151,7 @@ private:
     void fit_feedback_popover();
     void move_popover_to_button(Popover&, QWidget& button, Optional<QRect> button_rect = {});
     int room_for_popover_at_button(Popover const&, QWidget const& button) const;
+    int toolbar_right_margin() const;
     void size_navigation_buttons(QSize, int spacing);
     void lay_out_as_row();
     void lay_out_in_sidebar();

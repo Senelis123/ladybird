@@ -33,6 +33,7 @@ pub(crate) enum AnonymousStyleKind {
     WritingSuggestion,
     /// The inline-block a text is set in as a horizontal-in-vertical composition.
     TextCombine,
+    GeneratedImage,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +69,44 @@ impl DerivedStyleRecord {
             record,
             payloads: crate::layout::node_data::LayoutStyleRef::of_groups(payloads),
         }
+    }
+}
+
+/// A style record that a layout row pins, whose values stay alive for whoever reads the row as it was published, after
+/// the row let go of the record too.
+pub(crate) struct HeldLayoutStyle {
+    derived: DerivedStyleRecord,
+    held: std::sync::Arc<super::pipeline::Record>,
+}
+
+impl HeldLayoutStyle {
+    /// Pins `record`, which stays pinned until the row unpins it.
+    pub(crate) fn pin(engine: &mut StyleEngine, record: u64) -> Self {
+        let derived = DerivedStyleRecord::pin(engine, record);
+        Self::adopt(engine, derived)
+    }
+
+    /// Holds `derived`, taking over its pin.
+    pub(crate) fn adopt(engine: &StyleEngine, derived: DerivedStyleRecord) -> Self {
+        let held = engine
+            .host_record(derived.record)
+            .expect("a layout style record is live")
+            .clone();
+        Self { derived, held }
+    }
+
+    pub(crate) fn record(&self) -> u64 {
+        self.derived.record
+    }
+
+    pub(crate) fn style(&self) -> crate::layout::node_data::LayoutStyleRef {
+        self.derived.payloads
+    }
+
+    pub(crate) fn view(&self) -> crate::css::computed_value_views::ComputedValuesView<'_> {
+        crate::css::computed_value_views::ComputedValuesView::of_record_groups(
+            crate::css::computed_value_views::StyleRecordGroups::of(&self.held.payloads),
+        )
     }
 }
 
@@ -727,11 +766,13 @@ impl LayoutStyle {
                 ));
                 style.copy_text_effects_of_boxless_element(engine, parent);
             }
-            AnonymousStyleKind::WritingSuggestion => style.set_display(FfiDisplay::outside_and_inside(
-                display_outside::INLINE,
-                display_inside::FLOW,
-                false,
-            )),
+            AnonymousStyleKind::WritingSuggestion | AnonymousStyleKind::GeneratedImage => {
+                style.set_display(FfiDisplay::outside_and_inside(
+                    display_outside::INLINE,
+                    display_inside::FLOW,
+                    false,
+                ));
+            }
             AnonymousStyleKind::TextCombine => {
                 style.make_text_combine();
                 // NB: The box of an element paints its decorations across the compositions in it. An element without

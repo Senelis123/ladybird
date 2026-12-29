@@ -325,15 +325,6 @@
                 gap: 8px;
             }
 
-            .visually-hidden {
-                position: absolute;
-                width: 1px;
-                height: 1px;
-                overflow: hidden;
-                clip-path: inset(50%);
-                white-space: nowrap;
-            }
-
             .empty {
                 padding: 40px 20px;
                 color: var(--muted);
@@ -653,8 +644,9 @@
                 event.preventDefault();
                 event.stopPropagation();
 
-                let clientX = event.clientX;
-                let clientY = event.clientY;
+                // The pointer can be between two pixels, but the browser only takes whole ones.
+                let clientX = Math.round(event.clientX);
+                let clientY = Math.round(event.clientY);
                 if (anchor) {
                     const rect = anchor.getBoundingClientRect();
                     clientX = Math.round(rect.left);
@@ -926,8 +918,8 @@
                 if (event.defaultPrevented) return;
                 event.preventDefault();
                 ladybird.sendMessage("showContextMenu", {
-                    clientX: event.clientX,
-                    clientY: event.clientY,
+                    clientX: Math.round(event.clientX),
+                    clientY: Math.round(event.clientY),
                     targetFolderId: CURRENT_FOLDER_ID,
                 });
             });
@@ -1089,9 +1081,18 @@
                     return items;
                 }
 
-                // The top-level <DL> is the root bookmark list
-                const topDl = doc.querySelector("DL");
-                return parseItems(topDl);
+                const topLevelList = doc.body.querySelector(":scope > DL");
+                if (topLevelList) {
+                    return parseItems(topLevelList);
+                }
+
+                // NB: Safari exports top-level <DT> entries directly in <body> without a wrapping <DL>.
+                if (doc.body.querySelector(":scope > DT")) {
+                    return parseItems(doc.body);
+                }
+
+                // Fall back to the first <DL> inside a wrapper.
+                return parseItems(doc.querySelector("DL"));
             }
 
             importButton.addEventListener("click", () => {

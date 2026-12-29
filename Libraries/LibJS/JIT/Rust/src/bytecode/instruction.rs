@@ -42,10 +42,6 @@ impl Operand {
         Self(raw)
     }
 
-    pub fn optional_from_raw(raw: u32) -> Option<Self> {
-        if raw == Self::INVALID { None } else { Some(Self(raw)) }
-    }
-
     /// The flat slot index, as the bytecode encodes it.
     pub fn raw(self) -> u32 {
         self.0
@@ -85,14 +81,6 @@ pub struct Label(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdentifierTableIndex(pub u32);
 
-impl IdentifierTableIndex {
-    pub const INVALID: u32 = 0xFFFF_FFFF;
-
-    pub fn optional_from_raw(raw: u32) -> Option<Self> {
-        if raw == Self::INVALID { None } else { Some(Self(raw)) }
-    }
-}
-
 /// Index into the executable's property key table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PropertyKeyTableIndex(pub u32);
@@ -100,14 +88,6 @@ pub struct PropertyKeyTableIndex(pub u32);
 /// Index into the executable's string table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StringTableIndex(pub u32);
-
-impl StringTableIndex {
-    pub const INVALID: u32 = 0xFFFF_FFFF;
-
-    pub fn optional_from_raw(raw: u32) -> Option<Self> {
-        if raw == Self::INVALID { None } else { Some(Self(raw)) }
-    }
-}
 
 /// Environment coordinate used by the binding instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,25 +205,6 @@ pub fn inlined_instruction_count(instructions: &[DecodedInstruction], layout: &F
             _ => true,
         })
         .count()
-}
-
-impl Instruction<'_> {
-    /// The property lookup cache whose entries compiled code speculates on
-    /// for this instruction, as shape checks that exit with
-    /// `ExitKind::BadShape`.
-    pub fn speculated_property_lookup_cache(&self) -> Option<u32> {
-        match *self {
-            Instruction::GetById { cache, .. }
-            | Instruction::PutById { cache, .. }
-            | Instruction::GetLength { cache, .. }
-            | Instruction::GetByValue { cache, .. }
-            | Instruction::PutByValue { cache, .. }
-            | Instruction::GetPrivateById { cache, .. }
-            | Instruction::PutPrivateById { cache, .. }
-            | Instruction::DefineField { cache, .. } => Some(cache),
-            _ => None,
-        }
-    }
 }
 
 impl DecodedInstruction<'_> {
@@ -381,7 +342,7 @@ pub fn decode_all<'a>(bytes: &[u8], zone: &'a Zone) -> Result<&'a [DecodedInstru
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bytecode::test_support::assemble;
+    use crate::bytecode::test_support::assemble_without_labels;
 
     fn operand(index: u32) -> Operand {
         Operand::from_raw(index)
@@ -530,7 +491,7 @@ mod tests {
             Instruction::Yield { value: operand(5) },
             Instruction::Return { value: operand(5) },
         ];
-        let program = assemble(|_| instructions.to_vec());
+        let program = assemble_without_labels(instructions.to_vec());
         let decoded = program.instructions();
         assert_eq!(decoded.len(), instructions.len());
         for (index, decoded) in decoded.iter().enumerate() {

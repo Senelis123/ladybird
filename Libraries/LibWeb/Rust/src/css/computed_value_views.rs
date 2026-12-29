@@ -9,7 +9,6 @@
 //! resolves on demand from the stored computed representation, so readers
 //! need no intermediate decoded value.
 
-use crate::css::calc;
 use crate::css::computed_value_types::{
     AlignmentValues, AnchorValues, AnimationValues, BackgroundValues, BorderLayoutFacts, BorderValues, BoxValues,
     ComputedAspectRatio, ComputedGap, ComputedLengthPercentageOrAuto, ComputedSize, ComputedSizeKind,
@@ -25,16 +24,6 @@ use crate::css::style_value::StyleValueData;
 use crate::css::style_value::{CalculatedPayload, ContentPayload, CounterDefinitionsPayload};
 use crate::css::table_group_builder::group_index;
 use std::ffi::c_void;
-
-pub(crate) fn px_calc_resolution_context(percentage_basis: CssPixels) -> calc::FfiCalcResolutionContext {
-    calc::FfiCalcResolutionContext {
-        basis_kind: 3,
-        basis_value: percentage_basis.to_double(),
-        basis_unit: crate::css::style_compute::px_length_unit(),
-        length_resolution_context: std::ptr::null(),
-        element_facts: std::ptr::null(),
-    }
-}
 
 pub(crate) fn resolve_calc_to_px_without_rounding(calculated: *const c_void, percentage_basis: CssPixels) -> f64 {
     assert!(!calculated.is_null());
@@ -263,6 +252,49 @@ impl ComputedStyleValueHandle {
 }
 
 impl ComputedSize {
+    pub(crate) fn serialize(&self) -> String {
+        use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
+
+        let mut sink = TextSink::new();
+        // NB: A calc-size() keeps its whole function, whatever keyword its basis is.
+        if let Some(calc_size) = self.calc_size() {
+            serialize_style_value(&mut sink, calc_size, SerializationMode::Normal);
+            return sink.into_string();
+        }
+        match self.kind {
+            ComputedSizeKind::Auto => sink.push_ascii("auto"),
+            ComputedSizeKind::Calculated | ComputedSizeKind::Length | ComputedSizeKind::Percentage => {
+                // SAFETY: These computed size kinds retain a live style value.
+                let value = unsafe { &*self.value.pointer.cast::<StyleValueData>() };
+                serialize_style_value(&mut sink, value, SerializationMode::Normal);
+            }
+            ComputedSizeKind::MinContent => sink.push_ascii("min-content"),
+            ComputedSizeKind::MaxContent => sink.push_ascii("max-content"),
+            ComputedSizeKind::Stretch => {
+                if self.value.pointer.is_null() {
+                    sink.push_ascii("stretch");
+                } else {
+                    // SAFETY: A stretch size that retains a value retains its live -webkit-fill-available keyword.
+                    let value = unsafe { &*self.value.pointer.cast::<StyleValueData>() };
+                    serialize_style_value(&mut sink, value, SerializationMode::Normal);
+                }
+            }
+            ComputedSizeKind::FitContent => {
+                if self.value.pointer.is_null() {
+                    sink.push_ascii("fit-content");
+                } else {
+                    sink.push_ascii("fit-content(");
+                    // SAFETY: A non-keyword fit-content size retains its live argument value.
+                    let value = unsafe { &*self.value.pointer.cast::<StyleValueData>() };
+                    serialize_style_value(&mut sink, value, SerializationMode::Normal);
+                    sink.push_ascii(")");
+                }
+            }
+            ComputedSizeKind::None => sink.push_ascii("none"),
+        }
+        sink.into_string()
+    }
+
     pub(crate) fn is_auto(&self) -> bool {
         self.kind == ComputedSizeKind::Auto
     }
@@ -504,6 +536,9 @@ fn counter_definitions(handle: &ComputedStyleValueHandle) -> &[crate::css::style
 
 // https://drafts.csswg.org/css-contain-2/#containment-types
 pub(crate) fn containment_applies_to_principal_box(display: FfiDisplay) -> bool {
+    if display.is_contents() {
+        return false;
+    }
     if display.is_internal_table() && !display.is_table_cell() {
         return false;
     }
@@ -640,6 +675,8 @@ scalar_accessors! {
         contain_intrinsic_width_px: f64 => contain_intrinsic_width.length_px,
         contain_intrinsic_height_has_length: bool => contain_intrinsic_height.has_length,
         contain_intrinsic_height_px: f64 => contain_intrinsic_height.length_px,
+        contain_intrinsic_width_has_auto: bool => contain_intrinsic_width.has_auto,
+        contain_intrinsic_height_has_auto: bool => contain_intrinsic_height.has_auto,
         is_size_container: bool => is_size_container,
         is_inline_size_container: bool => is_inline_size_container,
         aspect_ratio_uses_natural_when_available: bool => aspect_ratio.use_natural_aspect_ratio_if_available,
@@ -798,6 +835,12 @@ impl<'a> ComputedValuesView<'a> {
     #[inline]
     pub(crate) fn record_groups(self) -> &'a StyleRecordGroups {
         self.0
+    }
+
+    /// Whether both records hold the same computed groups and bits, even when the custom properties
+    /// stored alongside those groups differ.
+    pub(crate) fn shares_all_groups_with(self, other: Self) -> bool {
+        self.0.0.current_color() == other.0.0.current_color() && self.0.0.holds_the_same_groups_as(&other.0.0)
     }
 
     #[inline]
@@ -1575,6 +1618,17 @@ impl<'a> ComputedValuesView<'a> {
         self.font()
             .first_available_font()
             .expect("layout read a font group that never received a frozen font list")
+            .clone()
+    }
+
+    /// The first available font when `font_fill` was the last font fill. Painting asks for this one: a load can fill
+    /// a font in while a frame laid out without it is painted.
+    pub(crate) fn first_available_font_as_of(self, font_fill: u64) -> libgfx_rust::font::FontHandle {
+        self.font()
+            .frozen_font_list
+            .list()
+            .expect("painting read a font group that never received a frozen font list")
+            .first_available_font_as_of(font_fill)
             .clone()
     }
 

@@ -9,7 +9,7 @@
 //! holes merge at free time. An allocation can grow in place at the end
 //! of the region or into the next hole. All bookkeeping is out of line.
 
-use super::classes::SHARDS;
+use super::classes::RUN_SHARDS;
 use super::{Layout, PARTITIONS, Shared, Statistics, os};
 use core::ptr::null_mut;
 
@@ -46,6 +46,8 @@ struct Links {
     dirty: u32,
     // Parts of the hole may be decommitted.
     gone: bool,
+    // The epoch in which the hole last changed.
+    epoch: u8,
 }
 const LENGTH_OFFSET: usize = 1 + size_of::<Links>();
 const _: () = assert!(MIN as usize > LENGTH_OFFSET);
@@ -58,6 +60,11 @@ const _: () = assert!(Layout::MAX.run_stride() / UNIT * 3 < u32::MAX as usize);
 const EXACT: usize = 512;
 const BUCKETS: usize = EXACT + 8 * (u32::BITS - EXACT.ilog2()) as usize;
 const _: () = assert!(BUCKETS.div_ceil(64) <= 64);
+
+// A search looks at no more than this many holes that may turn out not to fit.
+// Any number of them can be too short or badly aligned, and the search holds
+// the region's lock.
+const SEARCH_LIMIT: usize = 16;
 
 #[inline]
 fn bucket(units: u32) -> usize {
@@ -78,7 +85,12 @@ const MAX_DIRTY: usize = if cfg!(target_os = "macos") {
     32 * 1024 * 1024
 };
 
+// Holes that nothing touches for one to two epochs return their pages. The
+// limit above only has to bound a burst, so it can leave room to reuse memory.
+const EPOCH_MS: usize = 50;
+
 pub(super) struct Runs {
+    place: Place,
     heads: [u32; BUCKETS],
     available: [u64; BUCKETS.div_ceil(64)],
     active: u64,
@@ -91,10 +103,19 @@ pub(super) struct Runs {
     dirty: u32,
     live: usize,
     returned: u64,
+    epoch: u8,
+    epoch_start: usize,
+    // The furthest end in this epoch, up to the last time it moved back.
+    recent_end: u32,
+    // Counts frees to avoid reading the clock for each one.
+    frees: u8,
 }
 
-pub(super) struct Region<'a> {
-    state: &'a Shared,
+// Where a region and its metadata lie. This never changes, so each region
+// keeps it once it is used rather than derive it for every operation.
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    // Null before the first use.
     data: *mut u8,
     tags: *mut u8,
     bitmap: *mut u64,
@@ -107,13 +128,11 @@ pub(super) struct Region<'a> {
     page: usize,
 }
 
-impl<'a> Region<'a> {
-    /// # Safety
-    /// Only use this region under the matching partition lock for
-    /// the lifetime of the heap.
-    pub unsafe fn new(state: &'a Shared, index: usize) -> Self {
+impl Place {
+    #[cold]
+    fn new(state: &Shared, index: usize) -> Self {
         let (shard, partition) = (index / PARTITIONS, index % PARTITIONS);
-        debug_assert!(shard < SHARDS);
+        debug_assert!(shard < RUN_SHARDS);
         let layout = state.layout;
         let base = state.data.wrapping_add(layout.slab_bytes());
         let stride = layout.run_stride();
@@ -127,7 +146,6 @@ impl<'a> Region<'a> {
             let stride = layout.run_shard_stride();
             let offset = layout.first_run_shard_stride() + (shard - 1) * stride;
             return Self {
-                state,
                 data: data.wrapping_add(offset),
                 tags: tags.wrapping_add(offset / UNIT),
                 bitmap: bitmap.wrapping_add(offset / UNIT / 64),
@@ -140,7 +158,6 @@ impl<'a> Region<'a> {
             };
         }
         Self {
-            state,
             data,
             tags,
             bitmap,
@@ -153,6 +170,32 @@ impl<'a> Region<'a> {
             max_dirty: MAX_DIRTY,
             stride: layout.first_run_shard_stride() - stagger,
             page: state.page,
+        }
+    }
+}
+
+pub(super) struct Region<'a> {
+    state: &'a Shared,
+    place: Place,
+}
+
+impl core::ops::Deref for Region<'_> {
+    type Target = Place;
+
+    #[inline]
+    fn deref(&self) -> &Place {
+        &self.place
+    }
+}
+
+impl<'a> Region<'a> {
+    /// # Safety
+    /// Only use this region under the matching partition lock for
+    /// the lifetime of the heap.
+    pub unsafe fn new(state: &'a Shared, index: usize) -> Self {
+        Self {
+            state,
+            place: Place::new(state, index),
         }
     }
 
@@ -319,6 +362,20 @@ pub(super) unsafe fn size(r: &Region, p: *mut u8) -> usize {
 }
 
 impl Runs {
+    /// # Safety
+    /// These are the runs that `state` holds at `index`, and the caller
+    /// holds their lock for as long as it uses the region.
+    #[inline]
+    pub unsafe fn region<'a>(&mut self, state: &'a Shared, index: usize) -> Region<'a> {
+        if self.place.data.is_null() {
+            self.place = Place::new(state, index);
+        }
+        Region {
+            state,
+            place: self.place,
+        }
+    }
+
     fn insert(&mut self, r: &Region, start: u32, units: u32, dirty: u32, gone: bool) {
         // SAFETY: Both ends are in the free interval owned by this lock.
         unsafe { r.mark(start, units, true) };
@@ -340,6 +397,7 @@ impl Runs {
                 next: head,
                 dirty,
                 gone,
+                epoch: self.epoch,
             });
             if head != 0 {
                 (*r.links(head)).prev = start;
@@ -380,26 +438,44 @@ impl Runs {
         }
     }
 
-    fn find(&self, r: &Region, units: u32, multiple: u32) -> u32 {
-        let i = bucket(units);
+    // The first bucket with a hole, starting at bucket i.
+    #[inline]
+    fn occupied_bucket(&self, i: usize) -> Option<usize> {
+        if i >= BUCKETS {
+            return None;
+        }
         let mut word = i / 64;
         let mut mask = self.available[word] & (u64::MAX << (i % 64));
-        loop {
-            if mask == 0 {
-                let later = self.active & ((u64::MAX - 1) << word);
-                if later == 0 {
-                    return 0;
-                }
-                word = later.trailing_zeros() as usize;
-                mask = self.available[word];
+        if mask == 0 {
+            let later = self.active & ((u64::MAX - 1) << word);
+            if later == 0 {
+                return None;
             }
-            let k = word * 64 + mask.trailing_zeros() as usize;
+            word = later.trailing_zeros() as usize;
+            mask = self.available[word];
+        }
+        Some(word * 64 + mask.trailing_zeros() as usize)
+    }
+
+    // After `limit` holes that do not fit, only consider those that are long
+    // enough wherever they start.
+    fn find(&self, r: &Region, units: u32, multiple: u32, mut limit: usize) -> u32 {
+        let i = bucket(units);
+        let mut from = i;
+        while let Some(k) = self.occupied_bucket(from) {
             let mut start = self.heads[k];
             // Every run in an exact or later bucket is long enough.
             if multiple == 1 && (k < EXACT || k > i) {
                 return start;
             }
             while start != 0 {
+                if limit == 0 {
+                    let long = bucket(units + multiple - 1);
+                    // A shared bucket can also have shorter runs.
+                    let long = if long < EXACT { long } else { long + 1 };
+                    return self.occupied_bucket(long).map_or(0, |k| self.heads[k]);
+                }
+                limit -= 1;
                 // SAFETY: Reached a listed run via a locked list.
                 unsafe {
                     if r.length(start, false) >= r.aligned(start, multiple) - start + units {
@@ -408,8 +484,9 @@ impl Runs {
                     start = (*r.links(start)).next;
                 }
             }
-            mask &= mask - 1;
+            from = k + 1;
         }
+        0
     }
 
     pub fn allocate(&mut self, r: &Region, bytes: usize, alignment: usize) -> *mut u8 {
@@ -427,10 +504,14 @@ impl Runs {
         } else {
             required
         };
-        let mut hole = self.find(r, units, multiple);
-        if hole == 0 && multiple > required && r.aligned(self.end.max(1), multiple) + units > r.limit() {
-            multiple = required;
-            hole = self.find(r, units, multiple);
+        let mut hole = self.find(r, units, multiple, SEARCH_LIMIT);
+        if hole == 0 {
+            // If the region cannot grow, any hole that fits will do.
+            let end = r.aligned(self.end.max(1), multiple) + units;
+            if end > r.limit() || !r.extend(&mut self.dumped, end) {
+                multiple = required;
+                hole = self.find(r, units, multiple, usize::MAX);
+            }
         }
         let first = if hole == 0 { self.end.max(1) } else { hole };
         let start = r.aligned(first, multiple);
@@ -546,6 +627,7 @@ impl Runs {
     fn release(&mut self, r: &Region, start: u32, units: u32, dirty: u32, gone: bool) {
         let next = start + units;
         if next == self.end {
+            self.recent_end = self.recent_end.max(self.end);
             self.end = start;
             if gone {
                 // The bump allocator commits what lies past here again.
@@ -563,6 +645,69 @@ impl Runs {
         }
         if self.cached_units() as usize * UNIT > r.max_dirty {
             self.collect(r);
+        } else if self.cached_units() as usize * UNIT > r.max_dirty / 8 {
+            self.frees = self.frees.wrapping_add(1);
+            if self.frees.is_multiple_of(32) {
+                self.age(r, os::milliseconds());
+            }
+        }
+    }
+
+    // Start a new epoch if the current one is over, and return the pages of
+    // the holes and of the tail that did not change during all of it.
+    fn age(&mut self, r: &Region, now: usize) {
+        if now.saturating_sub(self.epoch_start) < EPOCH_MS {
+            return;
+        }
+        self.epoch_start = now;
+        self.epoch = self.epoch.wrapping_add(1);
+        let recent = self.recent_end.max(self.end);
+        self.recent_end = self.end;
+        // SAFETY: As in collect. Nothing past the end is in use.
+        unsafe {
+            if !os::DECOMMITS && recent < self.high {
+                let end = ((self.high as usize - 1) * UNIT).next_multiple_of(r.page);
+                if let Some(returned) = r.discard(recent, end) {
+                    self.returned += returned;
+                    self.high = recent;
+                }
+            }
+            self.discard_holes(r, 2);
+        }
+    }
+
+    // Return the pages of holes that last changed at least this many epochs
+    // ago. No dirty hole outlives the two epochs that age leaves it, so the
+    // epoch can wrap around.
+    //
+    // SAFETY: The caller holds the region's lock.
+    unsafe fn discard_holes(&mut self, r: &Region, epochs: u8) {
+        let mut active = self.active;
+        while active != 0 {
+            let i = active.trailing_zeros() as usize;
+            let mut buckets = self.available[i];
+            while buckets != 0 {
+                let mut start = self.heads[64 * i + buckets.trailing_zeros() as usize];
+                while start != 0 {
+                    // SAFETY: start is a listed hole, disjoint from all live
+                    // allocations. The lock prevents its reuse during advice.
+                    unsafe {
+                        let links = &mut *r.links(start);
+                        if links.dirty != 0 && self.epoch.wrapping_sub(links.epoch) >= epochs {
+                            let end = (start + r.length(start, false) - 1) as usize * UNIT;
+                            if let Some((returned, gone)) = r.vacate(start, end, links.gone) {
+                                self.returned += returned;
+                                self.dirty -= links.dirty;
+                                links.gone = gone;
+                                links.dirty = 0;
+                            }
+                        }
+                        start = links.next;
+                    }
+                }
+                buckets &= buckets - 1;
+            }
+            active &= active - 1;
         }
     }
 
@@ -601,29 +746,7 @@ impl Runs {
             if self.dirty == 0 {
                 return;
             }
-            let mut active = self.active;
-            while active != 0 {
-                let i = active.trailing_zeros() as usize;
-                let mut buckets = self.available[i];
-                while buckets != 0 {
-                    let mut start = self.heads[64 * i + buckets.trailing_zeros() as usize];
-                    while start != 0 {
-                        let links = &mut *r.links(start);
-                        if links.dirty != 0 {
-                            let end = (start + r.length(start, false) - 1) as usize * UNIT;
-                            if let Some((returned, gone)) = r.vacate(start, end, links.gone) {
-                                self.returned += returned;
-                                self.dirty -= links.dirty;
-                                links.gone = gone;
-                                links.dirty = 0;
-                            }
-                        }
-                        start = links.next;
-                    }
-                    buckets &= buckets - 1;
-                }
-                active &= active - 1;
-            }
+            self.discard_holes(r, 0);
         }
     }
 
@@ -663,6 +786,152 @@ mod tests {
             assert!(!p.is_null());
             // SAFETY: The successful retry returned one live run.
             unsafe { runs.free(r, p) };
+        });
+    }
+
+    #[test]
+    fn a_search_gives_up_on_holes_that_do_not_fit() {
+        let heap = crate::Allocator::new();
+        let state = heap.state().unwrap();
+        state.runs(0, |runs, r| {
+            let page = r.page;
+            // Leave holes that are longer than a page but contain no whole one,
+            // and one hole after them that has room for one anywhere.
+            let allocate = |runs: &mut Runs, size| {
+                let p = runs.allocate(r, size, UNIT);
+                assert!(!p.is_null());
+                p
+            };
+            let mut holes = std::vec::Vec::new();
+            for _ in 0..4 * SEARCH_LIMIT {
+                let start = runs.end.max(1);
+                let padding = (r.aligned(start, (page / UNIT) as u32) - start) as usize * UNIT;
+                allocate(runs, padding + page + 2 * MIN as usize * UNIT + UNIT);
+                holes.push(allocate(runs, page + MIN as usize * UNIT));
+            }
+            allocate(runs, page + UNIT);
+            let long = allocate(runs, 2 * page + UNIT);
+            allocate(runs, page + UNIT);
+            // SAFETY: Each run is live and freed once.
+            unsafe {
+                runs.free(r, long);
+                for p in holes {
+                    runs.free(r, p);
+                }
+            }
+            let units = (page / UNIT) as u32;
+            let hole = runs.find(r, units, units, SEARCH_LIMIT);
+            assert_eq!(hole as usize - 1, (long.addr() - r.data.addr()) / UNIT);
+            assert_eq!(runs.find(r, units, units, usize::MAX), hole);
+
+            // Without that hole, only a new page at the end of the region fits.
+            assert_eq!(runs.allocate(r, page, UNIT).addr() % page, 0);
+            assert_eq!(runs.find(r, units, units, SEARCH_LIMIT), 0);
+            let end = runs.end;
+            let p = runs.allocate(r, page, UNIT);
+            assert!(p.addr().is_multiple_of(page) && runs.end > end);
+        });
+    }
+
+    #[test]
+    fn a_region_that_cannot_commit_more_searches_all_holes() {
+        use core::sync::atomic::Ordering;
+
+        let heap = crate::Allocator::new();
+        let state = heap.state().unwrap();
+        state.runs(0, |runs, r| {
+            // As below, one hole fits, after many shorter ones in its bucket.
+            let holes: std::vec::Vec<_> = (0..=2 * SEARCH_LIMIT)
+                .map(|i| {
+                    let p = runs.allocate(r, if i == 0 { 34 * 1024 } else { 33 * 1024 }, UNIT);
+                    assert!(!runs.allocate(r, UNIT, UNIT).is_null());
+                    p
+                })
+                .collect();
+            // Use up what is committed.
+            while (runs.end as usize - 1) * UNIT + 1024 <= runs.dumped {
+                assert!(!runs.allocate(r, 1024, UNIT).is_null());
+            }
+            // SAFETY: Each run is live and freed once.
+            unsafe {
+                for &p in &holes {
+                    runs.free(r, p);
+                }
+            }
+            let next = r.data.wrapping_add(runs.dumped);
+            state.fail_commit_at.store(next, Ordering::Relaxed);
+            assert_eq!(runs.allocate(r, 34 * 1024, UNIT), holes[0]);
+            assert!(runs.allocate(r, 34 * 1024, UNIT).is_null());
+            state.fail_commit_at.store(null_mut(), Ordering::Relaxed);
+            assert!(!runs.allocate(r, 34 * 1024, UNIT).is_null());
+        });
+    }
+
+    #[test]
+    fn a_full_region_searches_all_holes() {
+        let heap = crate::Allocator::new();
+        let state = heap
+            .initialize(Layout {
+                slab_stride: 512 * 1024,
+            })
+            .unwrap();
+        state.runs(0, |runs, r| {
+            // One hole fits. It is at the end of a list of shorter ones that
+            // share its bucket.
+            const FITS: usize = 34 * 1024;
+            const SHORT: usize = 33 * 1024;
+            assert_eq!(bucket((FITS / UNIT) as u32), bucket((SHORT / UNIT) as u32));
+            let mut holes = std::vec::Vec::new();
+            for i in 0..=2 * SEARCH_LIMIT {
+                holes.push(runs.allocate(r, if i == 0 { FITS } else { SHORT }, UNIT));
+                assert!(!runs.allocate(r, UNIT, UNIT).is_null());
+            }
+            // Use up the rest of the region.
+            while !runs.allocate(r, 1024, UNIT).is_null() {}
+            // SAFETY: Each run is live and freed once.
+            unsafe {
+                for &p in &holes {
+                    assert!(!p.is_null());
+                    runs.free(r, p);
+                }
+            }
+            assert_eq!(runs.allocate(r, FITS, UNIT), holes[0]);
+            assert!(runs.allocate(r, FITS, UNIT).is_null());
+        });
+    }
+
+    #[test]
+    fn only_untouched_free_memory_ages() {
+        let heap = crate::Allocator::new();
+        let state = heap.state().unwrap();
+        state.runs(0, |runs, r| {
+            const SIZE: usize = 128 * 1024;
+            let [hole, _live, reused, _guard, tail] = core::array::from_fn(|_| {
+                let p = runs.allocate(r, SIZE, 8);
+                assert!(!p.is_null());
+                p
+            });
+            // Only a sweep returns the tail where it can be decommitted.
+            let ages_tail = !os::DECOMMITS;
+            // SAFETY: Each run is live and freed once.
+            unsafe {
+                runs.free(r, hole);
+                if ages_tail {
+                    runs.free(r, tail);
+                }
+            }
+            let cached = runs.cached_units();
+            runs.age(r, 1000);
+            runs.age(r, 1000 + EPOCH_MS - 1);
+            assert_eq!(runs.cached_units(), cached);
+
+            // SAFETY: This run is live. Its hole is newer than the other one.
+            unsafe { runs.free(r, reused) };
+            runs.age(r, 1000 + EPOCH_MS);
+            assert_eq!(runs.cached_units() as usize * UNIT, SIZE);
+            assert_eq!(runs.returned, SIZE as u64 * if ages_tail { 2 } else { 1 });
+            runs.age(r, 1000 + 2 * EPOCH_MS);
+            assert_eq!(runs.cached_units(), 0);
         });
     }
 

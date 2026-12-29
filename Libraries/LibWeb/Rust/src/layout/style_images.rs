@@ -11,6 +11,7 @@
 //! css::image_resources, list by list in the order of [`StyleImageList`], with an entry for each item of a list whether
 //! or not it names an image resource.
 
+use crate::dom::entry_node::EntryHost;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -19,6 +20,7 @@ use libgc_api::WeakImpl;
 use smallvec::{SmallVec, smallvec};
 
 use super::node_data::NodeSlotId;
+use crate::css::absolutize::number_from_value;
 use crate::css::computed_value_views::{ComputedValuesView, StyleRecordGroups};
 use crate::css::css_pixels::{CssPixelSize, CssPixels};
 use crate::css::style_value::{StyleValueData, image_set_select_option};
@@ -31,7 +33,6 @@ use crate::html::image_provider::{
 use crate::layout::replaced_sizing::{SizeWithAspectRatio, run_default_sizing_algorithm};
 use crate::layout::tree_update_marks::{FfiBoxMarks, render_state_mark_row_box};
 use crate::painting::host::{FfiLayerImageList, FfiNaturalSize};
-use crate::painting::image_content::ImageContent;
 use crate::painting::layer_image_paint_facts::{LayerImagePaintFacts, LayerImagePaintFactsEntry};
 use crate::painting::paint_changes::set_layer_image_paint_facts;
 use crate::painting::style_queries::{comma_items, handle_value, is_abstract_image};
@@ -116,8 +117,7 @@ impl StyleImage {
                 StyleImageKind::ImageSet(Some((index, _, _))) => Some(index),
                 _ => None,
             },
-            // SAFETY: The frame of the content, if any, is live for the call.
-            content: unsafe { ImageContent::from_ffi(&content) },
+            content,
             // SAFETY: The image data is live, and the images are only used on the main thread.
             single_pixel_color: image_data
                 .and_then(|image_data| unsafe { single_pixel_color_of_image_data(image_data) }),
@@ -184,17 +184,15 @@ impl StyleImages {
             .find(|image| image.list == list && image.index == index)
     }
 
-    /// The image data of the image of the layer `computed_index` of `list`, or null.
-    pub(crate) fn layer_image_data(&self, list: FfiLayerImageList, computed_index: u32) -> *mut c_void {
+    /// The image data of the image of the layer `computed_index` of `list`, or none.
+    pub(crate) fn layer_image_data(&self, list: FfiLayerImageList, computed_index: u32) -> Option<NonNull<c_void>> {
         let list = match list {
             FfiLayerImageList::Background => StyleImageList::Background,
             FfiLayerImageList::Mask => StyleImageList::Mask,
             FfiLayerImageList::BorderImageSource => StyleImageList::BorderImageSource,
             FfiLayerImageList::MaskBorderSource => StyleImageList::MaskBorderSource,
         };
-        self.image(list, computed_index)
-            .and_then(StyleImage::image_data)
-            .map_or(core::ptr::null_mut(), NonNull::as_ptr)
+        self.image(list, computed_index).and_then(StyleImage::image_data)
     }
 }
 
@@ -346,7 +344,7 @@ unsafe extern "C" fn style_image_did_update(
 /// CSS image resources of the document, and `style` null or the live style of the box.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layout_attach_style_images(
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     slot: NodeSlotId,
     style: Option<&StyleRecordGroups>,
     document: &NodeCell,
@@ -354,6 +352,7 @@ pub unsafe extern "C" fn layout_attach_style_images(
     device_pixels_per_css_pixel: f64,
     background_image_element: Option<&NodeCell>,
 ) {
+    let (mut main_thread, host) = host.enter();
     let host_tables = host.host_tables();
     let Some(style) = style.map(ComputedValuesView::of_record_groups) else {
         host_tables.drop_style_images(slot);
@@ -439,8 +438,6 @@ pub unsafe extern "C" fn layout_attach_style_images(
             0
         };
         let mut image_data: SmallVec<[_; INLINE_IMAGES]> = smallvec![core::ptr::null_mut(); urls.len()];
-        // SAFETY: Guaranteed by the caller.
-        let mut main_thread = unsafe { main_thread(host) };
         let owner = NonNull::from(&*style_images).cast();
         // SAFETY: Guaranteed by the caller. The images drop the client set before they go, and the host tables keep them
         //         where they are.
@@ -480,6 +477,9 @@ pub struct FfiStyleCursorImage {
     pub height: i32,
     /// The gradient the image paints, a StyleValueData that the cursor value holds, or null.
     pub gradient: *const c_void,
+    /// The hotspot in pixels of the image.
+    pub hotspot_x: i32,
+    pub hotspot_y: i32,
 }
 
 /// What the image of the cursor value `cursor`, a StyleValueData, paints, the item `index` of the cursor list of the
@@ -541,11 +541,23 @@ pub unsafe extern "C" fn layout_style_cursor_image(
     };
     let default_size = CssPixelSize::new(CssPixels::from_integer(32), CssPixels::from_integer(32));
     let size = run_default_sizing_algorithm(None, None, &natural, default_size);
+    // "If the values are unspecified, then the natural hotspot defined inside the image resource itself is used.
+    // If both the values are unspecific and the referenced cursor has no defined hotspot, the effect is as if a
+    // value of "0 0" were specified."
+    // FIXME: Make use of embedded hotspots.
+    let [hotspot_x, hotspot_y] = [&payload.x, &payload.y].map(|value| {
+        value.optional_data().map_or(0, |value| {
+            // NB: A coordinate is a <number>, which has no percentages to resolve.
+            number_from_value(value, 0.0).expect("a hotspot coordinate is a number") as i32
+        })
+    });
     FfiStyleCursorImage {
         image_data: image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr),
         is_paintable,
         width: size.width.to_double().round() as i32,
         height: size.height.to_double().round() as i32,
         gradient: gradient.map_or(core::ptr::null(), |gradient| core::ptr::from_ref(gradient).cast()),
+        hotspot_x,
+        hotspot_y,
     }
 }

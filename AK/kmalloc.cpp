@@ -27,7 +27,8 @@ void ladybird_allocator_did_fork();
 // heaps in response to an allocation failure.
 bool ak_kmalloc_uses_ladybird_allocator()
 {
-#    ifdef AK_OS_LINUX
+    // NB: Every allocation and free asks this. The base page size of x86-64 is always 4 KiB.
+#    if defined(AK_OS_LINUX) && !ARCH(X86_64)
     static auto const page_size = PAGE_SIZE;
     return page_size == 4096 || page_size == 16384;
 #    else
@@ -52,12 +53,13 @@ static constexpr size_t default_alignment = max(alignof(max_align_t), static_cas
 
 static void* allocate([[maybe_unused]] HeapPartition partition, size_t size, size_t alignment)
 {
-    if (!is_power_of_two(alignment))
-        return nullptr;
 #ifdef ENABLE_LADYBIRD_ALLOCATOR
+    // NB: This checks the alignment itself.
     if (ak_kmalloc_uses_ladybird_allocator())
         return ladybird_allocator_alloc(to_underlying(partition), size, alignment);
 #endif
+    if (!is_power_of_two(alignment))
+        return nullptr;
 #if defined(AK_OS_WINDOWS)
     // The CRT requires _aligned_realloc to use the original alignment.
     // Callers resize over-aligned storage by allocating and copying.

@@ -18,17 +18,20 @@ use libhttp_rust::cache::{CacheMode, TEST_CACHE_STATUS_HEADER};
 use libhttp_rust::disk_cache::{DiskCache, Mode};
 use libipc_rust::transport::Transport;
 use libipc_rust::wire::ByteString;
-use libipc_rust::{Connection, Dispatcher, Endpoint, EndpointMessage, SyncMessage};
+use libipc_rust::{
+    AsyncMessage, CallId, ChannelEnd, Connection, Dispatcher, Endpoint, EndpointMessage, ReplyTo, SyncMessage,
+};
+use libwebsocket_rust::ReadyState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, oneshot};
 
 use crate::curl_sys::{CURL_GLOBAL_DEFAULT, CURLE_OK, curl_global_init};
 use crate::ipc_types::{
     HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus,
-    HTTP_Header, HTTP_NetworkIsolationKey, RequestServer_IsPrivate, RequestServer_SiteBinding,
-    Requests_CertificateError, Requests_ExportedRequest, Requests_NetworkError, URL_URL, request_client,
-    request_server, request_server_control, request_server_control_client,
+    HTTP_Header, HTTP_NetworkIsolationKey, RequestServer_IsPrivate, RequestServer_SiteBinding, RequestServer_SiteGrant,
+    RequestServer_WebSocketFragment, Requests_CertificateError, Requests_ExportedRequest, Requests_NetworkError,
+    URL_URL, request_client, request_server, request_server_control, request_server_control_client,
 };
 use crate::request::{MAXIMUM_WAIT_FOR_CACHE, REVALIDATION_STALL_TIMEOUT, WAIT_FOR_CACHE_TIMEOUT};
 use crate::server::{self, Options};
@@ -134,6 +137,10 @@ fn run_services<const COUNT: usize>(options: [Options; COUNT], test: impl AsyncF
                 .expect("the service does not panic");
         }
     });
+
+    for server in server::STARTED_SERVERS.take() {
+        assert!(server.upgrade().is_none(), "nothing still holds the server");
+    }
 }
 
 /// A disk cache in test mode, which keeps what it stores in a directory.
@@ -211,9 +218,49 @@ impl<Local: Endpoint, Peer: Endpoint> TestConnection<Local, Peer> {
             .expect("the service answers the request")
     }
 
-    async fn receive(&mut self) -> Option<Local::Message> {
+    /// Makes a request that the service answers when it can, and observes the messages that arrive before the answer.
+    async fn call<Request>(
+        &mut self,
+        timeout: Duration,
+        request: Request,
+        mut observe: impl FnMut((Local::Message, ReplyTo)),
+    ) -> Request::Response
+    where
+        Request: AsyncMessage<Endpoint = Peer>,
+        Request::Response: Send + 'static,
+    {
+        let (sender, mut response) = oneshot::channel();
+        self.dispatcher
+            .connection()
+            .call(request, move |response| {
+                let _ = sender.send(response);
+            })
+            .expect("the service is there to take the request");
+        let wait = async {
+            loop {
+                let message = self.dispatcher.next_message_with_reply();
+                if let Ok(response) = response.try_recv() {
+                    // NB: The dispatcher only goes on to a message that came after the response.
+                    if let Ok(Some(message)) = message {
+                        observe(message);
+                    }
+                    return response.expect("the service answers the request");
+                }
+                match message {
+                    Ok(Some(message)) => observe(message),
+                    Ok(None) => self.arrived.notified().await,
+                    Err(_) => panic!("the service closed the connection"),
+                }
+            }
+        };
+        tokio::time::timeout(timeout, wait)
+            .await
+            .expect("the service answers in time")
+    }
+
+    async fn receive(&mut self) -> Option<(Local::Message, ReplyTo)> {
         loop {
-            match self.dispatcher.next_message() {
+            match self.dispatcher.next_message_with_reply() {
                 Ok(Some(message)) => return Some(message),
                 Ok(None) => self.arrived.notified().await,
                 Err(_) => return None,
@@ -224,12 +271,12 @@ impl<Local: Endpoint, Peer: Endpoint> TestConnection<Local, Peer> {
     async fn wait_for_within<Selected>(
         &mut self,
         timeout: Duration,
-        mut select: impl FnMut(Local::Message) -> Option<Selected>,
+        mut select: impl FnMut(Local::Message, ReplyTo) -> Option<Selected>,
     ) -> Selected {
         let wait = async {
             loop {
-                let message = self.receive().await.expect("the service keeps the connection open");
-                if let Some(selected) = select(message) {
+                let (message, reply_to) = self.receive().await.expect("the service keeps the connection open");
+                if let Some(selected) = select(message, reply_to) {
                     return selected;
                 }
             }
@@ -257,17 +304,36 @@ impl<Local: Endpoint, Peer: Endpoint> Drop for TestConnection<Local, Peer> {
 /// The UI process, as the service sees it.
 pub struct TestService {
     connection: TestConnection<request_server_control_client::Endpoint, request_server_control::Endpoint>,
+    next_client_id: i32,
 }
 
 impl TestService {
     fn new(control: Transport) -> Self {
         Self {
             connection: TestConnection::new(control),
+            next_client_id: 0,
         }
     }
 
     pub fn post(&self, message: impl EndpointMessage<Endpoint = request_server_control::Endpoint>) {
         self.connection.post(message);
+    }
+
+    pub fn post_unsolicited_reply(&self, message: impl EndpointMessage) {
+        let (mut bytes, attachments) = message.encode_message().unwrap();
+        libipc_rust::wire::set_request_id(&mut bytes, 1);
+        self.connection
+            .dispatcher
+            .connection()
+            .post_encoded(libipc_rust::transport::OutgoingPayload::Owned(bytes), attachments)
+            .unwrap();
+    }
+
+    pub async fn wait_for_request<Selected>(
+        &mut self,
+        select: impl FnMut(request_server_control_client::Message, ReplyTo) -> Option<Selected>,
+    ) -> Selected {
+        self.connection.wait_for_within(TIMEOUT, select).await
     }
 
     /// Waits for a message that `select` picks, and drops whatever the service sends before it.
@@ -282,22 +348,24 @@ impl TestService {
     pub async fn wait_for_within<Selected>(
         &mut self,
         timeout: Duration,
-        select: impl FnMut(request_server_control_client::Message) -> Option<Selected>,
+        mut select: impl FnMut(request_server_control_client::Message) -> Option<Selected>,
     ) -> Selected {
-        self.connection.wait_for_within(timeout, select).await
+        self.connection
+            .wait_for_within(timeout, |message, _| select(message))
+            .await
     }
 
     /// Hands each message that the service sends to `handle`, until `done` is.
     pub async fn handle_messages_until<Output>(
         &mut self,
         done: impl Future<Output = Output>,
-        mut handle: impl FnMut(&Self, request_server_control_client::Message),
+        mut handle: impl FnMut(&Self, request_server_control_client::Message, ReplyTo),
     ) -> Output {
         tokio::pin!(done);
         loop {
             tokio::select! {
                 output = &mut done => return output,
-                message = self.wait_for(Some) => handle(self, message),
+                (message, reply) = self.wait_for_request(|message, reply| Some((message, reply))) => handle(self, message, reply),
             }
         }
     }
@@ -306,26 +374,38 @@ impl TestService {
         self.connection.wait_until_closed().await;
     }
 
+    pub async fn set_web_request_interception(
+        &mut self,
+        events: request_server_control::messages::SetWebRequestInterception,
+    ) {
+        self.connection.request(events).await;
+    }
+
     /// Waits until the service has handled every message that the UI process posted so far, which shows that the
     /// service still listens to the UI process. Whatever the service sends before then is dropped.
     pub async fn wait_until_messages_are_handled(&mut self) {
-        static NEXT_CACHE_SIZE_ESTIMATION_ID: AtomicU64 = AtomicU64::new(0);
+        self.observe_until_messages_are_handled(|_| {}).await;
+    }
 
+    /// As `wait_until_messages_are_handled()`, but observes what the service sends before then.
+    pub async fn observe_until_messages_are_handled(
+        &mut self,
+        observe: impl FnMut((request_server_control_client::Message, ReplyTo)),
+    ) {
         // NB: The service answers this message whatever state it is in, and answers it after the messages before it.
-        let cache_size_estimation_id = NEXT_CACHE_SIZE_ESTIMATION_ID.fetch_add(1, Ordering::Relaxed);
-        self.post(request_server_control::messages::EstimateCacheSizeAccessedSince {
-            cache_size_estimation_id,
+        let request = request_server_control::messages::EstimateCacheSizeAccessedSince {
             since: ak::time::UnixDateTime::epoch(),
-        });
-        self.wait_for(|message| match message {
-            request_server_control_client::Message::EstimatedCacheSize(estimated)
-                if estimated.cache_size_estimation_id == cache_size_estimation_id =>
-            {
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
+        };
+        self.connection.call(TIMEOUT, request, observe).await;
+    }
+
+    /// Makes a request that the service answers when it can, and drops what it sends before the answer.
+    pub async fn call<Request>(&mut self, timeout: Duration, request: Request) -> Request::Response
+    where
+        Request: AsyncMessage<Endpoint = request_server_control::Endpoint>,
+        Request::Response: Send + 'static,
+    {
+        self.connection.call(timeout, request, |_| {}).await
     }
 
     /// Lets a bound client make requests for documents of a frame site under a top-level site.
@@ -340,10 +420,12 @@ impl TestService {
         self.connection
             .request(request_server_control::messages::BindClientToSite {
                 client_id,
-                top_level_site: top_level_site.into(),
-                frame_site: frame_site.map(Into::into),
-                may_be_without_cross_site_ancestor,
-                may_be_same_site,
+                site: RequestServer_SiteGrant {
+                    top_level_site: top_level_site.into(),
+                    frame_site: frame_site.map(Into::into),
+                    may_be_without_cross_site_ancestor,
+                    may_be_same_site,
+                },
             })
             .await;
     }
@@ -380,17 +462,21 @@ impl TestService {
         site_binding: RequestServer_SiteBinding,
         is_private: RequestServer_IsPrivate,
     ) -> TestClient {
-        let response = self
-            .connection
+        let (transport, client) = ChannelEnd::with_transport_of_peer().expect("a channel for the client");
+        self.next_client_id += 1;
+        let id = self.next_client_id;
+        self.connection
             .request(request_server_control::messages::ConnectNewClient {
+                client_id: id,
+                client,
                 is_private,
                 site_binding,
+                sites: Vec::new(),
             })
             .await;
 
-        let transport = Transport::from_handle(response.handle.0).expect("a transport for the client");
         TestClient {
-            id: response.client_id,
+            id,
             requests: RequestBookkeeping::default(),
             connection: TestConnection::new(transport),
         }
@@ -547,6 +633,24 @@ pub fn network_isolation_key(top_level_site: &str, frame_site: Option<&str>) -> 
     }
 }
 
+/// A WebSocket's last fragments, each of them zeros, and a Close with code 1001.
+pub fn websocket_finish(websocket_id: u64, fragment_sizes: &[usize]) -> request_server::messages::WebsocketFinish {
+    request_server::messages::WebsocketFinish {
+        websocket_id,
+        fragments: fragment_sizes
+            .iter()
+            .enumerate()
+            .map(|(index, size)| RequestServer_WebSocketFragment {
+                data: vec![0; *size],
+                is_text: false,
+                is_final: index + 1 == fragment_sizes.len(),
+            })
+            .collect(),
+        code: 1001,
+        reason: ByteString(Vec::new()),
+    }
+}
+
 /// The value of the `Sec-WebSocket-Accept` header that a server answers a `Sec-WebSocket-Key` header with.
 pub fn websocket_accept_for_key(key: &str) -> String {
     let digest = sha_digest(
@@ -555,6 +659,125 @@ pub fn websocket_accept_for_key(key: &str) -> String {
     )
     .expect("SHA-1 digests any input");
     String::from_utf16_lossy(&ak::encode_base64(&digest, Base64Alphabet::Base64, false).to_utf16())
+}
+
+pub async fn accept_websocket(socket: &mut TcpStream, frames: &[u8]) -> std::io::Result<()> {
+    let mut request = Vec::new();
+    let mut buffer = [0; 4096];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        match socket.read(&mut buffer).await? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            byte_count => request.extend_from_slice(&buffer[..byte_count]),
+        }
+    }
+
+    let request = String::from_utf8_lossy(&request).into_owned();
+    socket.write_all(&websocket_handshake_response(&request, frames)).await
+}
+
+pub fn websocket_handshake_response(request: &str, frames: &[u8]) -> Vec<u8> {
+    let key = request
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("Sec-WebSocket-Key").then(|| value.trim())
+        })
+        .expect("the opening handshake of a WebSocket has a key");
+    let accept = websocket_accept_for_key(key);
+
+    let mut response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\
+         \r\n"
+    )
+    .into_bytes();
+    response.extend_from_slice(frames);
+    response
+}
+
+pub const ANSWER_TO_FIRST_MESSAGE: [u8; 1] = [7];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReadsMessages {
+    No,
+    Yes,
+    /// It sends `ANSWER_TO_FIRST_MESSAGE` once it has received something, and then closes the connection.
+    UntilTheFirst,
+}
+
+/// A local WebSocket server that greets every client with a text message. Returns the URL that it serves.
+pub async fn start_websocket_server(
+    greeting: &'static str,
+    reads_messages: ReadsMessages,
+) -> (String, tokio::task::JoinHandle<()>) {
+    // An unmasked text frame that is the whole message.
+    let frame = [&[0x81, greeting.len() as u8], greeting.as_bytes()].concat();
+    start_websocket_server_with_frames(frame, reads_messages).await
+}
+
+/// A local WebSocket server that sends these frames to every client. Returns the URL that it serves.
+pub async fn start_websocket_server_with_frames(
+    frames: Vec<u8>,
+    reads_messages: ReadsMessages,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let frames: Rc<[u8]> = frames.into();
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("a local port to listen on");
+    let port = listener.local_addr().expect("the address of the listener").port();
+
+    let accept_task = tokio::task::spawn_local(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let frames = frames.clone();
+            tokio::task::spawn_local(async move {
+                if accept_websocket(&mut socket, &frames).await.is_err() {
+                    return;
+                }
+
+                let mut buffer = [0; 4096];
+                match reads_messages {
+                    ReadsMessages::Yes => {}
+                    ReadsMessages::No => return std::future::pending().await,
+                    ReadsMessages::UntilTheFirst => {
+                        let _ = socket.read(&mut buffer).await;
+                        let _ = socket
+                            .write_all(&[&[0x82, 1], &ANSWER_TO_FIRST_MESSAGE[..]].concat())
+                            .await;
+                        return;
+                    }
+                }
+                // Hold the connection open until the client is done with it.
+                while matches!(socket.read(&mut buffer).await, Ok(byte_count) if byte_count > 0) {}
+            });
+        }
+    });
+
+    (format!("ws://127.0.0.1:{port}/"), accept_task)
+}
+
+pub fn websocket_connect(websocket_id: u64, url: &str) -> request_server::messages::WebsocketConnect {
+    request_server::messages::WebsocketConnect {
+        websocket_id,
+        url: wire_url(url),
+        network_isolation_key: None,
+        origin: ByteString(b"http://127.0.0.1".to_vec()),
+        protocols: Vec::new(),
+        extensions: Vec::new(),
+        additional_request_headers: Vec::new(),
+        originating_page_id: 42,
+        same_site_context: HTTP_Cookie_SameSiteContext {
+            status: HTTP_Cookie_SameSiteStatus::CrossSite,
+            is_top_level_navigation: false,
+            is_safe_method: false,
+        },
+        include_credentials: HTTP_Cookie_IncludeCredentials::Yes,
+        web_request_type: ByteString(Vec::new()),
+        web_request_document_url: None,
+        web_request_document_namespace_id: None,
+        web_request_document_local_id: None,
+    }
 }
 
 pub fn wire_url(url: &str) -> URL_URL {
@@ -574,6 +797,51 @@ pub fn header(name: &str, value: &str) -> HTTP_Header {
 impl TestClient {
     pub fn post(&self, message: impl EndpointMessage<Endpoint = request_server::Endpoint>) {
         self.connection.post(message);
+    }
+
+    pub fn call<Request>(
+        &self,
+        request: Request,
+    ) -> oneshot::Receiver<Result<Request::Response, libipc_rust::CallError>>
+    where
+        Request: AsyncMessage<Endpoint = request_server::Endpoint>,
+        Request::Response: Send + 'static,
+    {
+        self.call_that_may_be_cancelled(request).1
+    }
+
+    pub fn call_that_may_be_cancelled<Request>(
+        &self,
+        request: Request,
+    ) -> (
+        CallId,
+        oneshot::Receiver<Result<Request::Response, libipc_rust::CallError>>,
+    )
+    where
+        Request: AsyncMessage<Endpoint = request_server::Endpoint>,
+        Request::Response: Send + 'static,
+    {
+        let (sender, receiver) = oneshot::channel();
+        let call = self
+            .connection
+            .dispatcher
+            .connection()
+            .call(request, move |response| {
+                let _ = sender.send(response);
+            })
+            .unwrap();
+        (call, receiver)
+    }
+
+    pub fn cancel(&self, call: CallId) {
+        self.connection.dispatcher.connection().cancel_call(call);
+    }
+
+    pub async fn answer<T>(&mut self, response: oneshot::Receiver<Result<T, libipc_rust::CallError>>) -> T {
+        tokio::select! {
+            result = response => result.unwrap().expect("the service answers the request"),
+            _ = self.wait_for::<()>(|_| None) => unreachable!(),
+        }
     }
 
     /// Has the client leave the bodies of its responses unread, as a client with delivery paused does.
@@ -605,21 +873,20 @@ impl TestClient {
         mut select: impl FnMut(request_client::Message) -> Option<Selected>,
     ) -> Selected {
         self.connection
-            .wait_for_within(TIMEOUT, |message| {
+            .wait_for_within(TIMEOUT, |message, _| {
                 self.requests.observe(&message);
                 select(message)
             })
             .await
     }
 
-    pub async fn stop_request(&mut self, request_id: u64) -> bool {
-        self.connection
-            .request(request_server::messages::StopRequest {
-                request_id,
-                follows_redirect: false,
-            })
-            .await
-            .success
+    /// Returns once the service has stopped the request.
+    pub async fn stop_request(&mut self, request_id: u64) {
+        self.connection.post(request_server::messages::StopRequest {
+            request_id,
+            follows_redirect: false,
+        });
+        self.connection.request(request_server::messages::GetClientId).await;
     }
 
     pub async fn export_request(&mut self, request_id: u64) -> Option<Requests_ExportedRequest> {
@@ -627,6 +894,27 @@ impl TestClient {
             .request(request_server::messages::ExportRequest { request_id })
             .await
             .exported_request
+    }
+
+    /// Has a WebSocket finish with fragments of these sizes, and a Close. Returns whether the service had room for
+    /// that, and drops what it sends until then.
+    pub async fn finish_websocket(&mut self, websocket_id: u64, fragment_sizes: &[usize]) -> bool {
+        self.post(websocket_finish(websocket_id, fragment_sizes));
+        let starts_closing = |message: &request_client::Message| {
+            matches!(message, request_client::Message::WebsocketReadyStateChanged(change)
+                if change.websocket_id == websocket_id && change.ready_state == ReadyState::Closing as u32)
+        };
+        self.connection.request(request_server::messages::GetClientId).await;
+        let mut has_room = false;
+        while let Some(message) = self
+            .connection
+            .dispatcher
+            .next_message()
+            .expect("the client stays connected")
+        {
+            has_room |= starts_closing(&message);
+        }
+        has_room
     }
 
     /// Waits for the service to say that a request has finished.

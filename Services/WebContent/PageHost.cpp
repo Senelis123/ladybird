@@ -22,10 +22,11 @@ PageHost::PageHost(ConnectionFromClient& client)
 {
 }
 
-void PageHost::initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state)
+void PageHost::initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::RendererSeed const& renderer_seed, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state)
 {
     VERIFY(m_pages.is_empty());
     m_cross_process_id_allocator = cross_process_id_allocator;
+    m_renderer_seed = renderer_seed;
 
     // The process displays a tab, whose traversable takes the id the UI process gave it, or hosts an isolated iframe
     // of a tab whose graph it is given whole.
@@ -76,7 +77,7 @@ void PageHost::remove_page(Badge<PageClient>, Web::PageId page_id)
     // still ask it of.
     if (auto page = m_pages.get(page_id); page.has_value()) {
         page.value()->page().cursor().set_send({});
-        page.value()->page().hover_link().set_send({});
+        page.value()->page().set_hover_link_client(nullptr, nullptr, 0);
     }
     m_pages.remove(page_id);
     m_client.finish_key_events_for_closed_page(page_id);
@@ -100,7 +101,7 @@ PageHost::~PageHost()
     // The pages' cursors and hovered links ask nothing more of the connection, which goes away with this.
     for (auto& page : m_pages) {
         page.value->page().cursor().set_send({});
-        page.value->page().hover_link().set_send({});
+        page.value->page().set_hover_link_client(nullptr, nullptr, 0);
     }
 }
 
@@ -117,8 +118,6 @@ void PageHost::compositor_process_reconnected(bool replaced_another_connection)
     m_compositor_lost = false;
     for (auto& [_, page] : m_pages)
         page->page().did_reconnect_compositor();
-    if (m_compositor_host)
-        m_compositor_host->register_animated_images_with_new_compositor();
     for (auto& [_, page] : m_pages)
         page->compositor_process_reconnected(replaced_another_connection);
     for (auto& [_, page] : m_pages)

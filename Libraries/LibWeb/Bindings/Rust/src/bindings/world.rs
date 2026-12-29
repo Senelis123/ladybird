@@ -176,6 +176,8 @@ unsafe impl libweb_rust::dom::bindings::OnMainThread for &BrandedCallContext<'_>
 
 impl CallContext<'_> {
     /// Runs the steps with a context of the same realm whose values carry a brand that no other call has.
+    /// NB: Each caller passes a closure of its own, so inlining this does not copy the steps.
+    #[inline(always)]
     pub(crate) fn with_brand<R>(&self, steps: impl for<'w> FnOnce(&mut BrandedCallContext<'w>) -> R) -> R {
         steps(&mut BrandedCallContext {
             call_context: CallContext::new(self.vm(), self.realm()),
@@ -214,7 +216,7 @@ impl<'w> BrandedCallContext<'w> {
         Object::new(argument)
     }
 
-    /// The promise that the C++ steps of an operation return, which is for the call alone, as script of the world of
+    /// The promise that the steps of an operation return, which is for the call alone, as script of the world of
     /// the call sees it: the promise itself if it is of that world, and else the promise of the realm of the call that
     /// mirrors it, which reports its rejection in place of the promise.
     pub(crate) fn operation_promise(&self, promise: Gc<raw::Promise>) -> Promise<'w> {
@@ -401,6 +403,12 @@ impl StoredPromise {
             cx.call_context(),
             promise_object(self.0),
         ))
+    }
+
+    /// The promise as load() returns it, for an operation that returns it for the call alone: the promise that mirrors
+    /// it in another world reports its rejection in its place.
+    pub(crate) fn load_as_operation_result<'w>(self, cx: &BrandedCallContext<'w>) -> Promise<'w> {
+        cx.operation_promise(promise_object(self.0))
     }
 
     /// The realm of the promise, which its reactions run in.

@@ -23,7 +23,7 @@ use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::{Domain, PARTITIONS};
-use cache::Cache;
+pub(crate) use cache::Cache;
 
 // All regions in a heap shrink together. Once published, this layout is
 // immutable, including when a region is exhausted or its pages discarded.
@@ -51,7 +51,7 @@ impl Layout {
     }
 
     const fn first_run_shard_stride(self) -> usize {
-        self.run_stride() - (classes::SHARDS - 1) * self.run_shard_stride()
+        self.run_stride() - (classes::RUN_SHARDS - 1) * self.run_shard_stride()
     }
 
     // Partitions are a power of two apart. If their runs all began at the
@@ -62,7 +62,15 @@ impl Layout {
         if self.run_stride() < 64 * 1024 * 1024 {
             0
         } else {
-            (2 * partition + 1) * 80 * 1024
+            // The odd multiples run out at 2 MiB, where the low bits start
+            // over. The even ones lie halfway between them.
+            const ODD_MULTIPLES: usize = 13;
+            let multiple = if partition < ODD_MULTIPLES {
+                2 * partition + 1
+            } else {
+                2 * (partition - ODD_MULTIPLES) + 2
+            };
+            multiple * 80 * 1024
         }
     }
 
@@ -129,13 +137,16 @@ pub struct Statistics {
 // using neighboring bins do not slow each other down.
 #[repr(align(64))]
 struct Lock<T> {
-    // Unlocked, locked, or locked with a thread waiting in the OS.
+    // Unlocked, locked, or locked with a thread waiting in the OS. On macOS,
+    // this is an os_unfair_lock, which is also unlocked if zero.
     state: AtomicU32,
     value: UnsafeCell<T>,
 }
 
 const UNLOCKED: u32 = 0;
+#[cfg(not(target_os = "macos"))]
 const LOCKED: u32 = 1;
+#[cfg(not(target_os = "macos"))]
 const CONTENDED: u32 = 2;
 
 // SAFETY: Only the thread holding the lock can access the value.
@@ -146,31 +157,74 @@ impl<T> Lock<T> {
     // only happens while a process exits. See os::is_exiting().
     #[inline]
     fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        struct Guard<'a>(&'a AtomicU32);
-        impl Drop for Guard<'_> {
+        struct Guard<'a, T>(&'a Lock<T>);
+        impl<T> Drop for Guard<'_, T> {
             #[inline]
             fn drop(&mut self) {
-                if self.0.swap(UNLOCKED, Ordering::Release) == CONTENDED {
-                    os::wake_one(self.0);
-                }
+                self.0.unlock();
             }
         }
-        if self
-            .state
-            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-            && !self.lock_contended()
-        {
+        if !self.try_lock() && !self.lock_contended() {
             return None;
         }
-        let _guard = Guard(&self.state);
+        let _guard = Guard(self);
         // SAFETY: Exclusively held until the guard drops.
         Some(f(unsafe { &mut *self.value.get() }))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[inline]
+    fn try_lock(&self) -> bool {
+        self.state
+            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[inline]
+    fn unlock(&self) {
+        if self.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
+            os::wake_one(&self.state);
+        }
+    }
+
+    // The kernel knows which thread holds an unfair lock. It lends that thread
+    // the priority of those that wait, which may otherwise wait for a thread
+    // that does not get to run.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn try_lock(&self) -> bool {
+        // SAFETY: The state is only used as an unfair lock, and does not move
+        // while one is held, as that borrows this lock.
+        unsafe { libc::os_unfair_lock_trylock(self.state.as_ptr().cast()) }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn unlock(&self) {
+        // SAFETY: As above. This thread holds the lock.
+        unsafe { libc::os_unfair_lock_unlock(self.state.as_ptr().cast()) };
+    }
+
+    // Spin briefly, as below, but let the kernel wait for the holder.
+    #[cfg(target_os = "macos")]
+    #[cold]
+    fn lock_contended(&self) -> bool {
+        for _ in 0..128 {
+            if self.state.load(Ordering::Relaxed) == UNLOCKED && self.try_lock() {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        // SAFETY: As above. This thread does not hold the lock.
+        unsafe { libc::os_unfair_lock_lock(self.state.as_ptr().cast()) };
+        true
     }
 
     // Spin briefly, as critical sections are short. A thread that keeps
     // spinning would take a core from the holder, which may be in the
     // kernel, so wait in the OS until the holder releases the lock.
+    #[cfg(not(target_os = "macos"))]
     #[cold]
     fn lock_contended(&self) -> bool {
         let mut spins = 0;
@@ -209,6 +263,9 @@ impl<T> Lock<T> {
 #[repr(C)]
 struct Shared {
     data: *mut u8,
+    // Derived from the layout, for the lookup of slab tags.
+    slab_count: usize,
+    partition_slabs_log2: u32,
     layout: Layout,
     page: usize,
     last_collection: AtomicUsize,
@@ -224,7 +281,7 @@ struct Shared {
     counters: Counters,
     pools: [Lock<bins::Pool>; PARTITIONS],
     bins: [Lock<bins::Bin>; classes::BINS],
-    runs: [Lock<runs::Runs>; classes::SHARDS * PARTITIONS],
+    runs: [Lock<runs::Runs>; classes::RUN_SHARDS * PARTITIONS],
 }
 
 // MADV_FREE_REUSE charges every resident page in its range to the
@@ -239,6 +296,8 @@ const REPLACE_THRESHOLD: usize = 1024 * 1024;
 struct Counters {
     // Empty slabs that still have their pages, in all bins.
     dirty_slabs: AtomicUsize,
+    // Empty slabs on the spare lists of all bins of each partition.
+    spare_slabs: [AtomicU32; PARTITIONS],
     // Thread caches created so far, which spreads them over the shards.
     caches: AtomicUsize,
     // The bins and runs of every shard up to this one are committed.
@@ -273,13 +332,16 @@ impl Shared {
         unsafe {
             let bins = (&raw mut (*state).bins).cast::<Lock<bins::Bin>>();
             let runs = (&raw mut (*state).runs).cast::<Lock<runs::Runs>>();
-            os::commit(
-                bins.add(shard * classes::COUNT).cast(),
-                classes::COUNT * size_of::<Lock<bins::Bin>>(),
-            ) && os::commit(
-                runs.add(shard * PARTITIONS).cast(),
-                PARTITIONS * size_of::<Lock<runs::Runs>>(),
-            )
+            (shard >= classes::BIN_SHARDS
+                || os::commit(
+                    bins.add(shard * classes::COUNT).cast(),
+                    classes::COUNT * size_of::<Lock<bins::Bin>>(),
+                ))
+                && (shard >= classes::RUN_SHARDS
+                    || os::commit(
+                        runs.add(shard * PARTITIONS).cast(),
+                        PARTITIONS * size_of::<Lock<runs::Runs>>(),
+                    ))
         }
     }
 
@@ -314,6 +376,32 @@ impl Shared {
         out[0]
     }
 
+    // Once a partition has handed out all of its slabs, let every bin of it use
+    // the empty slabs of the others. Returns whether that may help. This takes
+    // one bin lock at a time, so the caller must not hold any.
+    #[cold]
+    #[inline(never)]
+    fn share_empty_slabs(&self, partition: usize) -> bool {
+        match self.pools[partition].with(|pool| (pool.is_exhausted(self), pool.has_free_slab())) {
+            Some((true, false)) => {}
+            // Another thread may have been here since the request failed.
+            Some((_, has_free_slab)) => return has_free_slab,
+            None => return false,
+        }
+        // Do not visit all bins for each request once every slab is in use.
+        if self.counters.spare_slabs[partition].load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let mut found = false;
+        for shard in 0..self.shards_in_use().min(classes::BIN_SHARDS) {
+            let first = shard * classes::COUNT + partition * classes::CLASSES;
+            for i in first..first + classes::CLASSES {
+                found |= self.bin(i, |bin, r| bin.release_spares(r)).unwrap_or(false);
+            }
+        }
+        found
+    }
+
     #[inline(never)]
     fn put_one(&self, index: usize, p: *mut u8) {
         self.bin(index, |bin, r| bin.put(r, &[p]));
@@ -321,10 +409,12 @@ impl Shared {
 
     // The first PARTITIONS indices are the first shard of each partition.
     fn runs<R>(&self, index: usize, f: impl FnOnce(&mut runs::Runs, &runs::Region) -> R) -> Option<R> {
-        // SAFETY: The run regions follow the slabs in this reservation.
-        // Each is exclusively accessed under its own lock.
-        let region = unsafe { runs::Region::new(self, index) };
-        self.runs[index].with(|runs| f(runs, &region))
+        self.runs[index].with(|runs| {
+            // SAFETY: The run regions follow the slabs in this reservation.
+            // Each is exclusively accessed under its own lock.
+            let region = unsafe { runs.region(self, index) };
+            f(runs, &region)
+        })
     }
 
     // Threads get shards in order, so the others are still untouched.
@@ -332,12 +422,16 @@ impl Shared {
         1 + self.counters.last_shard.load(Ordering::Acquire)
     }
 
+    fn bins_in_use(&self, shards: usize) -> usize {
+        shards.min(classes::BIN_SHARDS) * classes::COUNT
+    }
+
     // Small layouts still shard the slab bins, but share one run region per domain.
     fn run_regions(&self, shards: usize) -> usize {
         if self.layout.run_shard_stride() == 0 {
             PARTITIONS
         } else {
-            shards * PARTITIONS
+            shards.min(classes::RUN_SHARDS) * PARTITIONS
         }
     }
 
@@ -529,7 +623,7 @@ impl Shared {
     // An idle sweep releases empty slabs that have been empty for a while.
     fn collect_at(&self, force: bool, now: usize) {
         let shards = self.shards_in_use();
-        for i in 0..shards * classes::COUNT {
+        for i in 0..self.bins_in_use(shards) {
             self.bin(i, |b, r| b.collect(r, self.page, force, now));
         }
         for i in 0..self.run_regions(shards) {
@@ -541,7 +635,7 @@ impl Shared {
         let mut total = Statistics::default();
         let mut assigned = 0usize;
         let shards = self.shards_in_use();
-        for i in 0..shards * classes::COUNT {
+        for i in 0..self.bins_in_use(shards) {
             assigned += self.bin(i, |b, _| b.statistics(i, &mut total)).unwrap_or(0);
         }
         for (i, pool) in self.pools.iter().enumerate() {
@@ -632,6 +726,8 @@ impl Allocator {
                     os::set_dumpable(base, layout.length(), false);
                     os::set_dumpable(base, size_of::<Shared>().next_multiple_of(page), true);
                     (*state).data = data;
+                    (*state).slab_count = layout.slab_bytes() / bins::SLAB_SIZE;
+                    (*state).partition_slabs_log2 = (layout.slab_stride / bins::SLAB_SIZE).ilog2();
                     (*state).layout = layout;
                     (*state).page = page;
                     self.state.store(state, Ordering::Release);
@@ -655,6 +751,16 @@ impl Allocator {
             let n = state.counters.caches.fetch_add(1, Ordering::Relaxed);
             cache.set_shard(state.open_shard(Cache::nth_shard(n)));
         }
+        Local { owner: self, cache }
+    }
+
+    /// Borrow the cache of another handle to this heap.
+    ///
+    /// # Safety
+    /// cache must be null or come from a live handle to this heap on this
+    /// thread. The result must not be dropped, as that destroys the cache.
+    #[inline(always)]
+    pub(crate) const unsafe fn local_with(&self, cache: *mut Cache) -> Local<'_> {
         Local { owner: self, cache }
     }
 
@@ -748,10 +854,14 @@ pub struct Local<'a> {
 }
 
 impl Local<'_> {
+    pub(crate) const fn cache(&self) -> *mut Cache {
+        self.cache
+    }
+
     #[inline]
-    fn shard(&self) -> usize {
+    fn run_shard(&self) -> usize {
         // SAFETY: Only this thread can access the cache.
-        unsafe { self.cache.as_ref() }.map_or(0, Cache::shard)
+        unsafe { self.cache.as_ref() }.map_or(0, Cache::run_shard)
     }
 
     /// Allocate raw storage in a domain, for compatibility code and replay.
@@ -767,24 +877,43 @@ impl Local<'_> {
         };
         let partition = domain as usize;
         let Some(i) = classes::index(partition, size, alignment) else {
-            return state.large_in(self.shard(), partition, size, alignment);
+            return state.large_in(self.run_shard(), partition, size, alignment);
         };
         // SAFETY: Only this thread can access the cache, and no client
         // code runs while a mutable reference is held.
-        let p = if let Some(cache) = unsafe { self.cache.as_mut() } {
-            cache.take(state, i)
-        } else {
-            state.take_one(i)
+        let Some(p) = (unsafe { self.cache.as_mut() }).and_then(|cache| cache.take(i)) else {
+            return Self::refill_and_allocate(self.cache, state, i, size, alignment);
         };
+        // SAFETY: p was assigned from a slab in this heap.
+        unsafe { bins::activate(state, p) };
+        p
+    }
+
+    // The stack for this class is empty, or there is no cache.
+    // NB: This takes the cache rather than the handle, which callers then
+    //     need not have in memory.
+    #[cold]
+    #[inline(never)]
+    fn refill_and_allocate(cache: *mut Cache, state: &Shared, i: usize, size: usize, alignment: usize) -> *mut u8 {
+        let refill = || {
+            // SAFETY: As above.
+            match unsafe { cache.as_mut() } {
+                Some(cache) => cache.refill(state, i),
+                None => state.take_one(i),
+            }
+        };
+        let mut p = refill();
+        if p.is_null() && state.share_empty_slabs(i / classes::CLASSES) {
+            p = refill();
+        }
         if p.is_null() {
             // Exhausting the slab pool must not lose the alignment that
             // would have been provided by the slab base and stride.
-            state.large(partition, size, alignment)
-        } else {
-            // SAFETY: p was assigned from a slab in this heap.
-            unsafe { bins::activate(state, p) };
-            p
+            return state.large(i / classes::CLASSES, size, alignment);
         }
+        // SAFETY: p was assigned from a slab in this heap.
+        unsafe { bins::activate(state, p) };
+        p
     }
 
     /// Untyped requests have natural alignment up to 16 bytes.

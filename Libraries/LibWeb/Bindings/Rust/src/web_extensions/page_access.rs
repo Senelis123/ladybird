@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::Utf16String;
 use libjs_rust::api::{
     Array, Attribute, DEFAULT_ATTRIBUTES, EcmascriptFunctionObject, ErrorKind, Gc, MarkedVec, NativeFunction, Object,
     PropertyAttributes, PropertyKey, Realm, ThrowCompletionOr, Value, Vm, call, construct,
@@ -19,7 +18,7 @@ use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::interface_prototype_object;
 use crate::bindings::realm_data::{realm_data, wrapper_world_if_set_up};
 use crate::bindings::world::same_platform_object_in_realm;
-use crate::bindings::wrapper::web_bindings_node_interface_names;
+use crate::bindings::wrapper::NODE_INTERFACE_NAMES;
 use crate::html::structured_serialize::clone_with_local_objects;
 
 impl Membrane {
@@ -98,7 +97,7 @@ pub(super) fn install(vm: &Vm, realm: Gc<Realm>) {
     define(vm, opaque_handler, "get", Value::from_object(get.upcast::<Object>()));
     let (membrane, global) = Membrane::new(vm, realm, page, Some(opaque_handler));
     define(vm, realm.global_object(), "wrappedJSObject", Value::from_object(global));
-    let node = interface_prototype_object(realm, web_bindings_node_interface_names[NodeClassId::Node.index()]);
+    let node = interface_prototype_object(realm, NODE_INTERFACE_NAMES[NodeClassId::Node.index()]);
     let key = PropertyKey::from_utf8("wrappedJSObject");
     let getter = NativeFunction::create(
         vm,
@@ -223,10 +222,8 @@ pub(super) fn invoke_export(
         };
         call(vm, function, this, &arguments.values())
     };
-    let result = result.map_err(|_| {
-        Exception::Dom("InvalidStateError", Utf16String::from_utf8("An exception was thrown"))
-            .throw_in_current_realm(vm)
-    })?;
+    let result = result
+        .map_err(|_| Exception::dom("InvalidStateError", "An exception was thrown").throw_in_current_realm(vm))?;
     if result.is_object()
         && let Some(wrapper) = same_platform_object_in_realm(vm, membrane.user_script_realm, result.as_object())
     {

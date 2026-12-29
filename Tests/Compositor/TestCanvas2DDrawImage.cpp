@@ -5,11 +5,9 @@
  */
 
 #include <Compositor/CanvasHost.h>
-#include <Compositor/CanvasSurfaceRegistry.h>
 #include <Compositor/PaintingSurface.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaPainter.h>
-#include <LibCompositing/DisplayList/RegisteredImageFrames.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibTest/TestCase.h>
@@ -24,13 +22,13 @@ namespace {
 class Resources final : public Compositor::PainterResources {
 public:
     RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context() const override { return skia_backend_context_of_canvas; }
-    Gfx::Font const* font(Compositing::FontResourceId) const override { return nullptr; }
-    Compositing::RegisteredImageFrame const* image_frame(Compositing::ImageFrameResourceId) const override { return registered_image_frame.ptr(); }
-    sk_sp<SkImage> image_of_image_frame(Compositing::RegisteredImageFrame const& image_frame, Compositing::ImageFrameResourceId) const override
+    Gfx::FFI::FontFacts const* font(Compositing::FontResourceId) const override { return nullptr; }
+    Optional<Compositor::DrawnImageFrame> image_frame(Compositing::ImageFrameResourceId) const override { return drawn_image_frame; }
+    sk_sp<SkImage> image_of_image_frame(Gfx::DecodedImageFrame const& frame, Compositing::ImageFrameResourceId) const override
     {
-        return Compositor::image_of_canvas_image_frame(image_frame.frame(), skia_backend_context_of_canvas);
+        return Compositor::image_of_canvas_image_frame(frame, skia_backend_context_of_canvas);
     }
-    sk_sp<SkImage> image_of_canvas(Compositing::CanvasId) const override { return nullptr; }
+    sk_sp<SkImage> image_of_canvas(Gfx::PaintingSurface const&) const override { return nullptr; }
     sk_sp<SkImage> image_of_video_frame(Media::VideoSinkHandle, LadybirdMediaRustVideoFrame const*, Gfx::IntSize& picture_size) const override
     {
         picture_size = video_frame_picture_size;
@@ -38,7 +36,7 @@ public:
     }
 
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context_of_canvas;
-    RefPtr<Compositing::RegisteredImageFrame> registered_image_frame;
+    Optional<Compositor::DrawnImageFrame> drawn_image_frame;
     sk_sp<SkImage> video_frame_image;
     Gfx::IntSize video_frame_picture_size;
 };
@@ -49,7 +47,7 @@ void draw_image(Compositor::SkiaPainter& painter, Compositing::RustFFI::FfiImage
     draw.src_rect = src_rect;
     draw.dst_rect = dst_rect;
     draw.scaling_mode = scaling_mode;
-    draw.compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::SourceOver;
+    draw.blend.compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::SourceOver;
     draw.opacity = 1;
     auto raster_painter = painter.raster_painter();
     auto draw_found_image = [&](void const* image) { raster_painter.draw_image(raster_painter.context, image, &draw); };
@@ -59,7 +57,7 @@ void draw_image(Compositor::SkiaPainter& painter, Compositing::RustFFI::FfiImage
 struct CanvasPainting {
     CanvasPainting(Resources const& resources, Gfx::IntSize size)
         : surface(MUST(Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, resources.skia_backend_context())))
-        , painter(*surface, { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = surface->rect(), .allows_lcd_text = false }, resources, { .colors_are_in_surface_color_space = true, .draws_text_unhinted_and_uncached = true })
+        , painter(*surface, { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = surface->rect(), .shown_rect = surface->rect(), .allows_lcd_text = false }, resources, { .colors_are_in_surface_color_space = true, .draws_text_unhinted_and_uncached = true })
     {
     }
 
@@ -81,7 +79,7 @@ TEST_CASE(drawing_strips_of_one_image_reuses_its_gpu_texture)
     auto frame = MUST(Gfx::DecodedImageFrame::create(*source));
     Resources resources;
     resources.skia_backend_context_of_canvas = context;
-    resources.registered_image_frame = make_ref_counted<Compositing::RegisteredImageFrame>(frame);
+    resources.drawn_image_frame = Compositor::DrawnImageFrame { .frame = &frame, .natural_size = frame.size() };
     CanvasPainting painting(resources, { 2, 1 });
 
     Compositing::RustFFI::FfiImageSource image_frame {};
@@ -204,12 +202,9 @@ TEST_CASE(a_webgl_canvas_drawn_into_a_2d_canvas_is_read_before_its_next_frame)
         return;
     }
 
-    Compositor::CanvasSurfaceRegistry canvas_surface_registry;
-    Compositor::CanvasHost host(context, canvas_surface_registry);
+    Compositor::CanvasHost host(context);
     Compositing::CanvasId const webgl_canvas { 1 };
-    Compositing::CanvasId const canvas_2d { 2 };
     VERIFY(host.create_webgl_context(webgl_canvas, Compositing::WebGL::WebGLVersion::WebGL2, {}, { 1, 1 }));
-    VERIFY(host.create_2d_context(canvas_2d, { 1, 1 }, true, false, {}));
 
     // WebGL draws into its color buffers outside Skia, and moves on to the next buffer with each frame.
     u32 const gl_framebuffer = 0x8D40;
@@ -221,22 +216,23 @@ TEST_CASE(a_webgl_canvas_drawn_into_a_2d_canvas_is_read_before_its_next_frame)
         reinterpret_cast<void (*)(u32, u32)>(gl_function("glBindFramebuffer"))(gl_framebuffer, gl_context.default_framebuffer());
         reinterpret_cast<void (*)(float, float, float, float)>(gl_function("glClearColor"))(color.red() / 255.f, color.green() / 255.f, color.blue() / 255.f, 1);
         reinterpret_cast<void (*)(u32)>(gl_function("glClear"))(gl_color_buffer_bit);
-        host.present_webgl_context(webgl_canvas, false, false);
+        Compositor::RustFFI::FfiCanvasSurface shown_surface {};
+        host.present_webgl_context(webgl_canvas, false, false, shown_surface);
+        return shown_surface.painting_surface;
     };
-    present_webgl_frame(Gfx::Color::Red);
 
-    Compositing::RegisteredImageFrames image_frames;
     Compositing::RustFFI::FfiImageSource source {};
     source.kind = Compositing::RustFFI::ImageSourceKind::Canvas;
-    source.canvas_id = webgl_canvas;
-    draw_image(host.begin_2d_painting(canvas_2d, image_frames), source, { 0, 0, 1, 1 }, { 0, 0, 1, 1 }, Gfx::ScalingMode::NearestNeighbor);
-    EXPECT(host.end_2d_painting_reporting_whether_it_read_gpu_pixels_that_change_outside_skia());
-    host.flush_2d_contexts({ &canvas_2d, 1 });
+    source.surface = const_cast<Gfx::PaintingSurface*>(present_webgl_frame(Gfx::Color::Red));
+    auto canvas_2d = MUST(Gfx::PaintingSurface::try_create_with_size({ 1, 1 }, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, context));
+    draw_image(*host.create_2d_painter(canvas_2d), source, { 0, 0, 1, 1 }, { 0, 0, 1, 1 }, Gfx::ScalingMode::NearestNeighbor);
+    // The core submits what reads a WebGL canvas before it plays anything more.
+    canvas_2d->flush_and_submit();
     for (int frame = 0; frame < 4; ++frame)
         present_webgl_frame(Gfx::Color::Green);
 
-    u32 pixel = 0;
-    VERIFY(host.read_back_canvas_2d_pixels(canvas_2d, { 0, 0, 1, 1 }, Gfx::AlphaType::Premultiplied, {}, { reinterpret_cast<u8*>(&pixel), sizeof(pixel) }).has_value());
-    EXPECT_EQ(Gfx::Color::from_bgra(pixel), Gfx::Color(Gfx::Color::Red));
+    auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 1, 1 }));
+    canvas_2d->read_into_bitmap(*bitmap);
+    EXPECT_EQ(bitmap->get_pixel(0, 0), Gfx::Color(Gfx::Color::Red));
 }
 #endif
