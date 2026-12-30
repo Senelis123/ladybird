@@ -162,6 +162,7 @@ pub struct ParseContext<'a> {
     pub is_substituted_value: bool,
     pub contains_attr_tainted_values: bool,
     pub is_ua_style_sheet: bool,
+    pub is_content_blocker: bool,
     pub value_contexts: ak::Span<'a, FfiValueParsingContext<'a>>,
     pub declared_namespaces: Option<&'a crate::css::rule::NativeNamespaceContext>,
     pub document_url: ak::Span<'a, u8>,
@@ -187,6 +188,7 @@ impl Default for ParseContext<'_> {
             is_substituted_value: false,
             contains_attr_tainted_values: false,
             is_ua_style_sheet: false,
+            is_content_blocker: false,
             value_contexts: ak::Span::default(),
             declared_namespaces: None,
             document_url: ak::Span::default(),
@@ -4099,6 +4101,7 @@ pub(crate) fn parse_initial_value(property: u16) -> Option<StyleValueArc> {
         is_substituted_value: false,
         contains_attr_tainted_values: false,
         is_ua_style_sheet: false,
+        is_content_blocker: false,
         value_contexts: ak::Span::new(std::slice::from_ref(&property_context)),
         declared_namespaces: None,
         document_url: ak::Span::default(),
@@ -6848,7 +6851,7 @@ pub fn parse_attribute_as_css_value(
 
 /// A single property outside any rule. Relative URLs stay relative here. The
 /// declaration's resource context resolves them when computing its style.
-pub(crate) fn parse_standalone_property_value(
+pub fn parse_standalone_property_value(
     in_quirks_mode: bool,
     is_svg_presentation_attribute: bool,
     property_id: u16,

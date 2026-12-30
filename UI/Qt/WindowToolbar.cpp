@@ -864,6 +864,15 @@ static constexpr int toolbar_edge_margin(bool has_custom_window_controls)
     return has_custom_window_controls ? 0 : TOOLBAR_HORIZONTAL_MARGIN;
 }
 
+// Without window controls before it, the Ladybird button in the sidebar slot starts the toolbar. The button's room for
+// its focus ring then takes part of the margin, as it does in the open sidebar, so that the button keeps its place.
+static constexpr int toolbar_leading_margin(bool window_controls_lead, bool sidebar_slot_is_shown)
+{
+    if (window_controls_lead)
+        return toolbar_edge_margin(!use_native_macos_window_controls());
+    return sidebar_slot_is_shown ? TOOLBAR_HORIZONTAL_MARGIN - LADYBIRD_BUTTON_FOCUS_RING_ROOM : TOOLBAR_HORIZONTAL_MARGIN;
+}
+
 static constexpr int DOWNLOADS_POPOVER_WIDTH = 380;
 static constexpr size_t DOWNLOADS_POPOVER_FULLY_VISIBLE_ROWS = 3;
 static constexpr int DOWNLOAD_LINK_CLICK_GRACE_PERIOD_MS = 1000;
@@ -1386,7 +1395,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
         auto const native_controls_width = NATIVE_MACOS_WINDOW_CONTROLS_WIDTH + NATIVE_MACOS_WINDOW_CONTROLS_GAP;
         m_window_controls = create_window_controls_spacer(*m_toolbar, "LadybirdToolbarWindowControls", { native_controls_width, 38 });
     } else {
-        auto window_control_buttons = create_window_control_buttons(*m_toolbar, "LadybirdToolbarWindowControls", { 16, 16 }, { 38, 38 });
+        auto window_control_buttons = create_window_control_buttons(*m_toolbar, "LadybirdToolbarWindowControls", { 16, 16 }, window_control_button_size());
         m_window_controls = window_control_buttons.container;
         m_minimize_window_button = window_control_buttons.minimize;
         m_maximize_window_button = window_control_buttons.maximize;
@@ -1719,7 +1728,7 @@ void WindowToolbar::update_field_panel()
     auto margins_at_rest = field_margins_at_rest();
     auto field_height = m_location_edit_container->sizeHint().height() - m_location_edit_layout->contentsMargins().top() - m_location_edit_layout->contentsMargins().bottom();
     // In the sidebar the focus ring extends into the space below the navigation buttons.
-    auto overlap = m_arrangement == ToolbarArrangement::Sidebar ? margins_at_rest.top() : 0;
+    auto overlap = m_arrangement == ToolbarArrangement::Sidebar ? field_overlap_in_sidebar() : 0;
     m_field_slot->setFixedHeight(field_height + margins_at_rest.top() + margins_at_rest.bottom() - overlap);
     if (!m_field_slot->isVisible()) {
         m_field_panel->hide();
@@ -1901,6 +1910,18 @@ int WindowToolbar::toolbar_height(bool)
     return browser_chrome_layout_policy().toolbar_height;
 }
 
+// The window controls fill the toolbar's height, so that they reach the top of the window as well as its side.
+QSize WindowToolbar::window_control_button_size()
+{
+    return { browser_chrome_layout_policy().toolbar_height, browser_chrome_layout_policy().toolbar_height };
+}
+
+// In the sidebar, the room for the address field's focus ring reaches this far into the row above the field.
+int WindowToolbar::field_overlap_in_sidebar()
+{
+    return TOOLBAR_LOCATION_FOCUS_RING_ROOM;
+}
+
 BrowserWindow& WindowToolbar::browser_window() const
 {
     return as<BrowserWindow>(*window());
@@ -2033,6 +2054,11 @@ QToolButton* WindowToolbar::create_navigation_history_toolbar_button(QWidget& pa
     return button;
 }
 
+int WindowToolbar::toolbar_left_margin() const
+{
+    return toolbar_leading_margin(m_window_controls_visible && m_window_controls_on_left, !m_sidebar_slot->isHidden()) + m_leading_room;
+}
+
 int WindowToolbar::toolbar_right_margin() const
 {
     if (!use_native_macos_window_controls() && m_window_controls_visible && !m_window_controls_on_left)
@@ -2066,7 +2092,7 @@ void WindowToolbar::set_window_controls_visible(bool visible)
     m_window_controls_separator->setVisible(has_custom_window_controls);
     m_window_controls->setVisible(has_native_window_controls || has_custom_window_controls);
     m_toolbar->setFixedHeight(toolbar_height(visible));
-    m_toolbar->layout()->setContentsMargins(toolbar_edge_margin(has_custom_window_controls && m_window_controls_on_left), 0, toolbar_right_margin(), 0);
+    m_toolbar->layout()->setContentsMargins(toolbar_left_margin(), 0, toolbar_right_margin(), 0);
     m_toolbar->layout()->invalidate();
 }
 
@@ -2077,15 +2103,14 @@ int WindowToolbar::lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons
 {
     auto toolbar_spacing = m_toolbar->layout()->spacing();
     auto controls_lead = window_controls_visible && m_window_controls_on_left;
-    auto lead = toolbar_edge_margin(!use_native_macos_window_controls() && controls_lead);
+    auto lead = toolbar_leading_margin(controls_lead, true);
     if (controls_lead) {
         lead += m_window_controls->sizeHint().expandedTo(m_window_controls->minimumSize()).width() + toolbar_spacing;
         if constexpr (!use_native_macos_window_controls())
             lead += m_window_controls_separator->width() + toolbar_spacing;
     }
-    // Custom window controls take the place of the leading margin, so the lead counts from the margin the toolbar has
-    // now.
-    lead -= toolbar_edge_margin(!use_native_macos_window_controls() && m_window_controls_visible && m_window_controls_on_left);
+    // The leading margin depends on what starts the toolbar, so the lead counts from the margin the toolbar has now.
+    lead -= toolbar_left_margin() - m_leading_room;
 
     auto slot_width = m_sidebar_slot->layout()->sizeHint().width();
     auto slot_spacing = m_sidebar_slot->layout()->spacing();
@@ -2099,14 +2124,18 @@ int WindowToolbar::lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons
 // While the sidebar opens or closes, the toolbar's contents keep clear of where the collapsed sidebar's buttons sit.
 void WindowToolbar::set_leading_room(int room)
 {
+    m_leading_room = room;
+    update_left_margin();
+}
+
+void WindowToolbar::update_left_margin()
+{
     if (m_arrangement == ToolbarArrangement::Sidebar)
         return;
-    auto has_custom_window_controls = !use_native_macos_window_controls() && m_window_controls_visible;
-    auto left_margin = toolbar_edge_margin(has_custom_window_controls && m_window_controls_on_left) + room;
     auto margins = m_toolbar->layout()->contentsMargins();
-    if (margins.left() == left_margin)
+    if (margins.left() == toolbar_left_margin())
         return;
-    margins.setLeft(left_margin);
+    margins.setLeft(toolbar_left_margin());
     m_toolbar->layout()->setContentsMargins(margins);
     // NB: The toolbar moves along with the sidebar's edge at once, so its contents must too, or they lag a frame behind.
     m_toolbar->layout()->activate();
@@ -2114,6 +2143,8 @@ void WindowToolbar::set_leading_room(int room)
 
 void WindowToolbar::activate_layout()
 {
+    // The margin depends on whether the sidebar slot is shown.
+    update_left_margin();
     m_toolbar->layout()->activate();
 }
 
@@ -2336,7 +2367,7 @@ void WindowToolbar::update_extensions_button()
     }
     auto show_state = [&](QToolButton& button, Hub::ExtensionAction const& action) {
         auto const& state = extension_action_state(action, tab_id);
-        auto icon = icon_of_extension_action(state);
+        auto icon = icon_of_extension_action(state, Theme::chrome(*this).toolbar);
         if (icon.isNull())
             icon = create_chrome_icon(ChromeIcon::Extensions, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE);
         // NB: A button that the extension disabled for the tab shows so, but stays enabled for its context menu.
@@ -2437,7 +2468,7 @@ void WindowToolbar::show_extension_button_menu(String const& extension_id)
 
 static void show_extension_menu_row_state(QToolButton& open_button, Hub::ExtensionActionState const& state, bool can_open)
 {
-    open_button.setIcon(icon_of_extension_action(state));
+    open_button.setIcon(icon_of_extension_action(state, Theme::panel().surface));
     open_button.setToolTip(qstring_from_ak_string(state.title));
     open_button.setEnabled(can_open);
 }
@@ -2532,6 +2563,13 @@ void WindowToolbar::show_extensions_menu()
     if (has_rows)
         m_extensions_menu->addSeparator();
     QObject::connect(m_extensions_menu->addAction("Manage Extensions"), &QAction::triggered, Application::the().open_extensions_action(), &QAction::trigger);
+
+    // Ladybird has no separate Tools menu. Show the extensions' tools alongside their toolbar actions.
+    if (tab_id.has_value()) {
+        auto request_id = allocate_browser_menu_request_id();
+        auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ViewToolsMenuItems>(*tab_id, request_id);
+        add_extension_menus(*m_extensions_menu, m_tab->view(), ExtensionMenuLocation::Tools, response ? response->take_menus() : Vector<WebView::ExtensionMenu> {}, request_id);
+    }
 
     auto below = m_arrangement == ToolbarArrangement::Row;
     auto position = m_extensions_button->mapToGlobal(below ? m_extensions_button->rect().bottomLeft() : m_extensions_button->rect().topLeft());

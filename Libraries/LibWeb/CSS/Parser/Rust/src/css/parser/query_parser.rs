@@ -1764,6 +1764,7 @@ impl FfiQueryHandle {
                 if let Some(value) = value.parsed_in(kind, FeatureValueQuery::ContainerSize) {
                     let dependencies = crate::css::style_compute::collect_external_value_dependencies(value);
                     reads.own |= dependencies.font_metric_relative_length;
+                    reads.ideographic_advance |= dependencies.ideographic_advance_relative_length;
                     reads.root |= dependencies.root_font_reads == crate::css::style_compute::RootFontReads::Metrics;
                 }
             }
@@ -2292,6 +2293,7 @@ fn media_value_parse_context<'a>(value_context: &'a FfiValueParsingContext<'a>) 
         is_substituted_value: false,
         contains_attr_tainted_values: false,
         is_ua_style_sheet: false,
+        is_content_blocker: false,
         value_contexts: ak::Span::new(std::slice::from_ref(value_context)),
         declared_namespaces: None,
         document_url: ak::Span::default(),

@@ -610,7 +610,7 @@ impl Op<'_> {
             Op::Jump { .. } | Op::Unreachable => OpInfo::control(I::NONE),
             Op::Branch { condition, .. } => OpInfo::control(I::Exactly(condition.input_reprs())),
             Op::BranchTruthy { .. } | Op::Return => OpInfo::control(I::TAGGED),
-            Op::BranchOnPc { .. } => OpInfo::control(I::INT32),
+            Op::BranchOnPc { .. } | Op::Int32Switch { .. } => OpInfo::control(I::INT32),
             Op::ShapeSwitch { .. } => OpInfo::control(I::OBJECT)
                 .with_properties(P::reading(Locations::SHAPES))
                 .exiting(ExitKind::BadShape),
@@ -791,6 +791,14 @@ impl Op<'_> {
 
     pub fn properties(&self) -> NodeProperties {
         self.info().properties()
+    }
+
+    /// Whether this op clobbers the caller-saved registers. Lowering
+    /// asks this of every node without needing its other effects.
+    #[inline]
+    pub fn is_call(&self) -> bool {
+        let info = self.info();
+        matches!(info.inputs, Inputs::HelperCall(_)) || info.fixed_properties.is_call
     }
 
     /// Why this node exits to the interpreter, if it can exit eagerly.

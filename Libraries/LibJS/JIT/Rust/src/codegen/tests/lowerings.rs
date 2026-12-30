@@ -2385,6 +2385,7 @@ fn global_variables_the_snapshot_knows() {
         bits,
         cell: None,
         is_plain_object: false,
+        stable_shape: None,
         intrinsic: None,
         inline_executable: None,
         typed_array: None,
@@ -2557,6 +2558,7 @@ fn instance_of_global_functions_walks_prototype_chains() {
                     inline_executable: None,
                     cell: None,
                     is_plain_object: false,
+                    stable_shape: None,
                     intrinsic: None,
                     typed_array: None,
                     has_instance: Some(OrdinaryHasInstanceSnapshot {
@@ -5104,6 +5106,50 @@ fn typeof_of_every_kind_of_value() {
     assert_eq!(type_of(object_value(&PLAIN_OBJECTS[0])), strings.object);
     assert_eq!(type_of(object_value(&HTMLDDA_OBJECT)), strings.undefined);
     assert_eq!(type_of(fake_function(None)), strings.function);
+
+    // A callable with [[IsHTMLDDA]] is "undefined" even when branching
+    // directly on the type test.
+    let callable = [0, u64::from(HTMLDDA_FLAG | FUNCTION_FLAG), 0, 0];
+    let program = assemble(|label| {
+        vec![
+            Instruction::Enter,
+            Instruction::Typeof {
+                dst: r(5),
+                src: argument(0),
+            },
+            compare_jump_instruction(
+                Comparison::StrictlyEquals,
+                r(5),
+                OperationInput::Operand(c(1)),
+                false,
+                label(3),
+                label(4),
+            ),
+            Instruction::Return { value: c(1) },
+            Instruction::Return { value: c(0) },
+        ]
+    });
+    for kind in [strings.undefined, strings.object, strings.function] {
+        let (result, _) = run_program_with_snapshot(
+            &program,
+            &[object_value(&callable)],
+            |snapshot| {
+                snapshot.runtime.layout.typeof_strings = strings;
+                let constants = snapshot.executables[0].constants;
+                snapshot[constants][1] = kind;
+            },
+            |_| {},
+        );
+        assert_eq!(result.status, RETURNED);
+        assert_eq!(
+            result.value,
+            if kind == strings.undefined {
+                kind
+            } else {
+                value::int32(0)
+            }
+        );
+    }
 }
 
 fn keyed_cache_index(shape: u64, name: u64) -> usize {

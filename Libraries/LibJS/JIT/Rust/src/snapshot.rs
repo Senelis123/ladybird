@@ -118,15 +118,18 @@ pub struct ExecutableSnapshot {
     /// `FunctionFrameFields`), if known, for code that pushes frames of it.
     /// For index 0, those of the compiled function.
     pub function_fields: Option<FunctionFrameFields>,
-    /// The `[[Environment]]` of `function`, which stays the same for the
-    /// function's lifetime. Inlining candidates need no function
-    /// environment, so it is the lexical and variable environment of their
-    /// frames.
-    pub environment: Option<CellId>,
+    /// The `[[PrivateEnvironment]]` of an ECMAScript inlining candidate.
+    /// Like `function_fields.environment`, it is fixed for that function,
+    /// but other closures of the same executable can have a different one.
+    pub private_environment: Option<CellId>,
     /// Object values of captured bindings at compile time. Each load must
     /// check the value before using it as a constant, since bindings and
     /// the environments of other closures sharing the executable may differ.
     pub captured_bindings: List<(EnvironmentCoordinate, GlobalValueSnapshot)>,
+    /// The captured bindings that keep the value they had at compile time,
+    /// in all frames of the executable. None of them is in
+    /// `captured_bindings`.
+    pub final_bindings: List<FinalBindingSnapshot>,
     /// What the imports that the `GetImport` instructions read give, as far as it is known.
     pub imports: List<ImportSnapshot>,
     /// What the exports give that `GetById` instructions read from imported module namespace objects.
@@ -265,6 +268,22 @@ pub enum ModuleBindingSnapshot {
     },
 }
 
+/// A captured binding that keeps its value while the dependencies
+/// `OnlyClosure(shared_data)` and `CapturedBindingUnassigned { environment,
+/// index }` hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalBindingSnapshot {
+    pub coordinate: EnvironmentCoordinate,
+    pub value: GlobalValueSnapshot,
+    /// The shared data of the function whose frames find the binding at
+    /// `coordinate`.
+    pub shared_data: CellId,
+    /// The environment the binding is in.
+    pub environment: CellId,
+    /// Whether the binding can never be assigned.
+    pub is_immutable: bool,
+}
+
 /// The value of a global variable when the snapshot was taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalValueSnapshot {
@@ -276,6 +295,8 @@ pub struct GlobalValueSnapshot {
     /// Whether the value is an object of the class of plain objects, whose only own string-keyed properties are those
     /// of its shape. The class of an object never changes.
     pub is_plain_object: bool,
+    /// The object's shape, if the code may depend on it staying stable.
+    pub stable_shape: Option<CellId>,
     /// Which intrinsic the value is, if it is one the compiler knows.
     pub intrinsic: Option<Intrinsic>,
     /// The snapshot executable of the value, if it is a function whose
@@ -2616,7 +2637,8 @@ pub struct RuntimeOffsets {
     pub ecmascript_function_flag_has_rare_data: u32,
 }
 
-/// How much one compile job inlines, in bytecode instructions of the callees.
+/// How much one compile job inlines, in bytecode instructions of the callees,
+/// where `bytecode::InliningCost` counts them for the maximum and the budget.
 /// The default inlines nothing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InliningLimits {
@@ -2784,6 +2806,7 @@ rows! {
     proxy_gets: ProxyGetSnapshot,
     keyed_feedback: KeyedFeedbackSnapshot,
     captured_bindings: (EnvironmentCoordinate, GlobalValueSnapshot),
+    final_bindings: FinalBindingSnapshot,
     imports: ImportSnapshot,
     namespace_exports: NamespaceExportSnapshot,
     object_shape_caches: Option<ShapeSnapshot>,

@@ -915,6 +915,7 @@ void BrowserWindow::on_devtools_disabled()
 Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab activate_tab, TabLocation location)
 {
     auto& tab = create_new_tab(activate_tab, location);
+    m_tabs_container->prepare_hidden_tab_for(tab, url);
     tab.navigate(url);
     return tab;
 }
@@ -978,6 +979,7 @@ void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activa
         return;
     }
     auto& duplicate = insert_new_tab(*tab, activate_tab, TabLocation::after_tab(source_tab), {});
+    m_tabs_container->prepare_hidden_tab_for(duplicate, fallback_url);
     if (!history.has_value() || duplicate.view().restore_session_history_from_snapshot(history.release_value()).is_error())
         duplicate.navigate(fallback_url);
 }
@@ -1060,6 +1062,7 @@ Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int 
         set_current_tab(tab);
     m_tabs_container->insert_tab(index, tab, "New Tab");
     initialize_tab(tab);
+    m_tabs_container->prepare_hidden_tab_for(*tab, restored.url);
 
     auto history = session().load_tab_history(restored.tab_id);
     if (!history.has_value() || tab->view().restore_session_history_from_snapshot(history.release_value()).is_error())
@@ -2103,6 +2106,7 @@ void BrowserWindow::update_chrome_style()
 {
     if (auto* panel = m_tabs_container->extension_side_panel())
         panel->update_chrome_style();
+    update_extension_side_panel_header();
     menuBar()->setStyleSheet(ChromeStyle::menu_bar_style_sheet(Theme::chrome_palette(*this)));
     if (m_ladybird_menu_zoom_row)
         m_ladybird_menu_zoom_row->update_style();
@@ -2881,7 +2885,7 @@ void BrowserWindow::update_extension_side_panel_header()
         return;
     auto tab_id = m_current_tab ? Optional<u64> { m_current_tab->view().view_id() } : Optional<u64> {};
     auto const& state = extension_action_state(*sidebar, tab_id);
-    panel->set_header(qstring_from_ak_string(state.title), icon_of_extension_action(state));
+    panel->set_header(qstring_from_ak_string(state.title), icon_of_extension_action(state, panel->palette().color(QPalette::Window)));
 }
 
 void BrowserWindow::close_extension_side_panel(ExtensionSidePanel& panel)

@@ -53,6 +53,7 @@
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/ExtensionIdle.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -2033,6 +2034,17 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
     case ExtensionAPIAnswer::Kind::DetectLanguage:
         detect_extension_text_language(answer.value, move(reply));
         break;
+    case ExtensionAPIAnswer::Kind::Omnibox:
+        if (extension->omnibox_keyword().is_empty()) {
+            reply("The extension has no address bar keyword"_string, {});
+            break;
+        }
+        if (function_name == "setDefaultSuggestion"sv)
+            ExtensionOmnibox::set_default_suggestion(*extension, move(answer.value));
+        else
+            ExtensionOmnibox::suggest(*extension, answer.value);
+        reply({}, "null"_string);
+        break;
     case ExtensionAPIAnswer::Kind::Notification:
         NotificationManager::the().handle_extension_request(*extension, id(), function_name, answer.value, move(reply));
         break;
@@ -2168,6 +2180,7 @@ void WebContentPage::did_send_content_script_api_request(Web::HTML::CrossProcess
         ExtensionPorts::disconnect(*extension, { this, document_id, extension_uuid }, reply, answer.port_id);
         break;
     case ExtensionAPIAnswer::Kind::Notification:
+    case ExtensionAPIAnswer::Kind::Omnibox:
     case ExtensionAPIAnswer::Kind::Reload:
     case ExtensionAPIAnswer::Kind::LaunchWebAuthFlow:
     case ExtensionAPIAnswer::Kind::ResolveHost:
@@ -3541,6 +3554,8 @@ void WebContentPage::did_request_close_of_traversable(Web::HTML::CrossProcessId 
     auto endpoint = endpoint_hosting_navigable_represented_by(navigable_id);
     if (!endpoint)
         return;
+    if (auto view = traversable().view(); view.has_value())
+        view->end_extension_discard();
     endpoint->async_close_traversable_from_script(navigable_id);
 }
 
@@ -4941,7 +4956,7 @@ Messages::WebContentClient::DidRequestNewWebViewResponse WebContentPage::did_req
 
     auto environment_id = traversable.active_document().relevant_global_object().relevant_settings_object().id();
     Optional<u64> browsing_context_group_id = traversable.active_browsing_context().group()->id();
-    return { new_page_id, root_navigable_id, traversable.active_session_history_entry()->descriptor(), move(environment_id), document_id, browsing_context_group_id, window_type, traversable.system_visibility_state(), move(window_handle) };
+    return { new_page_id, root_navigable_id, traversable.session_history().entry_descriptor(*traversable.active_session_history_entry()), move(environment_id), document_id, browsing_context_group_id, window_type, traversable.system_visibility_state(), move(window_handle) };
 }
 
 void WebContentPage::did_close_browsing_context()

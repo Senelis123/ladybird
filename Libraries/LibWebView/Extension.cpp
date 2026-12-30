@@ -22,6 +22,7 @@
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionIdle.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/ExtensionWebRequests.h>
@@ -70,12 +71,15 @@ Extension::Extension(FFI::FfiExtension* extension)
     //     parses as it is.
     m_base_url = URL::Parser::basic_parse(string_view_of(info.base_url)).release_value();
     m_name = string_of(info.name);
+    m_omnibox_keyword = string_of(info.omnibox_keyword);
     m_version = string_of(info.version);
     m_content_security_policy = string_of(info.content_security_policy);
     m_has_browser_action = info.has_browser_action;
     m_has_sidebar_action = info.has_sidebar_action;
     if (info.action_icon_url_path.length != 0)
         m_action_icon_url_path = string_of(info.action_icon_url_path);
+    if (info.dark_theme_action_icon_url_path.length != 0)
+        m_dark_theme_action_icon_url_path = string_of(info.dark_theme_action_icon_url_path);
     if (info.sidebar_icon_url_path.length != 0)
         m_sidebar_icon_url_path = string_of(info.sidebar_icon_url_path);
     if (info.options_url_path.length != 0)
@@ -308,6 +312,11 @@ void Extension::read_resource_in_background(StringView url_path, ExtensionResour
             on_complete(resource_with_contents(move(response_headers), contents.release_value()));
         });
     });
+}
+
+Optional<String> const& Extension::action_icon_url_path(Web::CSS::PreferredColorScheme color_scheme) const
+{
+    return color_scheme == Web::CSS::PreferredColorScheme::Dark ? m_dark_theme_action_icon_url_path : m_action_icon_url_path;
 }
 
 Optional<URL::URL> Extension::options_url() const
@@ -602,6 +611,9 @@ ExtensionAPIAnswer Extension::handle_api_request(Web::HTML::CrossProcessId docum
             break;
         case FFI::FfiAnswerKind::DetectLanguage:
             answer.kind = ExtensionAPIAnswer::Kind::DetectLanguage;
+            break;
+        case FFI::FfiAnswerKind::Omnibox:
+            answer.kind = ExtensionAPIAnswer::Kind::Omnibox;
             break;
         case FFI::FfiAnswerKind::Notification:
             answer.kind = ExtensionAPIAnswer::Kind::Notification;
@@ -1698,7 +1710,9 @@ void Extension::fire_due_alarms()
 
 void Extension::did_unload(Badge<ExtensionRegistry>)
 {
+    m_is_unloading = true;
     ExtensionIdle::extension_did_unload(*this);
+    ExtensionOmnibox::extension_did_unload(*this);
     if (m_alarm_timer)
         m_alarm_timer->stop();
     m_background_page = nullptr;

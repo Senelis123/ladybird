@@ -203,6 +203,7 @@ if (NOT WIN32)
         TestExtensionCommands.cpp
         TestExtensionIdentity.cpp
         TestExtensionMessagesAtStart.cpp
+        TestExtensionToolbarIcons.cpp
         TestExtensionWebRequests.cpp
         TestExternalURLNavigation.cpp
         TestFavicon.cpp
@@ -216,6 +217,7 @@ if (NOT WIN32)
         TestHTTPAuthentication.cpp
         TestHeadlessTestEnvironment.cpp
         TestHistoryResourceAccess.cpp
+        TestHistoryTraversalPolicies.cpp
         TestImageDecoderIsolation.cpp
         TestInputMethodState.cpp
         TestInspectDOMTree.cpp

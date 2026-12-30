@@ -272,7 +272,7 @@ private:
 
     explicit Application();
 
-    void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow);
+    void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow, RestoredSessionWindow const* = nullptr);
     ExtensionWindow& open_extension_window(URL::URL const&, String const& extension_name, WindowConfiguration const&);
 
     // The page settings the Hub had in effect when this process started.
@@ -365,7 +365,7 @@ private:
     bool supports_vertical_tabs() const { return true; }
     bool supports_client_side_window_decorations() const
     {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
         return false;
 #else
         return true;

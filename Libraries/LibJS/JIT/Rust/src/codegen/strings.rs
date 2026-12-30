@@ -265,18 +265,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.deferred_equality_calls.push((node, slow, comparison_use));
     }
 
-    /// What the comparison being emitted does with its result, and the
-    /// labels it goes to where it is true and where it is false.
-    fn comparison_use(&mut self) -> (ComparisonUse, Label, Label) {
-        if let Some((if_true, if_false)) = self.fused_comparison.take() {
-            let branch = ComparisonUse::Branch { if_true, if_false };
-            return (branch, self.label(if_true), self.label(if_false));
-        }
-        let done = self.masm.new_label();
-        let (if_true, if_false) = (self.masm.new_label(), self.masm.new_label());
-        (ComparisonUse::Value { done }, if_true, if_false)
-    }
-
     /// Object.is of unchanged values needs only a bit comparison. Different objects and
     /// different int32s can never compare equal. Other pairs may need value comparisons,
     /// including numbers represented as both an int32 and a double.
@@ -601,80 +589,60 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// Whether `typeof` of input 0 of `node` is the string of `kind` (or
-    /// not, if not `equal`), as a `Repr::Bool`, like `emit_typeof()` but
-    /// without making the string.
+    /// not, if not `equal`), without making the string.
     pub(super) fn emit_typeof_is(&mut self, node: NodeId, kind: TypeofKind, equal: bool) {
         let scratch = self.pinned.scratch;
         let value = self.input(node, 0);
         let output = self.output(node);
-        let (is, is_not, done) = (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
-        self.extract_tag(scratch, value);
-        let tag = |kind| match kind {
+        let (comparison_use, if_true, if_false) = self.comparison_use();
+        let (is, is_not) = if equal {
+            (if_true, if_false)
+        } else {
+            (if_false, if_true)
+        };
+        let tag = match kind {
             TypeofKind::String => Some(value::STRING_TAG),
             TypeofKind::Symbol => Some(value::SYMBOL_TAG),
             TypeofKind::Bigint => Some(value::BIGINT_TAG),
-            TypeofKind::Boolean => Some(crate::ir::value::BOOLEAN_TAG),
+            TypeofKind::Boolean => Some(value::BOOLEAN_TAG),
+            TypeofKind::Undefined if !self.htmldda_objects_may_exist() => Some(value::UNDEFINED_TAG),
             _ => None,
         };
-        if let Some(tag) = tag(kind) {
-            self.branch_on_extracted_tag(Condition::Equal, scratch, tag, is);
-            self.masm.jump(is_not);
+        if let Some(tag) = tag {
+            self.branch_on_tag(Condition::Equal, value, tag, scratch, is);
         } else if kind == TypeofKind::Number {
+            self.extract_tag(scratch, value);
             self.branch_on_extracted_tag(Condition::Equal, scratch, value::INT32_TAG, is);
             // NB: Canonical NaN has the tag bits other values have set.
             self.branch_on_extracted_tag(Condition::Equal, scratch, value::BASE_TAG, is);
             self.branch_on_base_tag_bits(Condition::NotEqual, scratch, is);
-            self.masm.jump(is_not);
         } else {
-            // Undefined, null and objects, by their flags.
-            let (undefined_is, null_is) = match kind {
-                TypeofKind::Undefined => (is, is_not),
-                TypeofKind::Object => (is_not, is),
-                _ => (is_not, is_not),
-            };
-            self.branch_on_extracted_tag(Condition::Equal, scratch, value::UNDEFINED_TAG, undefined_is);
-            self.branch_on_extracted_tag(Condition::Equal, scratch, value::NULL_TAG, null_is);
-            self.branch_on_extracted_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, is_not);
-            if kind == TypeofKind::Undefined && !self.htmldda_objects_may_exist() {
-                // NB: Without `[[IsHTMLDDA]]` objects, no object is "undefined".
-                self.masm.jump(is_not);
+            // Only test the non-object that can match. The object tag
+            // check below already rejects every other non-object.
+            match kind {
+                TypeofKind::Undefined => self.branch_on_tag(Condition::Equal, value, value::UNDEFINED_TAG, scratch, is),
+                TypeofKind::Object => self.branch_on_tag(Condition::Equal, value, value::NULL_TAG, scratch, is),
+                _ => {}
+            }
+            self.unbox_object_or_branch(scratch, value, is_not);
+            let htmldda = if self.htmldda_objects_may_exist() {
+                self.runtime.layout.object_flag_is_htmldda
             } else {
-                self.emit_unbox_cell(scratch, value);
-                self.masm.load16(
-                    scratch,
-                    &Address::new(scratch, self.runtime.offsets.object_flags as i32),
-                );
-                let htmldda = if self.htmldda_objects_may_exist() {
-                    u32::from(self.runtime.layout.object_flag_is_htmldda)
-                } else {
-                    0
-                };
-                let function = u32::from(self.runtime.object_flag_is_function);
-                match kind {
-                    TypeofKind::Undefined => {
-                        self.masm.branch_test32(Condition::NonZero, scratch, htmldda, is);
-                        self.masm.jump(is_not);
+                0
+            };
+            let function = self.runtime.object_flag_is_function;
+            match kind {
+                TypeofKind::Undefined => self.branch_on_object_flags(Condition::NonZero, scratch, htmldda, is),
+                TypeofKind::Function => {
+                    if htmldda != 0 {
+                        self.branch_on_object_flags(Condition::NonZero, scratch, htmldda, is_not);
                     }
-                    TypeofKind::Function => {
-                        if htmldda != 0 {
-                            self.masm.branch_test32(Condition::NonZero, scratch, htmldda, is_not);
-                        }
-                        self.masm.branch_test32(Condition::NonZero, scratch, function, is);
-                        self.masm.jump(is_not);
-                    }
-                    _ => {
-                        self.masm
-                            .branch_test32(Condition::NonZero, scratch, htmldda | function, is_not);
-                        self.masm.jump(is);
-                    }
+                    self.branch_on_object_flags(Condition::NonZero, scratch, function, is);
                 }
+                _ => self.branch_on_object_flags(Condition::Zero, scratch, htmldda | function, is),
             }
         }
-        self.masm.bind(is);
-        self.masm.move_imm32(output, u32::from(equal));
-        self.masm.jump(done);
-        self.masm.bind(is_not);
-        self.masm.move_imm32(output, u32::from(!equal));
-        self.masm.bind(done);
+        self.masm.jump(is_not);
+        self.emit_comparison_result(comparison_use, output, if_true, if_false);
     }
 }

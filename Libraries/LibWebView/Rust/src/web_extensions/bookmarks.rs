@@ -458,10 +458,40 @@ fn create(arguments: &[Value]) -> Result<Value, String> {
     Ok(json!({ "operation": "create", "parentId": parent, "index": index, "title": title, "url": url }))
 }
 
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks/update
+fn update(arguments: &[Value]) -> Result<Value, String> {
+    let [Value::String(id), Value::Object(changes)] = arguments else {
+        return Err("bookmarks.update() takes an ID and a changes object".to_owned());
+    };
+    expect_properties(changes, &["title", "url"])?;
+    let title = optional_string(changes, "title")?;
+    let url = optional_string(changes, "url")?;
+    if title.is_none() && url.is_none() {
+        return Err("Expected a title or a URL".to_owned());
+    }
+    Ok(json!({ "operation": "update", "id": id, "title": title, "url": url }))
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks/move
+fn move_bookmark(arguments: &[Value]) -> Result<Value, String> {
+    let [Value::String(id), Value::Object(details)] = arguments else {
+        return Err("bookmarks.move() takes an ID and a destination".to_owned());
+    };
+    expect_properties(details, &["parentId", "index"])?;
+    let (parent, index) = destination(details)?;
+    Ok(json!({ "operation": "move", "id": id, "parentId": parent, "index": index }))
+}
+
 /// Checks a call before asking the UI for the bookmark tree. For a write, returns the edit to send instead.
 pub fn request(function: &str, arguments: &[Value]) -> Result<Option<Value>, String> {
     match function {
         "create" => return create(arguments).map(Some),
+        "update" => return update(arguments).map(Some),
+        "move" => return move_bookmark(arguments).map(Some),
+        "remove" | "removeTree" => {
+            let id = id_argument(arguments)?;
+            return Ok(Some(json!({ "operation": function, "id": id })));
+        }
         "getTree" => Ok(()),
         "getSubTree" | "getChildren" => id_argument(arguments).map(|_| ()),
         "get" => ids_of(arguments).map(|_| ()),
@@ -472,10 +502,13 @@ pub fn request(function: &str, arguments: &[Value]) -> Result<Option<Value>, Str
     Ok(None)
 }
 
-fn edit_result(json: &str) -> Result<Value, String> {
+fn edit_result(function: &str, json: &str) -> Result<Value, String> {
     let item: Value = serde_json::from_str(json).map_err(|_| "Could not read the edited bookmark")?;
     if let Some(error) = item.get("error").and_then(Value::as_str) {
         return Err(error.to_owned());
+    }
+    if matches!(function, "remove" | "removeTree") && item.as_object().is_some_and(Map::is_empty) {
+        return Ok(Value::Null);
     }
     edited_node(&item, true).ok_or_else(|| "Could not read the edited bookmark".to_owned())
 }
@@ -483,7 +516,7 @@ fn edit_result(json: &str) -> Result<Value, String> {
 /// Runs the function of the bookmarks API with its arguments on the bookmarks that the UI gave, see Tree::read().
 pub fn handle(function: &str, arguments: &[Value], items_json: &str) -> Result<Value, String> {
     if request(function, arguments)?.is_some() {
-        return edit_result(items_json);
+        return edit_result(function, items_json);
     }
     let tree = Tree::read(items_json)?;
     match function {

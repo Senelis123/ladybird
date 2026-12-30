@@ -26,6 +26,7 @@
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/SystemIdleTime.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebContentView.h>
@@ -604,8 +605,25 @@ void HubConnection::new_tab_page_override_changed(Optional<URL::URL> url)
     }
 }
 
-void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts)
+void HubConnection::extension_suggestions_changed(u64 view_id, u64 load_serial, u64 query_id, Vector<WebView::ExtensionOmnibox::Suggestion> suggestions)
 {
+    SuggestionProvider::suggestions_changed(view_id, load_serial, query_id, move(suggestions));
+}
+
+void HubConnection::extension_default_suggestion_changed(u64 load_serial, String description)
+{
+    for (auto& entry : m_extension_keywords) {
+        if (entry.load_serial == load_serial) {
+            entry.description = move(description);
+            SuggestionProvider::default_suggestion_changed(load_serial, entry.description);
+            return;
+        }
+    }
+}
+
+void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts, Vector<Hub::ExtensionKeyword> keywords)
+{
+    m_extension_keywords = move(keywords);
     if (shortcuts == m_extension_shortcuts && private_shortcuts == m_private_extension_shortcuts)
         return;
     m_extension_shortcuts = move(shortcuts);

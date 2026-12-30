@@ -24,6 +24,7 @@
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -598,6 +599,21 @@ void hub_extension_command_activated(View* view, Arguments::ExtensionCommandActi
     WebView::ExtensionActions::dispatch_command(*view, arguments.shortcut);
 }
 
+void hub_view_extension_omnibox_query(View* view, u64 load_serial, u64 query_id, Arguments::ViewExtensionOmniboxQuery& arguments)
+{
+    WebView::ExtensionOmnibox::change(*view, load_serial, query_id, arguments.query);
+}
+
+void hub_view_delete_extension_suggestion(View* view, u64 load_serial, u64 suggestion_id)
+{
+    WebView::ExtensionOmnibox::delete_suggestion(*view, load_serial, suggestion_id);
+}
+
+void hub_view_extension_omnibox_entered(View* view, u64 load_serial, u64 suggestion_id, Arguments::ViewExtensionOmniboxEntered& arguments)
+{
+    WebView::ExtensionOmnibox::enter(*view, load_serial, arguments.query, arguments.disposition, suggestion_id);
+}
+
 void hub_extension_action_clicked(View* view, Arguments::ExtensionActionClicked& arguments)
 {
     auto& [extension_id, sidebar] = arguments;
@@ -617,6 +633,13 @@ void hub_view_tab_menu_items(View* view, u64 request_id, void* reply)
     if (!view)
         return respond(reply, Vector<WebView::ExtensionMenu> {});
     return respond(reply, WebView::ExtensionMenus::tab_menu_for(*view, request_id));
+}
+
+void hub_view_tools_menu_items(View* view, u64 request_id, void* reply)
+{
+    if (!view)
+        return respond(reply, Vector<WebView::ExtensionMenu> {});
+    return respond(reply, WebView::ExtensionMenus::tools_menu_for(*view, request_id));
 }
 
 void hub_extension_button_menu_items(View* view, u64 request_id, Arguments::ExtensionButtonMenuItems& arguments, void* reply)

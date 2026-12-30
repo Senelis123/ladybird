@@ -24,6 +24,7 @@
 #include <LibHTTP/Header.h>
 #include <LibScreenCapture/ScreenCaptureTypes.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/WebExtensions/ContentScripts.h>
 #include <LibWebView/Export.h>
@@ -79,6 +80,7 @@ struct ExtensionAPIAnswer {
         ResolveHost,
         DetectLanguage,
         Notification,
+        Omnibox,
         LaunchWebAuthFlow,
         // The browser asks the user for the permissions, as JSON in the value, and the call resolves with whether
         // they were granted.
@@ -443,6 +445,9 @@ public:
     // <scheme>://<UUID>/, with the scheme of the extension's flavor.
     URL::URL const& base_url() const { return m_base_url; }
     String const& name() const { return m_name; }
+    String const& omnibox_keyword() const { return m_omnibox_keyword; }
+    String const& omnibox_description() const { return m_omnibox_description.is_empty() ? m_name : m_omnibox_description; }
+    void set_omnibox_description(String description) { m_omnibox_description = move(description); }
     String const& version() const { return m_version; }
 
     // The manifest's, or the default one.
@@ -465,7 +470,7 @@ public:
     void did_change_placement(FFI::FfiPlacementEvent const&);
     bool has_side_panel_registration(u64 window_id, Optional<u64> tab_id) const;
     bool has_sidebar() const { return has_sidebar_action() || has_side_panel_permission(); }
-    Optional<String> const& action_icon_url_path() const { return m_action_icon_url_path; }
+    Optional<String> const& action_icon_url_path(Web::CSS::PreferredColorScheme) const;
     Optional<String> const& sidebar_icon_url_path() const { return m_sidebar_icon_url_path; }
     // The URL of the page that the extension's toolbar button opens in a popup for the tab, or for any tab without
     // one of its own, if the extension or the manifest names a file of the extension for it, or why it has none.
@@ -512,8 +517,8 @@ public:
         Optional<String> on_shown_json;
     };
     MenuItems menu_items(StringView context_json) const;
-    // The user clicked the item with the ID, as JSON, in a menu for the context. Returns the JSON of the OnClickData of
-    // menus.onClicked, if the item is still there for the menu. The tab shows the page with the URL now.
+    // If the clicked item is still in the menu for the context, return its OnClickData, onclick document and
+    // action command as a JSON list. The tab shows the page with the URL now.
     Optional<String> click_menu_item(StringView item_id_json, StringView context_json, URL::URL const& tab_url) const;
     // The error of a request that the Hub refuses before it reads its arguments, if it does.
     static Optional<String> check_api_request(IsPrivate, StringView namespace_name, StringView function_name, size_t arguments_length);
@@ -693,6 +698,7 @@ public:
     static constexpr StringView no_message_receiver_error = "Could not establish connection. Receiving end does not exist."sv;
 
     bool is_loaded() const { return m_extension; }
+    bool is_unloading() const { return m_is_unloading; }
     void did_unload(Badge<ExtensionRegistry>);
     FFI::FfiExtension* ffi_extension(Badge<ExtensionRegistry>) const { return m_extension; }
     // Takes what the permissions of the extension decide anew, as after the user granted or took away some.
@@ -709,12 +715,15 @@ private:
     String m_uuid;
     URL::URL m_base_url;
     String m_name;
+    String m_omnibox_keyword;
+    String m_omnibox_description;
     String m_version;
     String m_content_security_policy;
     bool m_uses_web_requests { false };
     bool m_uses_request_rules { false };
     bool m_uses_web_navigation { false };
     bool m_is_new_to_profile { false };
+    bool m_is_unloading { false };
     bool m_private_browsing_allowed { false };
     Optional<String> m_previous_version;
     u64 m_user_script_serial { 0 };
@@ -726,6 +735,7 @@ private:
     HashTable<u64> m_side_panel_windows;
     HashTable<u64> m_side_panel_tabs;
     Optional<String> m_action_icon_url_path;
+    Optional<String> m_dark_theme_action_icon_url_path;
     Optional<String> m_sidebar_icon_url_path;
     Optional<String> m_options_url_path;
     OwnPtr<ExtensionBackgroundPage> m_background_page;

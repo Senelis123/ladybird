@@ -103,18 +103,24 @@ public:
 
     void import_items(JsonArray const& items_array);
 
-    String add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id = {}, bool favicon_is_site_fallback = false, Optional<size_t> index = {});
-    String add_folder(Optional<String> title, Optional<String const&> target_folder_id = {}, Optional<size_t> index = {});
-    Optional<String> try_insert_item(BookmarkItem, Optional<String const&> target_folder_id, Optional<size_t> index, size_t maximum_serialized_bytes);
+    Optional<String> add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id = {}, bool favicon_is_site_fallback = false, Optional<size_t> index = {});
+    Optional<String> add_folder(Optional<String> title, Optional<String const&> target_folder_id = {}, Optional<size_t> index = {});
+    Optional<String> try_insert_item(BookmarkItem, Optional<String const&> target_folder_id, Optional<size_t> index, size_t maximum_serialized_bytes, bool* limit_exceeded = nullptr);
+    bool can_replace_item(BookmarkItem const&, size_t maximum_serialized_bytes) const;
 
-    void edit_bookmark(StringView id, URL::URL url, Optional<String> title, Optional<String> favicon_hash, bool favicon_is_site_fallback = false);
-    void edit_folder(StringView id, Optional<String> title);
+    // The folder picker can be open while an extension moves the item.
+    struct FolderChange {
+        Optional<String> original;
+        Optional<String> selected;
+    };
+    bool edit_bookmark(StringView id, URL::URL url, Optional<String> title, Optional<String> favicon_hash, bool favicon_is_site_fallback = false, FolderChange = {}, Optional<UnixDateTime> last_modified = {});
+    bool edit_folder(StringView id, Optional<String> title, FolderChange = {}, Optional<UnixDateTime> last_modified = {});
 
     // Moved items stay in the order they are given in. The index is one into the target folder as it was before the move.
-    void move_item(String const& id, Optional<String const&> target_folder_id, size_t index);
-    void move_items(ReadonlySpan<String> ids, Optional<String const&> target_folder_id, size_t index);
-    void remove_item(String const& id);
-    void remove_items(ReadonlySpan<String> ids);
+    bool move_item(String const& id, Optional<String const&> target_folder_id, size_t index, Optional<size_t> maximum_serialized_bytes = {});
+    bool move_items(ReadonlySpan<String> ids, Optional<String const&> target_folder_id, size_t index, Optional<size_t> maximum_serialized_bytes = {});
+    bool remove_item(String const& id, Optional<size_t> maximum_serialized_bytes = {}, bool* size_limit_exceeded = nullptr);
+    bool remove_items(ReadonlySpan<String> ids, Optional<size_t> maximum_serialized_bytes = {}, bool* size_limit_exceeded = nullptr);
 
     void update_favicon(URL::URL const& page_url, String const& favicon_hash, Optional<URL::URL const&> icon_url, ReadonlySpan<URL::URL> redirect_sources);
     Optional<ByteBuffer> favicon_png(String const& favicon_hash) const;
@@ -129,19 +135,27 @@ public:
 private:
     BookmarkStore(ByteString bookmarks_path, FaviconStore&);
 
-    Optional<BookmarkItem&> find_mutable_item_by_id(StringView id);
-
     void load_items(JsonArray const&);
     void read_missing_favicons();
     bool cache_favicon(String const& favicon_hash);
 
     JsonValue serialize_store() const;
-    void persist_bookmarks();
-    String insert_item(BookmarkItem, Optional<String const&> target_folder_id, Optional<size_t> index);
+    bool persist_bookmarks();
+    bool commit_items(Vector<BookmarkItem>);
+    struct EditedFields {
+        bool title { false };
+        bool url { false };
+        bool persist_unchanged { false };
+    };
+    bool commit_edit(Vector<BookmarkItem>, BookmarkItem const&, EditedFields, BookmarkPosition const&, FolderChange const&);
+    bool commit_move(Vector<BookmarkItem>, ReadonlySpan<String> ids, Optional<String const&> target_folder_id, size_t index, EditedFields, Optional<size_t> maximum_serialized_bytes = {});
+    void notify_edit(BookmarkItem const&, EditedFields);
+    Optional<String> insert_item(BookmarkItem, Optional<String const&> target_folder_id, Optional<size_t> index);
     void notify_change(BookmarkChange const&);
     void notify_observers();
 
     ByteString m_bookmarks_path;
+    bool m_load_failed { false };
     Vector<BookmarkItem> m_items;
 
     FaviconStore& m_favicon_store;

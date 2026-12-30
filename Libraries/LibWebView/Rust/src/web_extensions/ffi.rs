@@ -62,6 +62,7 @@ pub struct FfiExtension {
     base_url: String,
     background_page_url_path: Option<String>,
     action_icon_url_path: Option<String>,
+    dark_theme_action_icon_url_path: Option<String>,
     sidebar_icon_url_path: Option<String>,
     options_url_path: Option<String>,
     storage: Option<ExtensionStorage>,
@@ -258,8 +259,12 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
     let base_url = extension.base_url();
     let sidebar_icon_url_path =
         toolbar::sidebar_icon_path(&extension.manifest, toolbar::TOOLBAR_ICON_SIZE).and_then(registry::url_path_of);
-    let action_icon_url_path =
-        toolbar::action_icon_path(&extension.manifest, toolbar::TOOLBAR_ICON_SIZE).and_then(registry::url_path_of);
+    let action_path = |dark_theme| {
+        toolbar::action_icon_path(&extension.manifest, toolbar::TOOLBAR_ICON_SIZE, dark_theme)
+            .and_then(registry::url_path_of)
+    };
+    let action_icon_url_path = action_path(false);
+    let dark_theme_action_icon_url_path = action_path(true);
     let options_url_path = extension
         .manifest
         .options_ui
@@ -297,6 +302,7 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
         base_url,
         background_page_url_path,
         action_icon_url_path,
+        dark_theme_action_icon_url_path,
         sidebar_icon_url_path,
         options_url_path,
         storage: None,
@@ -1236,6 +1242,7 @@ pub struct FfiExtensionInfo {
     pub name: FfiBytes,
     pub version: FfiBytes,
     pub content_security_policy: FfiBytes,
+    pub omnibox_keyword: FfiBytes,
     pub has_background: bool,
     pub background_page_url_path: FfiBytes,
     pub has_browser_action: bool,
@@ -1243,6 +1250,7 @@ pub struct FfiExtensionInfo {
     pub has_side_panel_permission: bool,
     /// The path of the extension URL of the icon that the extension's toolbar button shows, or empty if it has none.
     pub action_icon_url_path: FfiBytes,
+    pub dark_theme_action_icon_url_path: FfiBytes,
     pub sidebar_icon_url_path: FfiBytes,
     /// The path of the extension URL of the options page, or empty if it has none.
     pub options_url_path: FfiBytes,
@@ -1270,12 +1278,22 @@ pub unsafe extern "C" fn web_extensions_extension_info(extension: &FfiExtension)
             name: bytes(inner.display_name()),
             version: bytes(&inner.manifest.version),
             content_security_policy: bytes(inner.manifest.content_security_policy()),
+            omnibox_keyword: bytes(
+                inner
+                    .manifest_json
+                    .get("omnibox")
+                    .and_then(|entry| entry.get("keyword"))
+                    .and_then(Value::as_str)
+                    .filter(|keyword| !keyword.contains(|c: char| c.is_whitespace() || c.is_control()))
+                    .unwrap_or_default(),
+            ),
             has_background: extension.background_page_url_path.is_some(),
             background_page_url_path: bytes(extension.background_page_url_path.as_deref().unwrap_or("")),
             has_browser_action: inner.manifest.browser_action.is_some(),
             has_sidebar_action: inner.manifest.sidebar_action.is_some(),
             has_side_panel_permission: inner.manifest.permissions.has("sidePanel"),
             action_icon_url_path: bytes(extension.action_icon_url_path.as_deref().unwrap_or("")),
+            dark_theme_action_icon_url_path: bytes(extension.dark_theme_action_icon_url_path.as_deref().unwrap_or("")),
             sidebar_icon_url_path: bytes(extension.sidebar_icon_url_path.as_deref().unwrap_or("")),
             options_url_path: bytes(extension.options_url_path.as_deref().unwrap_or("")),
             uses_web_requests: extension.web_requests.is_some(),
@@ -1580,6 +1598,7 @@ pub enum FfiAnswerKind {
     ResolveHost,
     DetectLanguage,
     Notification,
+    Omnibox,
     LaunchWebAuthFlow,
     RequestPermissions,
     RemovePermissions,
@@ -1629,6 +1648,7 @@ fn menu_context<'a>(json: &'a Value, extension: &FfiExtension) -> Option<MenuCon
         location: match string("location") {
             Some("button") => MenuLocation::Button,
             Some("tab") => MenuLocation::Tab,
+            Some("tools") => MenuLocation::Tools,
             _ => MenuLocation::Page,
         },
         view_type: string("viewType"),
@@ -1653,7 +1673,7 @@ fn offers_items_in(extension: &FfiExtension, context: &MenuContext) -> bool {
     match context.location {
         MenuLocation::Bookmark(_) => extension.extension.manifest.permissions.has("bookmarks"),
         MenuLocation::Page => offers_items_on(extension, context.page_url),
-        MenuLocation::Button | MenuLocation::Tab => true,
+        MenuLocation::Button | MenuLocation::Tab | MenuLocation::Tools => true,
     }
 }
 
@@ -1734,9 +1754,9 @@ pub unsafe extern "C" fn web_extensions_extension_menu_items(
 }
 
 /// The user clicked the item with the ID, as JSON, in a context menu, see web_extensions_extension_menu_items(). Calls
-/// `on_info` with the JSON of a list of the OnClickData of menus.onClicked and the document whose onclick of the item
-/// runs, as the two parts of its ID or null, if the item is still there for the menu. The tab shows the page with
-/// `tab_url` now.
+/// `on_info` if the item is still there for the menu. The JSON list contains the OnClickData of menus.onClicked,
+/// the document whose onclick runs (the two parts of its ID or null), and the action command or null.
+/// The tab shows the page with `tab_url` now.
 ///
 /// # Safety
 /// `extension` must be live, the bytes must be lent for the call, and `on_info` must be safe to call with `ctx`.
@@ -1797,7 +1817,11 @@ pub unsafe extern "C" fn web_extensions_extension_menu_click(
             return;
         };
         let onclick_document = menus.onclick_document(&item_id);
-        report(ctx, on_info, &json!([info, onclick_document]).to_string());
+        report(
+            ctx,
+            on_info,
+            &json!([info, onclick_document, menus.command(&item_id)]).to_string(),
+        );
     });
 }
 
@@ -2399,6 +2423,7 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
             api::Answer::Reload => (FfiAnswerKind::Reload, 0, String::new()),
             api::Answer::DetectLanguage(text) => (FfiAnswerKind::DetectLanguage, 0, text),
             api::Answer::Notification(json) => (FfiAnswerKind::Notification, 0, json),
+            api::Answer::Omnibox(text) => (FfiAnswerKind::Omnibox, 0, text),
             // NB: Each lookup that starts ends with a call of web_extensions_extension_dns_record().
             api::Answer::ResolveHost(_) if extension.pending_dns_lookups >= dns::MAX_PENDING_LOOKUPS => (
                 FfiAnswerKind::Error,
@@ -3259,11 +3284,9 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_recipients(
             )
         };
         // SAFETY: The caller lends the bytes.
-        let request_body = unsafe { request_body_of(request) }.map(|request_body| {
-            web_request::request_body_json(&request_body, &|bytes| {
-                String::from_utf16_lossy(&ak::encode_base64(bytes, ak::Base64Alphabet::Base64, false).to_utf16())
-            })
-        });
+        let request_body = unsafe { request_body_of(request) }
+            .as_ref()
+            .map(web_request::request_body_json);
         let request = RequestInfo {
             web_request_id: request.web_request_id,
             url: &url,

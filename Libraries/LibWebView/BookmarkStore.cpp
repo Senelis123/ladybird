@@ -8,6 +8,7 @@
 #include <AK/Base64.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
+#include <AK/NumericLimits.h>
 #include <AK/Random.h>
 #include <LibCore/File.h>
 #include <LibFileSystem/FileSystem.h>
@@ -213,11 +214,14 @@ BookmarkStore BookmarkStore::create(ByteString bookmarks_path, FaviconStore& fav
     auto bookmarks_json = read_json_file(store.m_bookmarks_path);
     if (bookmarks_json.is_error()) {
         warnln("Unable to read Ladybird bookmarks: {}", bookmarks_json.error());
+        store.m_load_failed = true;
         return store;
     }
 
     if (auto items = bookmarks_json.value().get_array(ITEMS_KEY); items.has_value())
         store.load_items(*items);
+    else
+        store.m_load_failed = true;
     return store;
 }
 
@@ -292,11 +296,6 @@ Optional<BookmarkItem const&> BookmarkStore::find_item_by_id(StringView id, Book
     return find_item_by_id_impl(m_items, id, position);
 }
 
-Optional<BookmarkItem&> BookmarkStore::find_mutable_item_by_id(StringView id)
-{
-    return find_item_by_id_impl(m_items, id);
-}
-
 static Vector<BookmarkItem>& find_target_folder(Vector<BookmarkItem>& items, Optional<String const&> target_folder_id)
 {
     if (target_folder_id.has_value()) {
@@ -342,7 +341,7 @@ static bool update_folder_dates(Vector<BookmarkItem>& items, HashTable<String> c
     return changed;
 }
 
-Optional<String> BookmarkStore::try_insert_item(BookmarkItem item, Optional<String const&> target_folder_id, Optional<size_t> index, size_t maximum_serialized_bytes)
+Optional<String> BookmarkStore::try_insert_item(BookmarkItem item, Optional<String const&> target_folder_id, Optional<size_t> index, size_t maximum_serialized_bytes, bool* limit_exceeded)
 {
     auto items = m_items;
     auto& folder = find_target_folder(items, target_folder_id);
@@ -353,34 +352,53 @@ Optional<String> BookmarkStore::try_insert_item(BookmarkItem item, Optional<Stri
         changed_folders.set(*target_folder_id);
         update_folder_dates(items, changed_folders, folder[at].last_modified);
     }
-    if (count_bookmark_items(items) > FFI::MAX_BOOKMARK_ITEMS)
+    if (count_bookmark_items(items) > FFI::MAX_BOOKMARK_ITEMS) {
+        if (limit_exceeded)
+            *limit_exceeded = true;
         return {};
-    if (serialize_bookmark_items(items, {}).serialized().byte_count() > maximum_serialized_bytes)
+    }
+    if (serialize_bookmark_items(items, {}).serialized().byte_count() > maximum_serialized_bytes) {
+        if (limit_exceeded)
+            *limit_exceeded = true;
         return {};
+    }
     return insert_item(move(item), target_folder_id, index);
 }
 
-String BookmarkStore::insert_item(BookmarkItem item, Optional<String const&> target_folder_id, Optional<size_t> index)
+bool BookmarkStore::can_replace_item(BookmarkItem const& replacement, size_t maximum_serialized_bytes) const
 {
-    auto& folder = find_target_folder(m_items, target_folder_id);
+    auto items = m_items;
+    auto item = find_item_by_id_impl(items, replacement.id);
+    if (!item.has_value())
+        return false;
+    *item = replacement;
+    return serialize_bookmark_items(items, {}).serialized().byte_count() <= maximum_serialized_bytes;
+}
+
+Optional<String> BookmarkStore::insert_item(BookmarkItem item, Optional<String const&> target_folder_id, Optional<size_t> index)
+{
+    auto items = m_items;
+    auto& folder = find_target_folder(items, target_folder_id);
     auto at = min(index.value_or(folder.size()), folder.size());
     // A folder that disappeared while the dialog was open falls back to the root.
-    BookmarkPosition position { &folder == &m_items ? Optional<String> {} : target_folder_id.copy(), at };
+    BookmarkPosition position { &folder == &items ? Optional<String> {} : target_folder_id.copy(), at };
     auto id = item.id;
     folder.insert(at, move(item));
     if (position.parent_id.has_value()) {
         HashTable<String> changed_folders;
         changed_folders.set(*position.parent_id);
-        update_folder_dates(m_items, changed_folders, folder[at].last_modified);
+        update_folder_dates(items, changed_folders, folder[at].last_modified);
     }
 
-    persist_bookmarks();
-    notify_change({ BookmarkChange::Kind::Created, folder[at], move(position) });
+    auto const& created = folder[at];
+    if (!commit_items(move(items)))
+        return {};
+    notify_change({ BookmarkChange::Kind::Created, created, move(position) });
     notify_observers();
     return id;
 }
 
-String BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id, bool favicon_is_site_fallback, Optional<size_t> index)
+Optional<String> BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id, bool favicon_is_site_fallback, Optional<size_t> index)
 {
     if (favicon_hash.has_value())
         cache_favicon(*favicon_hash);
@@ -400,7 +418,7 @@ String BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optiona
     return insert_item(move(item), target_folder_id, index);
 }
 
-String BookmarkStore::add_folder(Optional<String> title, Optional<String const&> target_folder_id, Optional<size_t> index)
+Optional<String> BookmarkStore::add_folder(Optional<String> title, Optional<String const&> target_folder_id, Optional<size_t> index)
 {
     BookmarkItem item {
         .id = generate_random_uuid(),
@@ -423,7 +441,8 @@ void BookmarkStore::import_items(JsonArray const& items_array)
 
     auto now = UnixDateTime::now();
 
-    m_items.append({
+    auto items = m_items;
+    items.append({
         .id = generate_random_uuid(),
         .date_added = now,
         .last_modified = now,
@@ -434,19 +453,22 @@ void BookmarkStore::import_items(JsonArray const& items_array)
     });
 
     HashTable<String> ids;
-    make_ids_unique(m_items, ids);
+    make_ids_unique(items, ids);
+    if (!commit_items(move(items)))
+        return;
 
     read_missing_favicons();
-    persist_bookmarks();
     notify_change({ BookmarkChange::Kind::Created, m_items.last(), { {}, m_items.size() - 1 } });
     notify_observers();
 }
 
-void BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String> title, Optional<String> favicon_hash, bool favicon_is_site_fallback)
+bool BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String> title, Optional<String> favicon_hash, bool favicon_is_site_fallback, FolderChange folder_change, Optional<UnixDateTime> last_modified)
 {
-    auto item = find_mutable_item_by_id(id);
+    auto items = m_items;
+    BookmarkPosition position;
+    auto item = find_item_by_id_impl(items, id, &position);
     if (!item.has_value() || !item->is_bookmark())
-        return;
+        return false;
 
     auto& bookmark = item->bookmark();
     auto title_changed = bookmark.title != title;
@@ -460,28 +482,45 @@ void BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String> 
 
     bookmark.url = move(url);
     bookmark.title = move(title);
-    item->last_modified = UnixDateTime::now();
+    item->last_modified = last_modified.value_or(UnixDateTime::now());
 
-    persist_bookmarks();
-    if (title_changed || url_changed)
-        notify_change({ .kind = BookmarkChange::Kind::Changed, .item = *item, .title_changed = title_changed, .url_changed = url_changed });
-    notify_observers();
+    return commit_edit(move(items), *item, { title_changed, url_changed, true }, position, folder_change);
 }
 
-void BookmarkStore::edit_folder(StringView id, Optional<String> title)
+bool BookmarkStore::edit_folder(StringView id, Optional<String> title, FolderChange folder_change, Optional<UnixDateTime> last_modified)
 {
-    auto item = find_mutable_item_by_id(id);
+    auto items = m_items;
+    BookmarkPosition position;
+    auto item = find_item_by_id_impl(items, id, &position);
     if (!item.has_value() || !item->is_folder())
-        return;
+        return false;
 
-    auto title_changed = item->folder().title != title;
+    bool title_changed = item->folder().title != title;
     item->folder().title = move(title);
-    item->last_modified = UnixDateTime::now();
+    item->last_modified = last_modified.value_or(UnixDateTime::now());
 
-    persist_bookmarks();
-    if (title_changed)
-        notify_change({ .kind = BookmarkChange::Kind::Changed, .item = *item, .title_changed = true });
+    return commit_edit(move(items), *item, { .title = title_changed }, position, folder_change);
+}
+
+bool BookmarkStore::commit_edit(Vector<BookmarkItem> items, BookmarkItem const& item, EditedFields fields, BookmarkPosition const& position, FolderChange const& folder_change)
+{
+    // Only move the item if the user changed folders and it isn't already where they want it.
+    if (folder_change.original != folder_change.selected && position.parent_id != folder_change.selected)
+        return commit_move(move(items), { &item.id, 1 }, folder_change.selected, NumericLimits<size_t>::max(), fields);
+
+    if (!fields.title && !fields.url && !fields.persist_unchanged)
+        return true;
+    if (!commit_items(move(items)))
+        return false;
+    notify_edit(item, fields);
     notify_observers();
+    return true;
+}
+
+void BookmarkStore::notify_edit(BookmarkItem const& item, EditedFields fields)
+{
+    if (fields.title || fields.url)
+        notify_change({ .kind = BookmarkChange::Kind::Changed, .item = item, .title_changed = fields.title, .url_changed = fields.url });
 }
 
 struct TakenBookmark {
@@ -523,24 +562,43 @@ static OrderedHashTable<String> to_id_set(ReadonlySpan<String> ids)
     return id_set;
 }
 
-void BookmarkStore::remove_item(String const& id)
+bool BookmarkStore::remove_item(String const& id, Optional<size_t> maximum_serialized_bytes, bool* size_limit_exceeded)
 {
-    remove_items({ &id, 1 });
+    return remove_items({ &id, 1 }, maximum_serialized_bytes, size_limit_exceeded);
 }
 
-void BookmarkStore::remove_items(ReadonlySpan<String> ids)
+bool BookmarkStore::remove_items(ReadonlySpan<String> ids, Optional<size_t> maximum_serialized_bytes, bool* size_limit_exceeded)
 {
     auto id_set = to_id_set(ids);
-    auto removed = take_items(m_items, id_set);
+    auto items = m_items;
+    auto removed = take_items(items, id_set);
     if (removed.is_empty())
-        return;
+        return false;
 
-    persist_bookmarks();
+    HashTable<String> changed_folders;
+    for (auto const& entry : removed) {
+        if (auto const& parent = entry.value.position.parent_id; parent.has_value())
+            changed_folders.set(*parent);
+    }
+    if (!changed_folders.is_empty())
+        update_folder_dates(items, changed_folders, UnixDateTime::now());
+
+    if (maximum_serialized_bytes.has_value()) {
+        if (serialize_bookmark_items(items, {}).serialized().byte_count() > *maximum_serialized_bytes) {
+            if (size_limit_exceeded)
+                *size_limit_exceeded = true;
+            return false;
+        }
+    }
+
+    if (!commit_items(move(items)))
+        return false;
     for (auto const& id : id_set) {
         if (auto item = removed.get(id); item.has_value())
             notify_change({ BookmarkChange::Kind::Removed, item->item, item->position });
     }
     notify_observers();
+    return true;
 }
 
 static bool is_descendant_of(BookmarkItem const& ancestor, StringView descendant_id)
@@ -558,29 +616,33 @@ static bool is_descendant_of(BookmarkItem const& ancestor, StringView descendant
     return false;
 }
 
-void BookmarkStore::move_item(String const& id, Optional<String const&> target_folder_id, size_t index)
+bool BookmarkStore::move_item(String const& id, Optional<String const&> target_folder_id, size_t index, Optional<size_t> maximum_serialized_bytes)
 {
-    move_items({ &id, 1 }, target_folder_id, index);
+    return move_items({ &id, 1 }, target_folder_id, index, maximum_serialized_bytes);
 }
 
-void BookmarkStore::move_items(ReadonlySpan<String> ids, Optional<String const&> target_folder_id, size_t index)
+bool BookmarkStore::move_items(ReadonlySpan<String> ids, Optional<String const&> target_folder_id, size_t index, Optional<size_t> maximum_serialized_bytes)
+{
+    return commit_move(m_items, ids, target_folder_id, index, {}, maximum_serialized_bytes);
+}
+
+bool BookmarkStore::commit_move(Vector<BookmarkItem> items, ReadonlySpan<String> ids, Optional<String const&> target_folder_id, size_t index, EditedFields fields, Optional<size_t> maximum_serialized_bytes)
 {
     if (target_folder_id.has_value()) {
         // The folder may have been deleted since the user chose it.
         if (auto target = find_item_by_id(*target_folder_id); !target.has_value() || !target->is_folder())
-            return;
+            return false;
 
         for (auto const& id : ids) {
             if (id == *target_folder_id)
-                return;
+                return false;
 
             // Disallow moving a folder to one of its own descendents.
             if (auto item = find_item_by_id(id); item.has_value() && is_descendant_of(*item, *target_folder_id))
-                return;
+                return false;
         }
     }
 
-    // The given IDs may be those of items in the tree, which move in memory once items are taken out of it.
     auto id_set = to_id_set(ids);
     auto target_id = target_folder_id.copy();
 
@@ -593,35 +655,52 @@ void BookmarkStore::move_items(ReadonlySpan<String> ids, Optional<String const&>
             --index;
     }
 
-    auto moved_items = take_items(m_items, id_set);
+    auto moved_items = take_items(items, id_set);
     if (moved_items.is_empty())
-        return;
+        return false;
 
     // We cannot hold a reference to the target list across the removal, as that may shift elements in memory and
     // invalidate the reference.
-    auto& target_list = find_target_folder(m_items, target_id);
+    auto& target_list = find_target_folder(items, target_id);
     auto now = UnixDateTime::now();
 
+    HashTable<String> changed_folders;
     auto const first_index = index;
     for (auto const& id : id_set) {
         auto taken = moved_items.get(id);
         if (!taken.has_value())
             continue;
 
-        taken->item.last_modified = now;
+        if (taken->position.parent_id != target_id || taken->position.index != index) {
+            taken->item.last_modified = now;
+            if (taken->position.parent_id.has_value())
+                changed_folders.set(*taken->position.parent_id);
+            if (target_id.has_value())
+                changed_folders.set(*target_id);
+        }
         target_list.insert(index++, move(taken->item));
     }
+    if (!changed_folders.is_empty())
+        update_folder_dates(items, changed_folders, now);
 
-    persist_bookmarks();
+    if (maximum_serialized_bytes.has_value() && serialize_bookmark_items(items, {}).serialized().byte_count() > *maximum_serialized_bytes)
+        return false;
+
+    if (!commit_items(move(items)))
+        return false;
+
     // Observers see the final order, even when several items were moved together.
+    auto const& committed_list = find_target_folder(m_items, target_id);
     for (auto i = first_index; i < index; ++i) {
-        auto const& item = target_list[i];
+        auto const& item = committed_list[i];
         auto const& previous = moved_items.get(item.id)->position;
         BookmarkPosition position { target_id, i };
+        notify_edit(item, fields);
         if (position != previous)
             notify_change({ BookmarkChange::Kind::Moved, item, move(position), previous });
     }
     notify_observers();
+    return true;
 }
 
 static void for_each_bookmark(Vector<BookmarkItem>& items, auto const& callback)
@@ -642,9 +721,11 @@ void BookmarkStore::update_favicon(URL::URL const& page_url, String const& favic
         root_site = favicon_site_key(page_url);
 
     bool favicon_is_referenced = false;
-    bool bookmarks_changed = false;
-    for_each_bookmark(m_items, [&](BookmarkItem& item) {
-        auto& bookmark = item.bookmark();
+    bool had_favicon_reference = false;
+    HashMap<String, bool> changed_bookmarks;
+    for_each_bookmark(m_items, [&](BookmarkItem const& item) {
+        auto const& bookmark = item.bookmark();
+        had_favicon_reference |= bookmark.favicon_hash == favicon_hash;
         favicon_is_referenced |= bookmark.favicon_hash == favicon_hash;
 
         auto normalized_bookmark_url = favicon_page_url(bookmark.url);
@@ -664,20 +745,28 @@ void BookmarkStore::update_favicon(URL::URL const& page_url, String const& favic
         if (bookmark.favicon_hash == favicon_hash && bookmark.favicon_is_site_fallback == matches_site)
             return;
 
-        bookmark.favicon_hash = favicon_hash;
-        bookmark.favicon_is_site_fallback = matches_site;
-        item.last_modified = UnixDateTime::now();
-        bookmarks_changed = true;
+        changed_bookmarks.set(item.id, matches_site);
     });
 
     if (!favicon_is_referenced)
         return;
 
     auto favicon_became_available = cache_favicon(favicon_hash);
-    if (bookmarks_changed)
-        persist_bookmarks();
+    bool bookmarks_changed = false;
+    if (!changed_bookmarks.is_empty()) {
+        auto items = m_items;
+        auto now = UnixDateTime::now();
+        for_each_bookmark(items, [&](BookmarkItem& item) {
+            if (auto matches_site = changed_bookmarks.get(item.id); matches_site.has_value()) {
+                item.bookmark().favicon_hash = favicon_hash;
+                item.bookmark().favicon_is_site_fallback = *matches_site;
+                item.last_modified = now;
+            }
+        });
+        bookmarks_changed = commit_items(move(items));
+    }
 
-    if (bookmarks_changed || favicon_became_available)
+    if (bookmarks_changed || (favicon_became_available && had_favicon_reference))
         notify_observers();
 }
 
@@ -739,14 +828,28 @@ JsonValue BookmarkStore::serialize_store() const
     return root;
 }
 
-void BookmarkStore::persist_bookmarks()
+bool BookmarkStore::persist_bookmarks()
 {
-    auto root = serialize_store();
-
-    if (!m_bookmarks_path.is_empty()) {
-        if (auto result = write_json_file(m_bookmarks_path, root); result.is_error())
-            warnln("Unable to persist Ladybird bookmarks: {}", result.error());
+    if (m_load_failed)
+        return false;
+    if (m_bookmarks_path.is_empty())
+        return true;
+    if (auto result = write_json_file(m_bookmarks_path, serialize_store()); result.is_error()) {
+        warnln("Unable to persist Ladybird bookmarks: {}", result.error());
+        return false;
     }
+    return true;
+}
+
+// Write the new tree before publishing the edit to observers. If the atomic replacement
+// fails, keep the old tree, including the dates and positions of every affected folder.
+bool BookmarkStore::commit_items(Vector<BookmarkItem> items)
+{
+    swap(m_items, items);
+    if (persist_bookmarks())
+        return true;
+    swap(m_items, items);
+    return false;
 }
 
 void BookmarkStore::notify_change(BookmarkChange const& change)

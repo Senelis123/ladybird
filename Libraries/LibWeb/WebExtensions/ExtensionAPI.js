@@ -61,6 +61,7 @@
     const ObjectCreate = Object.create;
     const ObjectDefineProperty = Object.defineProperty;
     const ObjectEntries = Object.entries;
+    const ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
     const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
     const ObjectGetPrototypeOf = Object.getPrototypeOf;
     const ObjectHasOwn = Object.hasOwn;
@@ -140,10 +141,12 @@
     // Values cross to the Hub as JSON. A value that JSON cannot carry faithfully, such as a function, makes the
     // whole request fail, rather than arriving as something else. As in JSON, a property that is undefined is left
     // out, and an undefined item of an array becomes null.
-    function serialize(value) {
+    function serialize(value, requireFiniteNumbers = false) {
         const json = JSONStringify(value, (key, item) => {
             const type = typeof item;
             if (type === "function" || type === "symbol") throw new TypeErrorConstructor(`A ${type} cannot be sent`);
+            if (requireFiniteNumbers && type === "number" && !NumberIsFinite(item))
+                throw new TypeErrorConstructor("A non-finite number cannot be sent");
             return item;
         });
         return json === undefined ? "null" : json;
@@ -160,7 +163,16 @@
     }
 
     function request(namespaceName, functionName, args) {
-        return requestWithJSON(namespaceName, functionName, () => serialize(args));
+        // JSON turns NaN and infinities into null. For an optional argument like a tab ID that can silently
+        // change the target of an operation. Storage and session values, however, are themselves JSON data.
+        const setsSessionValue =
+            namespaceName === "sessions" && (functionName === "setTabValue" || functionName === "setWindowValue");
+        const carriesJSON = call(StringPrototypeStartsWith, namespaceName, "storage.") || setsSessionValue;
+        return requestWithJSON(namespaceName, functionName, () => {
+            if (setsSessionValue && typeof args[0] === "number" && !NumberIsFinite(args[0]))
+                throw new TypeErrorConstructor("A non-finite number cannot be sent");
+            return serialize(args, !carriesJSON);
+        });
     }
 
     // Sends a request whose arguments the function serializes, or gives serialized already. The promise rejects with
@@ -256,6 +268,11 @@
     const missingPermissionFunctions = new WeakSetConstructor();
     const onCommand = makeEvent();
     const onCommandChanged = makeEvent();
+    const onOmniboxInputStarted = makeEvent();
+    const onOmniboxInputChanged = makeEvent();
+    const onOmniboxInputCancelled = makeEvent();
+    const onOmniboxInputEntered = makeEvent();
+    const onDeleteSuggestion = makeEvent();
     const onActionClicked = makeEvent();
     const onPanelOpened = makeEvent();
     const onPanelClosed = makeEvent();
@@ -1620,6 +1637,26 @@
             dispatchEvent(onStartup, []);
             return;
         }
+        if (text === "omnibox.onInputStarted" || text === "omnibox.onInputCancelled") {
+            dispatchJSONEvent(
+                text === "omnibox.onInputStarted" ? onOmniboxInputStarted : onOmniboxInputCancelled,
+                json
+            );
+            return;
+        }
+        if (text === "omnibox.onInputChanged") {
+            const change = JSONParse(json);
+            callListeners(onOmniboxInputChanged.snapshot(), () => [change[0], items => suggest(change[1], items)]);
+            return;
+        }
+        if (text === "omnibox.onDeleteSuggestion") {
+            dispatchJSONEvent(onDeleteSuggestion, json);
+            return;
+        }
+        if (text === "omnibox.onInputEntered") {
+            dispatchClick(id, onOmniboxInputEntered, JSONParse(json));
+            return;
+        }
         if (text === "commands.onCommand") {
             dispatchClick(id, onCommand, JSONParse(json));
             return;
@@ -1850,7 +1887,7 @@
                         if (isObject && (isContentScript || getBackgroundPage() === globalObject.window)) throw error;
                         throw new ErrorConstructor(errorMessage(error));
                     }
-                    return `[${serialize(normalized[0])},${message},${serialize(normalized[2])}]`;
+                    return `[${serialize(normalized[0])},${message},${serialize(normalized[2], true)}]`;
                 });
                 return call(PromisePrototypeThen, promise, readMessage);
             },
@@ -1938,6 +1975,24 @@
             call(ArrayPrototypePush, strings, value);
         }
         return strings;
+    }
+
+    // A listener can call suggest() more than once, even after the input has changed. The Hub
+    // decides which callbacks are current. Only send the fields that the address bar can show.
+    function suggest(token, items) {
+        if (!ArrayIsArray(items)) return;
+        const suggestions = [];
+        for (let i = 0; i < items.length && i < 32; ++i) {
+            const item = items[i];
+            const content = item?.content;
+            const description = item?.description;
+            if (typeof content !== "string" || typeof description !== "string") continue;
+            call(ArrayPrototypePush, suggestions, { content, description, deletable: item.deletable === true });
+        }
+        if (suggestions.length !== 0)
+            call(PromisePrototypeThen, request("omnibox", "suggest", [token, suggestions]), undefined, error =>
+                call(consoleError, console, `omnibox: ${errorMessage(error)}`)
+            );
     }
 
     // A single required dictionary. Only its own enumerable properties supply values,
@@ -2270,8 +2325,6 @@
 
     // The query of history.search(), with its dates in milliseconds.
     function historyQuery(query) {
-        if (typeof query !== "object" || query === null) return query ?? null;
-        checkPropertyNames(query, ["text", "startTime", "endTime", "maxResults"], "query", "history.search");
         const { text, startTime, endTime, maxResults } = query;
         if (maxResults != null && !NumberIsInteger(maxResults))
             throw new TypeErrorConstructor("maxResults must be an integer of at least 1");
@@ -3177,6 +3230,10 @@
             TemplateType: ["basic", "image", "list", "progress"],
             PermissionLevel: ["granted", "denied"],
         },
+        omnibox: {
+            DescriptionStyleType: ["url", "match", "dim"],
+            OnInputEnteredDisposition: ["currentTab", "newForegroundTab", "newBackgroundTab"],
+        },
         "privacy.network": {
             IPHandlingPolicy: [
                 "default",
@@ -3483,6 +3540,30 @@
             };
         }
 
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/omnibox
+        const keyword = manifest.omnibox?.keyword;
+        if (typeof keyword === "string" && keyword.length > 0) {
+            api.omnibox = {
+                setDefaultSuggestion(...args) {
+                    const suggestion = queryObject(args, "omnibox.setDefaultSuggestion", ["description"], "suggestion");
+                    const description = suggestion?.description;
+                    if (typeof description !== "string" || description.length === 0)
+                        throw new TypeErrorConstructor("The suggestion needs a non-empty description");
+                    call(
+                        PromisePrototypeThen,
+                        request("omnibox", "setDefaultSuggestion", [description]),
+                        undefined,
+                        error => call(consoleError, console, `omnibox.setDefaultSuggestion(): ${errorMessage(error)}`)
+                    );
+                },
+                onInputStarted: onOmniboxInputStarted.event,
+                onInputChanged: onOmniboxInputChanged.event,
+                onInputEntered: onOmniboxInputEntered.event,
+                onInputCancelled: onOmniboxInputCancelled.event,
+                onDeleteSuggestion: onDeleteSuggestion.event,
+            };
+        }
+
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/notifications
         if (hasPermission("notifications")) {
             api.notifications = {
@@ -3655,23 +3736,58 @@
     }
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus
+    // Menu icons are paths keyed by positive integer sizes. Validate the original values
+    // before JSON drops a key with an undefined path.
+    function menuIconPaths(icons) {
+        if (!isPlainObject(icons)) throw new TypeErrorConstructor("The menu icons must be an object");
+        const symbols = ObjectGetOwnPropertySymbols(icons);
+        for (let i = 0; i < symbols.length; ++i) {
+            if (ObjectGetOwnPropertyDescriptor(icons, symbols[i]).enumerable)
+                throw new TypeErrorConstructor("Invalid menu icon size");
+        }
+        const paths = ObjectCreate(null);
+        const entries = ObjectEntries(icons);
+        for (let i = 0; i < entries.length; ++i) {
+            const size = entries[i][0];
+            const path = entries[i][1];
+            if (!call(RegExpPrototypeExec, /^[1-9]\d*$/, size) || typeof path !== "string")
+                throw new TypeErrorConstructor("Invalid menu icon size or path");
+            paths[size] = path;
+        }
+        return paths;
+    }
+
     function buildMenus(isChrome) {
         const menusFunction = hubFunctions("menus");
         // Menu items can outlive a nonpersistent background page. They need explicit IDs and an
         // onClicked listener. Manifest V3 requires this even without a background page.
         const nonPersistent =
             bootstrap.manifest.manifest_version !== 2 || bootstrap.manifest.background?.persistent === false;
+        const updateKeys = [
+            "type",
+            "icons",
+            "title",
+            "checked",
+            "contexts",
+            "viewTypes",
+            "visible",
+            "onclick",
+            "parentId",
+            "documentUrlPatterns",
+            "targetUrlPatterns",
+            "enabled",
+        ];
+        const createKeys = [...updateKeys, "id", "command"];
         // A copy of the properties of an item without its onclick, which the page keeps itself, and with the ID that the
         // page chose for an item without one.
         const propertiesOf = (method, properties, onclickOf) => {
-            if (properties === null || typeof properties !== "object")
-                throw new TypeErrorConstructor("The properties are not an object");
-            const copy = {};
-            const keys = ObjectKeys(properties);
-            for (let i = 0; i < keys.length; ++i) {
-                if (keys[i] !== "onclick") copy[keys[i]] = properties[keys[i]];
-            }
-            const onclick = properties.onclick;
+            const keys = method === "create" ? createKeys : updateKeys;
+            const copy = {
+                __proto__: null,
+                ...queryObject([properties], `menus.${method}`, keys, `${method}Properties`),
+            };
+            if (copy.icons != null) copy.icons = menuIconPaths(copy.icons);
+            const onclick = copy.onclick;
             if (onclick !== undefined && onclick !== null) {
                 if (typeof onclick !== "function") throw new TypeErrorConstructor("onclick is not a function");
                 if (nonPersistent)
@@ -3690,12 +3806,29 @@
             if (typeof onclick === "function") call(MapPrototypeSet, menuItemOnclicks, id, onclick);
             else call(MapPrototypeDelete, menuItemOnclicks, id);
         };
+        const updateMenu = promiseFunction(
+            takesCallbacks,
+            atMostArguments("menus.update", 2, args => {
+                let onclick;
+                const properties = propertiesOf("update", args[1], value => (onclick = value));
+                return call(PromisePrototypeThen, request("menus", "update", [args[0], properties]), () => {
+                    if (onclick !== undefined) setOnclick(args[0], onclick);
+                });
+            })
+        );
         return {
             ACTION_MENU_TOP_LEVEL_LIMIT: 6,
             // NB: create() returns the ID of the item, and calls its callback once the Hub made the item.
             create(createProperties, callback) {
+                if (arguments.length > 2 || (callback != null && typeof callback !== "function"))
+                    throw new TypeErrorConstructor("Incorrect argument types for menus.create.");
                 let onclick;
                 const properties = propertiesOf("create", createProperties, value => (onclick = value));
+                // Extensions can refer to an automatically assigned numeric ID, but can only supply a string.
+                if (properties.id != null && typeof properties.id !== "string")
+                    throw new TypeErrorConstructor("The ID of a menu item must be a string");
+                if (properties.command != null && typeof properties.command !== "string")
+                    throw new TypeErrorConstructor("The command of a menu item must be a string");
                 let created;
                 if (properties.id === undefined || properties.id === null) {
                     if (nonPersistent)
@@ -3724,13 +3857,10 @@
                 );
                 return id;
             },
-            update: promiseFunction(takesCallbacks, args => {
-                let onclick;
-                const properties = propertiesOf("update", args[1], value => (onclick = value));
-                return call(PromisePrototypeThen, request("menus", "update", [args[0], properties]), () => {
-                    if (onclick !== undefined) setOnclick(args[0], onclick);
-                });
-            }),
+            update(...args) {
+                if (args.length > 3) throw new TypeErrorConstructor("Incorrect argument types for menus.update.");
+                return ReflectApply(updateMenu, undefined, args);
+            },
             // NB: The Hub answers with the IDs of the items that it removed, the item and those under it.
             remove: menusFunction("remove", atMostArguments("menus.remove", 1, firstArgument), removed => {
                 for (let i = 0; i < removed.length; ++i) call(MapPrototypeDelete, menuItemOnclicks, removed[i]);
@@ -4180,25 +4310,31 @@
         if (hasPermission("history")) {
             const historyFunction = hubFunctions("history");
             api.history = {
-                search: historyFunction("search", args => [historyQuery(args[0])]),
+                search: historyFunction(
+                    "search",
+                    objectArgument(
+                        "history.search",
+                        ["text", "startTime", "endTime", "maxResults"],
+                        "query",
+                        historyQuery
+                    )
+                ),
                 addUrl: historyFunction(
                     "addUrl",
-                    atMostArguments("history.addUrl", 1, args => {
-                        const { url, title, transition, visitTime } = queryObject(
-                            args,
-                            "history.addUrl",
-                            ["url", "title", "transition", "visitTime"],
-                            "details"
-                        );
-                        return [{ url, title, transition, visitTime: queryTime(visitTime, true) }];
-                    }),
+                    objectArgument(
+                        "history.addUrl",
+                        ["url", "title", "transition", "visitTime"],
+                        "details",
+                        details => {
+                            details.visitTime = queryTime(details.visitTime, true);
+                            return details;
+                        }
+                    ),
                     nothing
                 ),
                 deleteUrl: historyFunction(
                     "deleteUrl",
-                    atMostArguments("history.deleteUrl", 1, args => [
-                        queryObject(args, "history.deleteUrl", ["url"], "details").url,
-                    ]),
+                    objectArgument("history.deleteUrl", ["url"], "details", details => details.url),
                     nothing
                 ),
                 onVisited: onHistoryVisited.event,
@@ -4209,6 +4345,9 @@
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks
         if (hasPermission("bookmarks")) {
             const bookmarksFunction = hubFunctions("bookmarks");
+            const checkIndex = index => {
+                if (index != null && !NumberIsInteger(index)) throw new TypeErrorConstructor("Invalid bookmark index");
+            };
             api.bookmarks = {
                 create: bookmarksFunction(
                     "create",
@@ -4219,10 +4358,30 @@
                             ["title", "url", "type", "parentId", "index"],
                             "bookmark"
                         );
-                        if (index != null && !NumberIsInteger(index))
-                            throw new TypeErrorConstructor("Invalid bookmark index");
+                        checkIndex(index);
                         return [{ title, url, type, parentId, index }];
                     })
+                ),
+                update: bookmarksFunction("update", atMostArguments("bookmarks.update", 2, firstTwoArguments)),
+                move: bookmarksFunction(
+                    "move",
+                    atMostArguments("bookmarks.move", 2, args => {
+                        if (args.length !== 2) throw new TypeErrorConstructor("Expected an ID and a destination");
+                        const { parentId, index } = queryObject(
+                            [args[1]],
+                            "bookmarks.move",
+                            ["parentId", "index"],
+                            "destination"
+                        );
+                        checkIndex(index);
+                        return [args[0], { parentId, index }];
+                    })
+                ),
+                remove: bookmarksFunction("remove", atMostArguments("bookmarks.remove", 1, firstArgument), nothing),
+                removeTree: bookmarksFunction(
+                    "removeTree",
+                    atMostArguments("bookmarks.removeTree", 1, firstArgument),
+                    nothing
                 ),
                 get: bookmarksFunction("get"),
                 getChildren: bookmarksFunction("getChildren"),
@@ -4424,20 +4583,26 @@
         if (bootstrap.sidebarAction) api.sidebarAction = buildSidebarAction(isChrome);
         if (hasPermission("sidePanel") || (isChrome && call(ArrayPrototypeIncludes, previousNames, "sidePanel"))) {
             const panel = hubFunctions("sidePanel");
+            const openOptions = panelOptions("open", ["tabId", "windowId"]);
             api.sidePanel = {
-                setOptions: panel("setOptions", firstArgument, nothing),
-                getOptions: panel("getOptions", args => [args[0] ?? {}]),
-                setPanelBehavior: panel("setPanelBehavior", firstArgument, nothing),
-                getPanelBehavior: panel("getPanelBehavior", () => []),
-                getLayout: panel("getLayout", () => []),
+                setOptions: panel("setOptions", panelOptions("setOptions", ["tabId", "path", "enabled"]), nothing),
+                getOptions: panel("getOptions", panelOptions("getOptions", ["tabId"])),
+                setPanelBehavior: panel(
+                    "setPanelBehavior",
+                    panelOptions("setPanelBehavior", ["openPanelOnActionClick"]),
+                    nothing
+                ),
+                getPanelBehavior: panel("getPanelBehavior", atMostArguments("sidePanel.getPanelBehavior", 0)),
+                getLayout: panel("getLayout", atMostArguments("sidePanel.getLayout", 0)),
                 open: promiseFunction(takesCallbacks, async args => {
+                    const options = openOptions(args);
                     if (!handlingClick && !call(isActive, activation))
                         throw new ErrorConstructor(
                             "`sidePanel.open()` may only be called in response to a user gesture."
                         );
-                    await request("sidePanel", "open", [args[0] ?? {}]);
+                    await request("sidePanel", "open", options);
                 }),
-                close: panel("close", args => [args[0] ?? {}], nothing),
+                close: panel("close", panelOptions("close", ["tabId", "windowId"]), nothing),
                 onOpened: onPanelOpened.event,
                 onClosed: onPanelClosed.event,
             };
@@ -4536,8 +4701,18 @@
     }
 
     async function sendNotification(method, args) {
-        const requestArgs = JSONParse(serialize(args, true));
+        let serialized;
+        let serializationFailed = false;
+        let serializationError;
+        try {
+            serialized = serialize(args, true);
+        } catch (error) {
+            serializationFailed = true;
+            serializationError = error;
+        }
         if (pendingNotification !== null) await pendingNotification;
+        if (serializationFailed) throw serializationError;
+        const requestArgs = JSONParse(serialized);
         if (method === "create" || method === "update") {
             const icon = requestArgs[1]?.iconUrl;
             let image = null;
@@ -4612,47 +4787,140 @@
         return [{ tabId: details.tabId ?? null, windowId: details.windowId ?? null, color }];
     }
 
+    // Check the target before normalizing a color or image data. Silently dropping a
+    // misspelt tabId or windowId would otherwise turn a per-tab or per-window change into a global one.
+    function actionDetails(namespaceName, name, keys, normalize = firstArgument, takesCallback = true) {
+        const method = `${namespaceName}.${name}`;
+        call(ArrayPrototypePush, keys, "tabId");
+        if (namespaceName !== "pageAction") call(ArrayPrototypePush, keys, "windowId");
+        return atMostArguments(
+            method,
+            1,
+            args => {
+                queryObject(args, method, keys, "details");
+                return normalize(args);
+            },
+            takesCallback
+        );
+    }
+
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/action
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browserAction
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/pageAction
     // The API of the extension's toolbar button, whose state the Hub keeps.
     function buildAction(namespaceName, isChrome) {
         const hubFunction = hubFunctions(namespaceName);
-        const getter = name => hubFunction(name);
-        const setter = name => hubFunction(name, firstArgument, nothing);
+        // Check before promiseFunction removes the callback; a null slot before it is still an extra argument.
+        const checkedCall =
+            (name, count, takesCallback, invoke) =>
+            (...args) => {
+                if (args.length > count + (takesCallback ? 1 : 0))
+                    throw new TypeErrorConstructor(`Incorrect argument types for ${namespaceName}.${name}.`);
+                return ReflectApply(invoke, undefined, args);
+            };
+        const getter = (name, takesCallback = true) =>
+            checkedCall(
+                name,
+                1,
+                takesCallback,
+                hubFunction(
+                    name,
+                    actionDetails(namespaceName, name, [], firstArgument, takesCallback),
+                    null,
+                    takesCallback
+                )
+            );
+        const setter = name =>
+            checkedCall(
+                name,
+                1,
+                true,
+                hubFunction(name, atMostArguments(`${namespaceName}.${name}`, 1, firstArgument), nothing)
+            );
+        const propertySetter = (name, key, normalize, takesCallback = true) =>
+            checkedCall(
+                name,
+                1,
+                takesCallback,
+                hubFunction(
+                    name,
+                    actionDetails(namespaceName, name, [key], normalize, takesCallback),
+                    nothing,
+                    takesCallback
+                )
+            );
+        const iconArguments = actionDetails(namespaceName, "setIcon", ["path", "imageData"]);
+        const openMethod = `${namespaceName}.openPopup`;
+        const openArguments = atMostArguments(
+            openMethod,
+            namespaceName === "pageAction" ? 0 : 1,
+            args => {
+                if (args[0] == null) return [null];
+                const { windowId } = queryObject(args, openMethod, ["windowId"], "options");
+                return [windowId == null ? null : { windowId }];
+            },
+            isChrome
+        );
         const action = {
             getTitle: getter("getTitle"),
-            setTitle: setter("setTitle"),
+            setTitle: propertySetter("setTitle", "title", firstArgument, isChrome || namespaceName !== "pageAction"),
             getPopup: getter("getPopup"),
-            setPopup: hubFunction("setPopup", firstArgument, nothing, isChrome || namespaceName !== "pageAction"),
-            setIcon: promiseFunction(takesCallbacks, args =>
-                call(
-                    PromisePrototypeThen,
-                    call(PromisePrototypeThen, setIconDetailsForHub(args[0]), details =>
-                        request(namespaceName, "setIcon", [details])
-                    ),
-                    nothing
+            setPopup: propertySetter("setPopup", "popup", firstArgument, isChrome || namespaceName !== "pageAction"),
+            setIcon: checkedCall(
+                "setIcon",
+                1,
+                takesCallbacks,
+                promiseFunction(takesCallbacks, args =>
+                    call(
+                        PromisePrototypeThen,
+                        call(PromisePrototypeThen, setIconDetailsForHub(iconArguments(args)[0]), details =>
+                            request(namespaceName, "setIcon", [details])
+                        ),
+                        nothing
+                    )
                 )
             ),
-            openPopup: hubFunction("openPopup", args => [args[0] ?? null], nothing),
+            openPopup: hubFunction("openPopup", openArguments, nothing, isChrome),
             onClicked: onActionClicked.event,
         };
         if (namespaceName === "pageAction") {
             action.show = setter("show");
             action.hide = setter("hide");
-            action.isShown = getter("isShown");
+            action.isShown = getter("isShown", isChrome);
             return action;
         }
         action.getBadgeText = getter("getBadgeText");
-        action.setBadgeText = setter("setBadgeText");
+        action.setBadgeText = propertySetter("setBadgeText", "text");
         action.getBadgeBackgroundColor = getter("getBadgeBackgroundColor");
-        action.setBadgeBackgroundColor = hubFunction("setBadgeBackgroundColor", badgeColorDetailsForHub, nothing);
-        action.getBadgeTextColor = getter("getBadgeTextColor");
-        action.setBadgeTextColor = hubFunction("setBadgeTextColor", badgeColorDetailsForHub, nothing, isChrome);
+        action.setBadgeBackgroundColor = propertySetter("setBadgeBackgroundColor", "color", badgeColorDetailsForHub);
+        action.getBadgeTextColor = getter("getBadgeTextColor", isChrome);
+        action.setBadgeTextColor = propertySetter("setBadgeTextColor", "color", badgeColorDetailsForHub, isChrome);
         action.enable = setter("enable");
         action.disable = setter("disable");
-        action.isEnabled = getter("isEnabled");
-        action.getUserSettings = hubFunction("getUserSettings", () => []);
+        // Firefox accepts an optional details object and Chromium accepts an optional tab ID.
+        const enabledMethod = `${namespaceName}.isEnabled`;
+        const enabledArguments = atMostArguments(
+            enabledMethod,
+            1,
+            args => {
+                if (args[0] != null && typeof args[0] !== "number")
+                    queryObject(args, enabledMethod, ["tabId", "windowId"], "details");
+                return firstArgument(args);
+            },
+            isChrome
+        );
+        action.isEnabled = checkedCall(
+            "isEnabled",
+            1,
+            isChrome,
+            hubFunction("isEnabled", enabledArguments, null, isChrome)
+        );
+        action.getUserSettings = checkedCall(
+            "getUserSettings",
+            0,
+            true,
+            hubFunction("getUserSettings", atMostArguments(`${namespaceName}.getUserSettings`, 0))
+        );
         // FIXME: Fire onUserSettingsChanged as the user puts the button in the toolbar or takes it out.
         if (namespaceName === "action") action.onUserSettingsChanged = makeEvent().event;
         return action;
@@ -4661,28 +4929,62 @@
     const activation = isContentScript ? null : navigatorObject.userActivation;
     const isActive = activation && ObjectGetOwnPropertyDescriptor(ObjectGetPrototypeOf(activation), "isActive").get;
 
+    // Chromium reads the own enumerable properties of sidePanel options, skipping null optional values.
+    function panelOptions(name, allowed) {
+        const method = `sidePanel.${name}`;
+        return atMostArguments(method, 1, args => {
+            const options = args[0];
+            if (options === null || typeof options !== "object" || ArrayIsArray(options))
+                throw new TypeErrorConstructor(`Incorrect argument types for ${method}.`);
+            const keys = checkPropertyNames(options, allowed, "options", method);
+            const result = ObjectCreate(null);
+            for (let i = 0; i < keys.length; ++i) {
+                const value = options[keys[i]];
+                if (value != null) result[keys[i]] = value;
+            }
+            return [result];
+        });
+    }
+
     function buildSidebarAction(isChrome) {
         const hub = hubFunctions("sidebarAction");
-        const change = name =>
-            promiseFunction(isChrome, async () => {
+        const details = (name, keys = [], normalize = firstArgument) =>
+            actionDetails("sidebarAction", name, keys, normalize, isChrome);
+        const panelArguments = details("setPanel", ["panel"], args => {
+            const { panel, tabId, windowId } = args[0];
+            return [{ panel: panel ? resolveExtensionPageURL(panel) : panel, tabId, windowId }];
+        });
+        const iconArguments = details("setIcon", ["path", "imageData"]);
+        const openArguments = atMostArguments(
+            "sidebarAction.isOpen",
+            1,
+            args => {
+                const { windowId } = queryObject(args, "sidebarAction.isOpen", ["windowId"], "details");
+                if (windowId != null && !NumberIsSafeInteger(windowId))
+                    throw new TypeErrorConstructor("Invalid window ID");
+                return [{ windowId }];
+            },
+            isChrome
+        );
+        const change = name => {
+            const changePanel = async () => {
                 if (!handlingClick && !call(isActive, activation))
                     throw new ErrorConstructor(`sidebarAction.${name} may only be called from a user input handler`);
                 await request("sidebarAction", name, []);
-            });
+            };
+            return promiseFunction(isChrome, atMostArguments(`sidebarAction.${name}`, 0, changePanel, isChrome));
+        };
         return {
-            getPanel: hub("getPanel"),
-            setPanel: promiseFunction(isChrome, async args => {
-                const { panel, tabId, windowId } = args[0];
-                const url = panel ? new URLConstructor(panel, globalObject.location.href).href : panel;
-                await request("sidebarAction", "setPanel", [{ panel: url, tabId, windowId }]);
-            }),
-            getTitle: hub("getTitle"),
-            setTitle: hub("setTitle", firstArgument, nothing, isChrome),
+            getPanel: hub("getPanel", details("getPanel"), null, isChrome),
+            setPanel: hub("setPanel", panelArguments, nothing, isChrome),
+            getTitle: hub("getTitle", details("getTitle"), null, isChrome),
+            setTitle: hub("setTitle", details("setTitle", ["title"]), nothing, isChrome),
             setIcon: promiseFunction(isChrome, async args => {
-                if (args[0].imageData != null) throw new ErrorConstructor("imageData isn't supported yet");
-                await request("sidebarAction", "setIcon", [await setIconDetailsForHub(args[0])]);
+                const icon = iconArguments(args)[0];
+                if (icon.imageData != null) throw new ErrorConstructor("imageData isn't supported yet");
+                await request("sidebarAction", "setIcon", [await setIconDetailsForHub(icon)]);
             }),
-            isOpen: hub("isOpen", args => [args[0] ?? {}]),
+            isOpen: hub("isOpen", openArguments, null, isChrome),
             open: change("open"),
             close: change("close"),
             toggle: change("toggle"),

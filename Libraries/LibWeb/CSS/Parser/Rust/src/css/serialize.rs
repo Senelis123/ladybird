@@ -1048,6 +1048,11 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             serialize_style_value(sink, color.data(), mode);
             sink.push_ascii(")");
         }
+        StyleValueData::ColorImage { color } => {
+            sink.push_ascii("image(");
+            serialize_style_value(sink, color.data(), mode);
+            sink.push_ascii(")");
+        }
         StyleValueData::Easing(easing_payload) => {
             let EasingPayload {
                 kind,
@@ -2688,7 +2693,6 @@ pub fn display_to_string(display: FfiDisplay) -> ak::Utf16String {
     sink.into_utf16_string()
 }
 
-/// Port of Web::CSS::Display::to_string, including to_keyword's short-form precedence.
 fn serialize_display(sink: &mut TextSink, display: FfiDisplay) {
     use crate::css::css_enums::{display_box, display_inside, display_internal, display_outside};
     use crate::css::display::{DISPLAY_TAG_BOX, DISPLAY_TAG_INTERNAL};
@@ -3478,50 +3482,6 @@ pub(crate) fn serialize_shorthand(
         return serialize_a_positional_value_list(sink, &entries, mode);
     }
     default_serialize(sink);
-}
-
-fn with_view_units<R>(view: crate::css::ffi_support::FfiUtf16View<'_>, f: impl FnOnce(StringUnits) -> R) -> R {
-    with_fly_string_units(view.units().unwrap_or(TokenizerInput::Latin1(&[])), f)
-}
-
-fn raw_string_of(sink: TextSink) -> usize {
-    sink.into_utf16_string().into_raw()
-}
-
-/// https://drafts.csswg.org/cssom/#serialize-an-identifier
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_an_identifier(ident: crate::css::ffi_support::FfiUtf16View<'_>) -> usize {
-    let mut sink = TextSink::new();
-    with_view_units(ident, |units| serialize_an_identifier(&mut sink, &units));
-    raw_string_of(sink)
-}
-
-/// https://drafts.csswg.org/cssom/#serialize-a-string
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_a_string(string: crate::css::ffi_support::FfiUtf16View<'_>) -> usize {
-    let mut sink = TextSink::new();
-    with_view_units(string, |units| serialize_a_string(&mut sink, &units));
-    raw_string_of(sink)
-}
-
-/// https://drafts.csswg.org/cssom/#serialize-a-url
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_a_url(url: crate::css::ffi_support::FfiUtf16View<'_>) -> usize {
-    // To serialize a URL means to create a string represented by "url(", followed by the serialization of the URL as a
-    // string, followed by ")".
-    let mut sink = TextSink::new();
-    sink.push_ascii("url(");
-    with_view_units(url, |units| serialize_a_string(&mut sink, &units));
-    sink.push_ascii(")");
-    raw_string_of(sink)
-}
-
-// https://drafts.csswg.org/cssom/#serialize-a-css-value
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_a_number(value: f64) -> usize {
-    let mut sink = TextSink::new();
-    serialize_a_number(&mut sink, value, SerializationMode::Normal);
-    raw_string_of(sink)
 }
 
 #[unsafe(no_mangle)]

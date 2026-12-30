@@ -168,7 +168,6 @@ The generated code provides:
 - A `DescriptorID` enum, listing every descriptor.
 - `Utf16FlyString const& to_string(DescriptorID)` for serializing descriptor names.
 - `bool at_rule_supports_descriptor(AtRuleID, DescriptorID)` to query if the given at-rule allows the descriptor.
-- `RefPtr<StyleValue const> descriptor_initial_value(AtRuleID, DescriptorID)` for getting a descriptor's initial value.
 
 ### At-rule fields
 
@@ -207,32 +206,24 @@ Each custom descriptor object has the following fields
 ## Keywords.json
 
 This is a single JSON array of strings, each of which is a CSS keyword, for example `auto`, `none`, `medium`, or `currentcolor`.
-This generates `Keyword.h` and `Keyword.cpp`.
+This generates `Keyword.h`.
 All keyword values used by any property or media-feature need to be defined here.
 
 The generated code provides:
-- A `Keyword` enum as used by `KeywordStyleValue`
-- `Optional<Keyword> keyword_from_string(StringView)` to attempt to convert a string into a Keyword
-- `StringView string_from_keyword(Keyword)` to convert a Keyword back into a string
-- `bool is_css_wide_keyword(StringView)` which returns whether the string is one of the special "CSS-wide keywords"
+- A `Keyword` enum
 
 ## Enums.json
 
 This is a single JSON object, with enum names as keys and the values being arrays of keyword names.
-This generates `Enums.h` and `Enums.cpp`.
+This generates `Enums.h`.
 
 We often want to define an enum that's a set of a few keywords.
-`Enums.json` allows you to generate these enums automatically, along with functions to convert them to and from a Keyword,
-or convert them to a string.
+`Enums.json` allows you to generate these enums automatically.
 These enums also can be used in property definitions in `Properties.json` by putting their name in the `valid-types` array.
 This helps reduce repetition, for example the `border-*-style` properties all accept the same set of keywords, so they
 are implemented as a `line-style` enum.
 
-The generated code provides these for each enum, using "foo" as an example:
-- A `Foo` enum for its values
-- `Optional<Foo> keyword_to_foo(Keyword)` to convert a `Keyword` to a `Foo`
-- `Keyword to_keyword(Foo)` to convert the `Foo` back to a `Keyword`
-- `StringView to_string(Foo)` to convert the `Foo` directly to a string
+The generated code provides an enum for each entry, for example a `Foo` enum for "foo".
 
 ## PseudoClasses.json
 
@@ -274,7 +265,6 @@ The generated code provides:
 - A `PseudoElement` enum listing every pseudo-element name
 - `StringView pseudo_element_name(PseudoElement)` to convert a `PseudoElement` back into a string
 - `bool is_tree_abiding_pseudo_element(PseudoElement)` returns whether the pseudo-element is tree-abiding
-- `bool is_highlight_pseudo_element(PseudoElement)` returns whether the pseudo-element is a [highlight pseudo-element](https://drafts.csswg.org/css-pseudo-4/#highlight-pseudos)
 
 ### `property-whitelist`
 
@@ -401,10 +391,3 @@ Each unit has the following properties:
 | `is-canonical-unit`        | Boolean, default `false`. Each dimension has one canonical unit.                                                                   |
 | `number-of-canonical-unit` | Number. How many of the canonical units 1 of this is equivalent to. Ignore this for relative units, and the canonical unit itself. |
 | `relative-to`              | String. A relative length uses `"font"`, `"viewport"` or `"container"` as its reference.                                            |
-
-The C++ generator uses the length entries to produce the following in `Units.h` and `Units.cpp`.
-
-- `LengthUnit` lists the length units in the same order used by Rust.
-- `Utf16FlyString to_string(LengthUnit)` gives the unit name.
-- `double ratio_between_units(LengthUnit, LengthUnit)` gives the multiplier for converting between absolute lengths.
-- `is_absolute`, `is_font_relative`, `is_container_relative` and `is_viewport_relative` classify a length unit.

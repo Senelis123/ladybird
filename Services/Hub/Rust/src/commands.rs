@@ -414,6 +414,14 @@ impl Handler for Rc<Service> {
         Ok(message.apply(view))
     }
 
+    fn view_tools_menu_items(
+        &mut self,
+        message: messages::ViewToolsMenuItems,
+    ) -> Result<messages::ViewToolsMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
+        Ok(message.apply(view))
+    }
+
     fn view_session_history_snapshot(
         &mut self,
         message: messages::ViewSessionHistorySnapshot,
@@ -479,6 +487,9 @@ impl Handler for Rc<Service> {
     // Extension commands and toolbar actions belong to tabs, never popups or picture-in-picture windows.
     view_commands! { tab {
         extension_command_activated => ExtensionCommandActivated,
+        view_extension_omnibox_query => ViewExtensionOmniboxQuery,
+        view_delete_extension_suggestion => ViewDeleteExtensionSuggestion,
+        view_extension_omnibox_entered => ViewExtensionOmniboxEntered,
     } }
 
     fn extension_action_clicked(&mut self, message: messages::ExtensionActionClicked) -> Result<(), Misbehavior> {

@@ -4481,11 +4481,6 @@ pub fn style_value_contains_anchor_function(value: &crate::css::style_value::Sty
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_contains_anchor_function(value: &crate::css::style_value::StyleValueData) -> bool {
-    style_value_contains_anchor_function(value)
-}
-
 /// The value of a computed `<length-percentage>` whose anchor() and anchor-size() functions are unresolvable: one
 /// strong reference to it with the functions replaced by their fallback values, or null when it holds no anchor
 /// functions or when one of them has no fallback value, which `is_invalid` tells apart.
@@ -4755,14 +4750,6 @@ impl CalcNode {
         self.for_each_child(&mut |child| contains_anchor |= child.contains_anchor_function());
         contains_anchor
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_calc_equals(
-    first: &crate::css::style_value::StyleValueData,
-    second: &crate::css::style_value::StyleValueData,
-) -> bool {
-    calculated_values_equal(first, second)
 }
 
 /// Structural equality of two calculated style values' trees.

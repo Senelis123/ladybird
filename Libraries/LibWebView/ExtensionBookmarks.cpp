@@ -6,7 +6,9 @@
 
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
+#include <AK/NumericLimits.h>
 #include <AK/Random.h>
+#include <AK/StdLibExtras.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/BookmarkStore.h>
 #include <LibWebView/ExtensionPlaces.h>
@@ -93,10 +95,95 @@ static Optional<size_t> folder_depth(ReadonlySpan<BookmarkItem> items, StringVie
     return {};
 }
 
-static ErrorOr<JsonObject, String> apply_edit(BookmarkStore& store, JsonObject const& edit)
+static size_t subtree_depth(BookmarkItem const& item)
 {
-    if (edit.get_string("operation"sv) != "create"sv)
-        return "Unknown bookmark operation"_string;
+    size_t depth = 1;
+    if (item.is_folder()) {
+        for (auto const& child : item.folder().children)
+            depth = max(depth, subtree_depth(child) + 1);
+    }
+    return depth;
+}
+
+static ErrorOr<JsonObject, String> update_bookmark(BookmarkStore& store, JsonObject const& edit)
+{
+    auto id = edit.get_string("id"sv).value_or({});
+    auto item = store.find_item_by_id(id);
+    if (!item.has_value())
+        return "Bookmark not found"_string;
+    auto title = edit.get_string("title"sv).copy();
+    auto text = edit.get_string("url"sv);
+    auto updated = *item;
+    auto now = UnixDateTime::now();
+    updated.last_modified = now;
+    if (item->is_folder()) {
+        if (text.has_value())
+            return "Cannot give a bookmark folder a URL"_string;
+        updated.folder().title = title;
+        if (!store.can_replace_item(updated, FFI::MAX_TREE_JSON_LENGTH))
+            return "Bookmark tree is too large"_string;
+        if (!store.edit_folder(id, move(title), {}, now))
+            return "Could not save bookmarks"_string;
+    } else {
+        auto const& bookmark = item->bookmark();
+        auto url = bookmark.url;
+        if (text.has_value()) {
+            auto parsed = URL::Parser::basic_parse(*text);
+            if (!parsed.has_value())
+                return "Invalid bookmark URL"_string;
+            url = parsed.release_value();
+        }
+        if (!title.has_value())
+            title = bookmark.title;
+        updated.bookmark().url = url;
+        updated.bookmark().title = title;
+        if (!bookmark.url.equals(url, URL::ExcludeFragment::Yes)) {
+            updated.bookmark().favicon_hash.clear();
+            updated.bookmark().favicon_is_site_fallback = false;
+        }
+        if (!store.can_replace_item(updated, FFI::MAX_TREE_JSON_LENGTH))
+            return "Bookmark tree is too large"_string;
+        if (!store.edit_bookmark(id, move(url), move(title), {}, false, {}, now))
+            return "Could not save bookmarks"_string;
+    }
+    return edited_item(store, id);
+}
+
+static ErrorOr<JsonObject, String> move_bookmark(BookmarkStore& store, JsonObject const& edit)
+{
+    auto id = edit.get_string("id"sv).value_or({});
+    BookmarkPosition previous;
+    auto item = store.find_item_by_id(id, &previous);
+    if (!item.has_value())
+        return "Bookmark not found"_string;
+
+    auto parent = edit.get_string("parentId"sv).copy();
+    if (!parent.has_value())
+        parent = previous.parent_id;
+    else if (parent->is_empty())
+        parent.clear();
+
+    size_t target_depth = 0;
+    if (parent.has_value()) {
+        auto depth = folder_depth(store.root_items(), *parent);
+        if (!depth.has_value())
+            return "Bookmark folder not found"_string;
+        target_depth = *depth;
+    }
+    if (target_depth + subtree_depth(*item) > 63)
+        return "Bookmark nesting limit exceeded"_string;
+
+    auto index = edit.get_integer<size_t>("index"sv).value_or(NumericLimits<size_t>::max());
+    // The API gives the final index. The store takes a drop position in the original list.
+    if (parent == previous.parent_id && previous.index < index && index != NumericLimits<size_t>::max())
+        ++index;
+    if (!store.move_item(id, parent, index, FFI::MAX_TREE_JSON_LENGTH))
+        return "Cannot move this bookmark"_string;
+    return edited_item(store, id);
+}
+
+static ErrorOr<JsonObject, String> create_bookmark(BookmarkStore& store, JsonObject const& edit)
+{
     // The parent could have disappeared by the time the UI gets the request. Do not fall back to the toolbar.
     auto parent = edit.get_string("parentId"sv);
     if (parent.has_value() && parent->is_empty())
@@ -126,10 +213,35 @@ static ErrorOr<JsonObject, String> apply_edit(BookmarkStore& store, JsonObject c
     } else {
         item.data = BookmarkItem::Folder { .title = move(title), .children = {} };
     }
-    auto id = store.try_insert_item(move(item), parent, index, FFI::MAX_TREE_JSON_LENGTH);
+    bool limit_exceeded = false;
+    auto id = store.try_insert_item(move(item), parent, index, FFI::MAX_TREE_JSON_LENGTH, &limit_exceeded);
     if (!id.has_value())
-        return "Bookmark store limit exceeded"_string;
+        return limit_exceeded ? "Bookmark store limit exceeded"_string : "Could not save bookmarks"_string;
     return edited_item(store, *id);
+}
+
+static ErrorOr<JsonObject, String> apply_edit(BookmarkStore& store, JsonObject const& edit)
+{
+    auto operation = edit.get_string("operation"sv).value_or({});
+    if (operation == "create"sv)
+        return create_bookmark(store, edit);
+    if (operation == "update"sv)
+        return update_bookmark(store, edit);
+    if (operation == "move"sv)
+        return move_bookmark(store, edit);
+    if (operation == "remove"sv || operation == "removeTree"sv) {
+        auto id = edit.get_string("id"sv).value_or({});
+        auto item = store.find_item_by_id(id);
+        if (!item.has_value())
+            return "Bookmark not found"_string;
+        if (operation == "remove"sv && item->is_folder() && !item->folder().children.is_empty())
+            return "Cannot remove a non-empty bookmark folder"_string;
+        bool size_limit_exceeded = false;
+        if (!store.remove_item(id, FFI::MAX_TREE_JSON_LENGTH, &size_limit_exceeded))
+            return size_limit_exceeded ? "Bookmark tree is too large"_string : "Could not save bookmarks"_string;
+        return JsonObject {};
+    }
+    return "Unknown bookmark operation"_string;
 }
 
 String edit_bookmarks(BookmarkStore& store, String const& edit_json)

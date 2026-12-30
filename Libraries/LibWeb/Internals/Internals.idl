@@ -124,7 +124,7 @@ interface Internals {
     const unsigned short BUTTON_RIGHT = 2;
 
     undefined sendText(HTMLElement target, DOMString text, optional unsigned short modifiers = 0);
-    undefined sendTextThroughUIProcess(DOMString text);
+    undefined sendTextThroughUIProcess(DOMString text, optional unsigned short modifiers = 0);
     undefined sendKeyThroughUIProcess(DOMString keyName, optional unsigned short modifiers = 0);
     // Presses the key with Ctrl, as one that the platform binds to the text editing command, or to none for null.
     undefined sendTextEditingKeyThroughUIProcess(DOMString keyName, DOMString? commandName);
@@ -527,6 +527,7 @@ interface Internals {
     // Clicks the toolbar button of the extension with the ID, in the tab of this page. Resolves with the empty string
     // once the click is sent, or with why it was not.
     Promise<DOMString> clickExtensionAction(DOMString id);
+    Promise<DOMString> extensionOmniboxForTesting(DOMString action, DOMString query);
     // Resolves with what the toolbar button of the extension with the ID shows for the tab of this page, as JSON.
     Promise<DOMString> extensionActionState(DOMString id);
     // Resolves with the empty string once the background page of the loaded extension with the ID has loaded, or with
