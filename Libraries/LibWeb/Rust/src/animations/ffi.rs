@@ -2601,15 +2601,6 @@ fn cancel_taken_animations(
     }
 }
 
-/// Forgets the descriptions of the effects of the element `animations` belongs to that the host published to the style
-/// engine, as the element's identity in the engine changes.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_element_animations_forget_published_effect_descriptions(
-    animations: &mut ElementAnimations,
-) {
-    animations.forget_published_effect_descriptions();
-}
-
 /// What the host samples of one element's effects: the description of each effect, in composite order, and the
 /// effects it samples, each with the timing it samples it with.
 pub(crate) struct SampledEffectDescriptions {
@@ -2679,7 +2670,7 @@ unsafe extern "C" {
 /// The host's `DOM::Document` that is the node document of the host's `DOM::Element` `element`, which something the
 /// caller holds keeps alive.
 /// https://dom.spec.whatwg.org/#concept-node-document
-pub fn element_node_document(element: NonNull<c_void>) -> NonNull<c_void> {
+pub(crate) fn element_node_document(element: NonNull<c_void>) -> NonNull<c_void> {
     if cfg!(test) {
         return element;
     }

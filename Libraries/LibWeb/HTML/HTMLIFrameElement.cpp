@@ -8,7 +8,6 @@
 
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/Invalidation/EmbeddedContentInvalidator.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/AttributeNames.h>
@@ -85,17 +84,8 @@ void web_html_iframe_element_mark_resource_timing(Node* iframe, double start_tim
 
 void web_html_iframe_element_dimensions_changed(Node* iframe)
 {
-    CSS::Invalidation::invalidate_style_after_embedded_content_geometry_change(as<Element>(*iframe));
-}
-
-void web_html_iframe_element_margins_changed(Node* iframe)
-{
-    auto* document = HTML::content_document_without_origin_check(as<HTML::HTMLIFrameElement>(*iframe));
-    if (!document)
-        return;
-    // The body's margins are hints mapped from these.
-    if (auto* body = document->body())
-        CSS::republish_presentational_hints(const_cast<HTML::HTMLElement&>(*body));
+    // FIXME: This should only invalidate the layout, not the style.
+    as<Element>(*iframe).record_style_environment_change();
 }
 
 }

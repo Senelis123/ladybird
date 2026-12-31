@@ -157,7 +157,16 @@ pub(crate) fn set_associated_shadow_host_pseudo_element(
         .referenced_elements
         .get_or_init(Box::default)[usize::from(index)]
     .set(Some(element.pointer()));
+    stand_for_pseudo_element(main_thread, element, pseudo_element);
+}
 
+/// Has `element` stand for `pseudo_element` of the host of its tree, without the host knowing it by that: an element of
+/// a view transition tree is one of many of its kind, and takes it before it joins the tree. See view_transition_tree.rs.
+pub(super) fn stand_for_pseudo_element(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    pseudo_element: PseudoElementType,
+) {
     ensure_pseudo_elements(main_thread, element)
         .associated_shadow_host_pseudo_element
         .set(Some(pseudo_element));
@@ -167,11 +176,14 @@ pub(crate) fn set_associated_shadow_host_pseudo_element(
     record_element_facts(main_thread, element, ELEMENT_FACTS_ALL);
 }
 
-/// One more than the number of the element-reference pseudo-element of its shadow host that `element` is, or 0.
+/// The element-reference pseudo-element of its shadow host that `element` is, if it is one.
+pub(crate) fn associated_shadow_host_pseudo_element(element: NodeRef) -> Option<PseudoElementType> {
+    pseudo_elements(element)?.associated_shadow_host_pseudo_element.get()
+}
+
+/// One more than the number of [`associated_shadow_host_pseudo_element`], or 0.
 pub(crate) fn associated_shadow_host_pseudo_element_plus_one(element: NodeRef) -> u8 {
-    pseudo_elements(element)
-        .and_then(|elements| elements.associated_shadow_host_pseudo_element.get())
-        .map_or(0, |pseudo_element| pseudo_element as u8 + 1)
+    associated_shadow_host_pseudo_element(element).map_or(0, |pseudo_element| pseudo_element as u8 + 1)
 }
 
 /// Has the element-reference pseudo-elements of `element` stand for no elements.
@@ -217,9 +229,13 @@ fn synthetic_pseudo_element_bits(element: NodeRef) -> u32 {
     })
 }
 
-pub(super) fn synthetic_pseudo_elements(element: NodeRef) -> impl Iterator<Item = u8> {
-    let bits = synthetic_pseudo_element_bits(element);
-    (0..GENERATED_FOR_LAST_SYNTHETIC).filter(move |pseudo_element| bits & 1 << pseudo_element != 0)
+pub(crate) fn synthetic_pseudo_elements(element: NodeRef) -> impl Iterator<Item = u8> {
+    let mut bits = synthetic_pseudo_element_bits(element);
+    core::iter::from_fn(move || {
+        let pseudo_element = bits.trailing_zeros() as u8;
+        bits &= bits.checked_sub(1)?;
+        Some(pseudo_element)
+    })
 }
 
 #[unsafe(no_mangle)]

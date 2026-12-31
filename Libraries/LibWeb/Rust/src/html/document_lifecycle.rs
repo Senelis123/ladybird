@@ -21,10 +21,10 @@ use libgc_api::ForeignCellRoot;
 use libhttp_rust::cache::CacheMode;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
+use super::document_followers;
 use super::event_loop::task::TaskSource;
 use super::event_loop::task::queue_a_global_task;
 use super::event_loop::task::queue_a_task_without_a_document;
-use super::html_image_element;
 use super::navigable::LocalNavigableRef;
 use super::navigable::RawLocalNavigableRef;
 use super::navigable::RawNavigableRef;
@@ -36,14 +36,16 @@ use super::parser::active_parser;
 use super::script;
 use super::the_end;
 use super::window::fire_a_page_transition_event;
+use super::window_hooks;
 use super::xml_parser;
 use crate::animations::animated_style_updates::flush_throttled_animation_style_update;
 use crate::dom::dispatch::EVENT_INIT_BUBBLES;
 use crate::dom::dispatch::fire_an_event;
-use crate::dom::dispatch::fire_an_event_at_the_window;
 use crate::dom::dispatch::relevant_window;
+use crate::dom::dispatch::{fire_an_event_at_the_window, fire_beforeunload_event};
 use crate::dom::document::descendant_navigables;
 use crate::dom::document::did_change_whether_it_delays_its_container;
+use crate::dom::document::document_tree_child_navigables;
 use crate::dom::document::invalidate_full_activity;
 use crate::dom::document::is_fully_active;
 use crate::dom::document::release_held_parser_start;
@@ -77,7 +79,6 @@ pub enum DocumentLifecycleOperation {
     TellBrowserDocumentIsActiveInNavigable,
     SetExecutionReadyFlag,
     ReportDeferredFinishedLoading,
-    TellObserversDocumentBecameActive,
 
     // Completely finishing loading.
     ForgetNavigationFetch,
@@ -103,8 +104,6 @@ pub enum DocumentLifecycleOperation {
     // Updating the visibility state.
     RenderingPendingDocumentChanged,
     RunPageVisibilityChangeStepsForTimers,
-    QueueInitialVisibilityStateEntry,
-    QueueVisibilityStateEntry,
     RunViewTransitionPageVisibilityChangeSteps,
     RunPageVisibilityChangeSteps,
     ResumeRendering,
@@ -157,8 +156,6 @@ unsafe extern "C" {
         unload_event_start_time: f64,
         unload_event_end_time: f64,
     );
-    /// Answers false if the event was canceled.
-    fn web_html_fire_beforeunload(document: RawNodeRef, return_value_is_empty: &mut bool) -> bool;
     /// `check_id` is an HTML::CrossProcessId.
     fn web_html_confirm_unload(document: RawNodeRef, check_id: *const c_void) -> bool;
     /// Leaves out the child navigables that another process hosts.
@@ -195,14 +192,60 @@ fn clear_salvageable(document: NodeRef) {
         .set_lifecycle_flag(DocumentLifecycleFlag::IsUnsalvageable, true);
 }
 
-pub(super) fn root_document(document: NodeRef) -> ForeignCellRoot {
-    // SAFETY: The document is live, and tasks are dropped before the heap is destroyed.
-    unsafe { ForeignCellRoot::new(NonNull::from(document.cell()).cast()) }
+pub(super) fn root_node(node: NodeRef) -> ForeignCellRoot {
+    // SAFETY: The node is live, and tasks are dropped before the heap is destroyed.
+    unsafe { ForeignCellRoot::new(NonNull::from(node.cell()).cast()) }
 }
 
-pub(super) fn rooted_document(root: &ForeignCellRoot) -> NodeRef {
-    // SAFETY: The root was made from a document, and keeps it alive.
+pub(super) fn rooted_node(root: &ForeignCellRoot) -> NodeRef {
+    // SAFETY: The root was made from a node, and keeps it alive.
     unsafe { NodeRef::from_cell_unchecked(root.cell().cast::<NodeCell>()) }
+}
+
+/// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#printing-steps
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn run_the_printing_steps(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // 1. The user agent may display a message to the user or return (or both).
+
+    // 2. If the active sandboxing flag set of document has the sandboxed modals flag set, then return.
+    if document
+        .document_core()
+        .active_sandboxing_flag_set()
+        .contains(SandboxingFlagSet::SANDBOXED_MODALS)
+    {
+        return;
+    }
+
+    // 3. The user agent must fire an event named beforeprint at the relevant global object of document, as well as
+    //    any child navigable in it.
+    fire_a_print_event(main_thread, document, ak::fly_string_raw!("beforeprint"));
+
+    // FIXME: 4. The user agent should offer the user the opportunity to obtain a physical form (or the representation
+    //           of a physical form) of document. The user agent may wait for the user to either accept or decline
+    //           before returning; if so, the user agent must pause while the method is waiting. Even if the user agent
+    //           doesn't wait at this point, the user agent must use the state of the relevant documents as they are at
+    //           this point in the algorithm if and when it eventually creates the alternate form.
+
+    // 5. The user agent must fire an event named afterprint at the relevant global object of document, as well as any
+    //    child navigables in it.
+    fire_a_print_event(main_thread, document, ak::fly_string_raw!("afterprint"));
+}
+
+fn fire_a_print_event(main_thread: &mut MainThread<'_>, document: NodeRef, event_type: usize) {
+    if let Some(window) = relevant_window(main_thread, document.into()) {
+        fire_an_event(main_thread, window, event_type, 0);
+    }
+
+    // NB: The events go to the active windows of the child navigables that are in this process.
+    for child_navigable in document_tree_child_navigables(document) {
+        let child_navigable = rooted_navigable(&child_navigable).as_local();
+        if let Some(child_document) = child_navigable.and_then(LocalNavigableRef::active_document)
+            && let Some(window) = relevant_window(main_thread, child_document.into())
+        {
+            fire_an_event(main_thread, window, event_type, 0);
+        }
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-document-unsalvageable
@@ -231,7 +274,7 @@ fn set_the_initial_visibility_state(main_thread: &mut MainThread<'_>, document: 
 
     // 2. Queue a new VisibilityStateEntry whose visibility state is document's visibility state and whose timestamp
     //    is 0.
-    run(main_thread, document, Operation::QueueInitialVisibilityStateEntry);
+    (window_hooks::hooks(main_thread).queue_visibility_state_entry)(document.cell(), Some(0.0));
 
     // AD-HOC: Record the initial viewport and visual viewport state so that if the viewport changes before the
     //         first rendering update (e.g. in our fullscreen tests), change events are still fired.
@@ -260,7 +303,7 @@ fn update_the_visibility_state(main_thread: &mut MainThread<'_>, document: NodeR
 
     // 3. Queue a new VisibilityStateEntry whose visibility state is visibilityState and whose timestamp is the current
     //    high resolution time given document's relevant global object.
-    run(main_thread, document, Operation::QueueVisibilityStateEntry);
+    (window_hooks::hooks(main_thread).queue_visibility_state_entry)(document.cell(), None);
 
     // FIXME: 4. Run the screen orientation change steps with document.
 
@@ -273,6 +316,7 @@ fn update_the_visibility_state(main_thread: &mut MainThread<'_>, document: NodeR
 
     // 6. Run any page visibility change steps which may be defined in other specifications, with visibility state and
     //    document.
+    document_followers::document_visibility_changed(main_thread, document);
     run(main_thread, document, Operation::RunPageVisibilityChangeSteps);
     run(main_thread, document, Operation::RunPageVisibilityChangeStepsForTimers);
 
@@ -464,7 +508,7 @@ fn tell_observers_document_became_inactive(main_thread: &mut MainThread<'_>, doc
         .observers_consider_document_fully_active()
         .replace(false)
     {
-        html_image_element::document_became_inactive(main_thread, document);
+        document_followers::document_became_inactive(main_thread, document);
         run(main_thread, document, Operation::TellObserversDocumentBecameInactive);
     }
 }
@@ -658,7 +702,7 @@ impl Destruction {
         let after_all_destruction = self.after_all_destruction.take();
         queue_a_task_without_a_document(
             main_thread,
-            rooted_document(&self.document),
+            rooted_node(&self.document),
             TaskSource::NavigationAndTraversal,
             |main_thread, document| finish_destroying(main_thread, document, after_all_destruction),
         );
@@ -721,7 +765,7 @@ fn destroy_a_document_and_its_descendants(
 
     // 3. Let numberDestroyed be 0.
     let destruction = Rc::new(Destruction {
-        document: root_document(document),
+        document: root_node(document),
         remaining_child_navigables: Cell::new(child_navigables.len()),
         after_all_destruction: Cell::new(after_all_destruction),
         // SAFETY: C++ returns a live timer, which is dropped before the heap is destroyed.
@@ -910,7 +954,7 @@ pub(super) fn abort_a_document_and_its_descendants(main_thread: &mut MainThread<
         let active_document = local_navigable
             .active_document()
             .expect("a descendant navigable has an active document");
-        let document = root_document(document);
+        let document = root_node(document);
         queue_a_global_task(
             main_thread,
             active_document,
@@ -932,7 +976,7 @@ pub(super) fn abort_a_document_and_its_descendants(main_thread: &mut MainThread<
 
                 // 2. If descendantNavigable's active document's salvageable is false, then set document's salvageable to false.
                 if !is_salvageable(active_document) {
-                    clear_salvageable(rooted_document(&document));
+                    clear_salvageable(rooted_node(&document));
                 }
             },
         );
@@ -976,9 +1020,8 @@ pub(super) fn steps_to_fire_beforeunload(
 
     // 4. Let eventFiringResult be the result of firing an event named beforeunload at document's relevant global object,
     //    using BeforeUnloadEvent, with the cancelable attribute initialized to true.
-    let mut return_value_is_empty = true;
-    // SAFETY: The document is live.
-    let event_firing_result = unsafe { web_html_fire_beforeunload(document, &mut return_value_is_empty) };
+    // NB: This is whether eventFiringResult is true and the returnValue attribute of event is the empty string.
+    let may_unload = fire_beforeunload_event(main_thread, document);
 
     // 5. Decrease document's relevant agent's event loop's termination nesting level by 1.
     run(main_thread, document, Operation::DecrementTerminationNestingLevel);
@@ -993,7 +1036,7 @@ pub(super) fn steps_to_fire_beforeunload(
         //    - document's relevant global object has sticky activation;
         && query(main_thread, document, Query::WindowHasStickyActivation)
         //    - eventFiringResult is false, or the returnValue attribute of event is not the empty string; and
-        && (!event_firing_result || !return_value_is_empty)
+        && !may_unload
         //    - showing an unload prompt is unlikely to be annoying, deceptive, or pointless,
         && query(main_thread, document, Query::ShowingAnUnloadPromptIsUnlikelyToBeAnnoyingDeceptiveOrPointless)
     {

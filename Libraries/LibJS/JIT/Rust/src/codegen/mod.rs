@@ -42,7 +42,6 @@ enum InputValue {
 pub use call_stub::generate_call_stub;
 pub use call_stub::generate_construct_stub;
 pub use entry::generate_entry_trampoline;
-pub use named_storage::generate_storage_growth_stub;
 mod array_iterators;
 mod arrays;
 mod atomics;
@@ -54,7 +53,6 @@ mod direct_getter;
 mod elements;
 mod environments;
 mod float64;
-mod named_storage;
 mod probes;
 mod property_iterator;
 pub(crate) mod sites;
@@ -390,11 +388,9 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     annotations: Option<ZoneVec<'a, (u32, CodeAnnotation)>>,
     /// The block being emitted.
     block: BlockId,
-    deferred_cache_probes: ZoneVec<'a, probes::DeferredCacheProbe>,
-    deferred_vm_cache_probes: ZoneVec<'a, probes::DeferredVmCacheProbe>,
+    deferred_property_tests: ZoneVec<'a, probes::DeferredPropertyTest>,
     deferred_direct_calls: ZoneVec<'a, call::DeferredDirectCall<'a>>,
     deferred_allocations: ZoneVec<'a, allocation::DeferredAllocation<'a>>,
-    deferred_storage_growths: ZoneVec<'a, named_storage::DeferredStorageGrowth>,
     deferred_equality_calls: ZoneVec<'a, (NodeId, Label, ComparisonUse)>,
     /// The `LoadElementsCapacity` nodes, with where they go without storage and where they go on.
     deferred_missing_elements: ZoneVec<'a, (NodeId, Label, Label)>,
@@ -576,11 +572,9 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         exit_site_stubs: ZoneVec::new_in(work),
         annotations: snapshot.options.dump_asm.then(|| ZoneVec::new_in(work)),
         block: BlockId(0),
-        deferred_cache_probes: ZoneVec::new_in(work),
-        deferred_vm_cache_probes: ZoneVec::new_in(work),
+        deferred_property_tests: ZoneVec::new_in(work),
         deferred_direct_calls: ZoneVec::new_in(work),
         deferred_allocations: ZoneVec::new_in(work),
-        deferred_storage_growths: ZoneVec::new_in(work),
         deferred_equality_calls: ZoneVec::new_in(work),
         deferred_missing_elements: ZoneVec::new_in(work),
         deferred_large_conversions: ZoneVec::new_in(work),
@@ -2151,6 +2145,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.masm
                     .branch32_imm(Condition::LessThan, self.input(node_id, 0), 0, exit);
             }
+            Op::CheckTypedArrayLength => {
+                let exit = self.exit_site(node_id);
+                self.masm
+                    .branch32_imm(Condition::LessThanOrEqual, self.input(node_id, 0), 0, exit);
+            }
             Op::LoadTypedArrayLength => self.emit_load_typed_array_length(node_id),
             Op::CheckTypedArrayStorage => {
                 let exit = self.exit_site(node_id);
@@ -2185,7 +2184,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     }
                 }
             }
-            Op::CheckBounds => self.emit_check_bounds(node_id),
+            Op::CheckBounds => self.emit_check_bounds(node_id, Condition::AboveOrEqual, Condition::BelowOrEqual),
+            Op::CheckLoopLimit => self.emit_check_bounds(node_id, Condition::Above, Condition::Below),
             Op::CheckBothBounds => self.emit_check_both_bounds(node_id),
             Op::LoadElementAt { kind } => self.emit_load_element_at(node_id, *kind),
             Op::StoreElementAt { kind } => self.emit_store_element_at(node_id, *kind),
@@ -2505,11 +2505,10 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::ProbeGlobalStore { cache } => self.emit_probe_global_store(node_id, *cache)?,
             Op::ProbePropertyStore {
                 executable,
-                pc,
                 cache,
                 property,
             } => {
-                self.emit_probe_property_store(node_id, *executable, *pc, *cache, *property)?;
+                self.emit_probe_property_store(node_id, *executable, *cache, *property)?;
             }
             Op::CallSlowPath {
                 opcode,

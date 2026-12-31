@@ -67,26 +67,6 @@ Vector<StyleNodeID> StyleEngine::take_elements_awaiting_preparation_for_style_co
     return nodes;
 }
 
-void StyleEngine::set_element_inline_style_properties(StyleNodeID node, Parser::ValueParserFFI::DeclarationBlock const* declarations)
-{
-    StyleEngineFFI::style_engine_set_element_inline_style_properties(host(), node.value(), declarations);
-}
-
-void StyleEngine::set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind kind, ReadonlySpan<PresentationalHint> hints)
-{
-    Vector<Parser::ValueParserFFI::FfiDeclaredProperty> declarations;
-    declarations.ensure_capacity(hints.size());
-    for (auto const& hint : hints) {
-        declarations.unchecked_append({
-            .property_id = to_underlying(hint.property_id),
-            .important = false,
-            .value = hint.value.data(),
-            .name = {},
-        });
-    }
-    StyleEngineFFI::style_engine_set_element_presentational_hint_properties(host(), node.value(), kind, declarations.data(), declarations.size());
-}
-
 #define ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND(name) \
     static_assert(to_underlying(StyleEngineFFI::FfiDemandedPseudoElement::name) == to_underlying(PseudoElement::name));
 ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND(After)
@@ -163,83 +143,9 @@ void StyleEngineFFI::web_css_request_frame_for_first_recorded_input(DOM::Node co
     request_frame_for_first_recorded_input(style_engine, style_computer);
 }
 
-// https://drafts.csswg.org/selectors-4/#useraction-pseudos
-static bool element_matches_hover(DOM::Element const& element)
-{
-    auto* hovered_node = element.document().hovered_node();
-    if (!hovered_node)
-        return false;
-    // NB: Match the top layer boundary used by the style engine's hover chain.
-    bool is_hovered = false;
-    for (auto const* node = hovered_node; node; node = node->flat_tree_parent()) {
-        if (!node->is_connected())
-            return false;
-        if (node == &element)
-            is_hovered = true;
-        if (node->is_document())
-            return is_hovered;
-        if (auto const* ancestor = as_if<DOM::Element>(*node); ancestor && ancestor->rendered_in_top_layer())
-            return is_hovered;
-    }
-    return false;
-}
-
-// NB: libweb_rust answers the other states, see Rust/src/css/element_states.rs.
-bool StyleEngineFFI::web_css_element_matches_state_fact(DOM::Node const* node, u8 fact)
-{
-    auto const& element = as<DOM::Element>(*node);
-    switch (static_cast<FfiStateFact>(fact)) {
-    case FfiStateFact::Hover:
-        return element_matches_hover(element);
-    case FfiStateFact::LocalLink:
-        return element.matches_local_link_pseudo_class();
-    case FfiStateFact::Target:
-        return element.is_target();
-    case FfiStateFact::PictureInPicture:
-        return element.is_picture_in_picture_element();
-    default:
-        break;
-    }
-    auto const* media = as_if<HTML::HTMLMediaElement>(element);
-    if (!media)
-        return false;
-    switch (static_cast<FfiStateFact>(fact)) {
-    case FfiStateFact::Buffering:
-        return HTML::is_media_blocked(*media);
-    case FfiStateFact::Muted:
-        return HTML::is_media_muted(*media);
-    case FfiStateFact::Paused:
-        return HTML::is_media_paused(*media);
-    // :playing tracks the paused attribute alone: it flips synchronously on play() and load(), and does not require a
-    // playable media resource.
-    case FfiStateFact::Playing:
-        return !HTML::is_media_paused(*media);
-    case FfiStateFact::Seeking:
-        return HTML::is_media_seeking(*media);
-    case FfiStateFact::Stalled:
-        return HTML::is_media_stalled(*media);
-    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-
-void StyleEngine::record_element_attribute_change(DOM::Element const& element, bool is_published, Utf16FlyString const& local_name, Optional<Utf16FlyString> const& namespace_uri, Optional<Utf16String> const& value)
-{
-    auto namespace_identity = namespace_uri.has_value() && !namespace_uri->is_empty() ? namespace_uri->raw_identity() : 0;
-    auto staged_first_input = StyleEngineFFI::style_engine_stage_element_attribute_change(host(), element.style_node_id().value(), is_published, local_name.raw_identity(), namespace_identity, value.has_value() ? &*value : nullptr);
-    request_frame_for_staged_first_input(*this, m_style_computer, staged_first_input);
-}
-
 void StyleEngine::note_staged_first_input()
 {
     request_frame_for_staged_first_input(*this, m_style_computer, true);
-}
-
-void StyleEngine::record_element_declaration_delta(StyleEngineFFI::FfiElementDeclarationDelta const& delta)
-{
-    flush_deferred_geometry_transaction_before_non_replayable_input(m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_stage_element_declaration_delta(host(), &delta);
 }
 
 void StyleEngine::record_derived_element_style_input_change(StyleNodeID style_node, u8 reaction, u8 inherited_style_groups)
@@ -249,14 +155,6 @@ void StyleEngine::record_derived_element_style_input_change(StyleNodeID style_no
         request_frame_for_first_recorded_input(*this, m_style_computer);
         StyleEngineFFI::style_engine_record_derived_element_style_input(host(), style_node, reaction, inherited_style_groups);
     }
-}
-
-void StyleEngine::set_view_transition_classes(StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes)
-{
-    VERIFY(names.size() == classes.size());
-    flush_deferred_geometry_transaction_before_non_replayable_input(m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_set_view_transition_classes(host(), document_element, names, classes);
 }
 
 void StyleEngine::record_size_container_query_dependents(StyleNodeID container)
@@ -289,18 +187,6 @@ Vector<StyleNodeID> StyleEngine::viewport_dependent_style_nodes(Layout::BegunRea
 bool StyleEngine::has_recorded_input() const
 {
     return StyleEngineFFI::style_engine_has_recorded_input(host());
-}
-
-void StyleEngine::defer_element_validity_states(DOM::Element& element)
-{
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_defer_element_validity_states(host(), element.style_node_id().value());
-}
-
-void StyleEngineFFI::web_css_lend_api_base_url(DOM::Node const* document, void* context, void (*call)(void*, ReadonlySpan<u8>))
-{
-    auto serialized_api_base_url = HTML::relevant_settings_object(*document).api_base_url().serialize();
-    call(context, serialized_api_base_url.bytes());
 }
 
 void StyleEngineFFI::web_css_fill_document_computation_inputs(DOM::Node const* document_node, FfiDocumentStyleComputationInputs* inputs)

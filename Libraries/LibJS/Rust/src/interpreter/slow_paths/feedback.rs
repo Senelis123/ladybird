@@ -67,11 +67,7 @@ pub fn record_cache_value(vm: &Vm, cache: u16, value: Value) {
 pub fn record_cache_value_of_primitive(vm: &Vm, cache: u16, value: Value, lookup_cache: &PropertyLookupCache) {
     record_for_running_executable(vm, |feedback| {
         feedback.record_cache_value(u32::from(cache), value.0);
-        // NB: A lookup on the prototype itself may have made the entry. Only the entries of the prototypes of
-        //     primitives use this, so there is no need to find the right one.
-        for entry in lookup_cache.entries() {
-            entry.base_is_object.set(false);
-        }
+        lookup_cache.note_primitive();
     });
 }
 
@@ -219,10 +215,10 @@ fn keyed_bits(vm: &Vm, keyed: KeyedSite<'_>, base: Value, property: Value) -> u3
             bits |= match object.indexed_storage_kind() {
                 IndexedStorageKind::Packed => keyed_feedback_bits::PACKED,
                 IndexedStorageKind::Holey => keyed_feedback_bits::HOLEY,
-                _ => keyed_feedback_bits::OTHER_ELEMENTS,
+                _ => return bits | keyed_feedback_bits::OTHER_ELEMENTS | keyed_feedback_bits::OUT_OF_BOUNDS,
             };
             // NB: Stores that fill holes or grow the storage, and loads of holes, are out of bounds.
-            if !object.has_stored_indexed_element(index) {
+            if !object.indexed_has(index) {
                 bits |= keyed_feedback_bits::OUT_OF_BOUNDS;
             }
         }

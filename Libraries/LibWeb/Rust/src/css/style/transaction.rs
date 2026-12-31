@@ -10,13 +10,15 @@
 use super::arrival_walk::publish_pending_element_features;
 use super::arrivals::{HiddenChildArrivals, take_in_pending_style_arrivals};
 use super::boundary::StyleChange;
-use super::bridge::{FfiFeatureKind, FfiFeatureValueKind, FfiLocalFeatureDelta, FfiStateFact};
+use super::bridge::{FfiFeatureKind, FfiFeatureValueKind, FfiLocalFeatureDelta};
 use super::computation_inputs::gather_computation_inputs;
+use super::dom_inputs::published_host;
 use super::engine_calls::{
-    has_pending_transaction, note_style_update_for_scratch_trim, record_deferred_validity_states, row_holds_attribute,
-    style_engine_has_recorded_input, with_engine,
+    has_pending_transaction, note_style_update_for_scratch_trim, publish_stale_rule_caches,
+    record_deferred_validity_states, row_holds_attribute, style_engine_has_recorded_input, with_engine,
 };
 use super::host_atoms;
+use super::input_types::StateFact;
 use super::sheet_input::host_of;
 use super::style_computer::{style_engine_begin_style_record_view_epoch, style_engine_end_style_record_view_epoch};
 use super::style_job;
@@ -27,7 +29,6 @@ use crate::css::state_invalidation::{record_current_state, record_validity_state
 use crate::dom::attributes::synchronize_attribute;
 use crate::dom::cssom_view::forced_read;
 use crate::dom::element::as_element;
-use crate::dom::element_core::ELEMENT_INITIAL_STYLE_FEATURES_PENDING;
 use crate::dom::element_style::restyle_children_changed_beside_flown_transaction;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
@@ -101,24 +102,23 @@ fn publish_withheld_element_features(
         let Some(node) = StyleNodeID::from_raw(index) else {
             continue;
         };
-        let Some(element) = memo.style_nodes.node(node).filter(|element| {
-            element.is_connected()
-                && element
-                    .element_core()
-                    .is_some_and(|core| core.flags() & ELEMENT_INITIAL_STYLE_FEATURES_PENDING == 0)
-        }) else {
+        let Some(element) = memo
+            .style_nodes
+            .node(node)
+            .filter(|element| published_host(element).is_some())
+        else {
             continue;
         };
         // NB: The row may hold that the link was a local link before a URL change that was withheld.
         if states.local_link_state && link_href(main_thread, element).is_some() {
-            record_current_state(main_thread, element, FfiStateFact::LocalLink);
+            record_current_state(main_thread, element, StateFact::LocalLink);
         }
         if states.validity_state
             && (is_form_associated_element(element)
                 || element.class_id().is_a(NodeClassId::HTMLFormElement)
                 || element.class_id().is_a(NodeClassId::HTMLFieldSetElement))
         {
-            record_validity_states(element);
+            record_validity_states(main_thread, element);
         }
         for name in &names {
             synchronize_attribute(main_thread, element, || {
@@ -157,11 +157,12 @@ fn publish_withheld_element_features(
 fn submit_recorded_input(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let host = host_of(document);
     assign_slottables_of_document_if_needed(main_thread, document);
-    record_deferred_validity_states(document);
+    record_deferred_validity_states(main_thread, document);
     let read = host.begun_read_of_script_call(forced_read());
     take_in_pending_style_arrivals(main_thread, host, document, HiddenChildArrivals::MayWait, read, true);
     publish_pending_element_features(main_thread, host, document, read);
     publish_withheld_element_features(main_thread, host, document, read);
+    publish_stale_rule_caches(document);
     host.publish_element_writes();
 
     // Selector demand can arrive while the program change and element facts are still staged.

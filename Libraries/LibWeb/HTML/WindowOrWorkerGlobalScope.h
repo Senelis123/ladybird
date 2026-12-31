@@ -20,14 +20,6 @@ namespace Web::HTML {
 
 WEB_API void clear_map_of_active_timers(EnvironmentSettingsObject&);
 
-enum class CheckIfPerformanceBufferIsFull : u8 {
-    No,
-    Yes,
-};
-
-void queue_performance_entry(EnvironmentSettingsObject&, GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry);
-void add_performance_entry(EnvironmentSettingsObject&, GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry, CheckIfPerformanceBufferIsFull = CheckIfPerformanceBufferIsFull::No);
-
 WEB_API void forcibly_close_all_event_sources(EnvironmentSettingsObject&);
 
 void close_all_idb_connections(EnvironmentSettingsObject&);
@@ -38,7 +30,6 @@ enum class AffectedAnyWebSockets : u8 {
 };
 AffectedAnyWebSockets make_disappear_all_web_sockets(EnvironmentSettingsObject&);
 
-void set_has_pending_activity(EnvironmentSettingsObject&, DOM::EventTarget&, bool has_pending_activity);
 bool has_pending_activity(EnvironmentSettingsObject&, DOM::EventTarget const&);
 void clear_objects_with_pending_activity(EnvironmentSettingsObject&);
 

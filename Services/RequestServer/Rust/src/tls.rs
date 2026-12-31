@@ -7,25 +7,23 @@
 //! What the service offers in its TLS handshakes, and how it has libcurl verify the certificates of servers.
 
 use core::ffi::{CStr, c_int, c_void};
+#[cfg(any(windows, test))]
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::rc::Rc;
 #[cfg(windows)]
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(windows)]
-use std::time::{Duration, Instant};
 
 use crate::aia::{AiaCollector, Peer, apply_aia_verification};
 use crate::certificate_exceptions::has_any_certificate_exception;
 use crate::curl::{self, Easy};
 use crate::curl_sys::*;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use crate::openssl::{Certificate, CertificateStore};
 use crate::openssl::{CertificateRef, VerificationContext};
 use crate::openssl_sys::*;
-#[cfg(windows)]
-use crate::system_trust_windows::certificates_trusted_by_system;
 
 // The cipher suites that browsers offer, in their order of preference.
 const TLS13_CIPHER_SUITES: [&str; 3] = [
@@ -301,45 +299,93 @@ pub fn configure_certificate_verification(easy: &Easy, collector: &Rc<AiaCollect
     )
 }
 
-/// The certificates that Windows trusts, as of when they were last read.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+pub(crate) struct WindowsCertificates {
+    pub installed: Vec<(Vec<u8>, bool)>,
+    pub disallowed: HashSet<Vec<u8>>,
+    /// Whether `installed` and `disallowed` have everything that Windows distrusts or limits.
+    pub knows_all_restrictions: bool,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn mozilla_roots() -> impl Iterator<Item = &'static [u8]> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(AsRef::as_ref)
+}
+
+#[cfg(any(windows, test))]
+impl WindowsCertificates {
+    #[cfg(test)]
+    pub fn new() -> Self {
+        Self {
+            installed: Vec::new(),
+            disallowed: HashSet::new(),
+            knows_all_restrictions: true,
+        }
+    }
+
+    pub fn trusted<'a>(&self, roots: impl IntoIterator<Item = &'a [u8]>) -> Vec<Certificate> {
+        // The bundle omits the CKA_NSS_SERVER_DISTRUST_AFTER dates in NSS's certdata.txt. Check these SHA-256
+        // fingerprints against that file whenever webpki-root-certs changes.
+        const EXCLUDED_ROOTS: [&str; 4] = [
+            "2530cc8e98321502bad96f9b1fba1b099e2d299e0f4548bb914f363bc0d4531f", // Izenpe.com
+            "57de0583efd2b26e0361da99da9df4648def7ee8441c3b728afa9bcde0f9b26a", // Firmaprofesional
+            "40f6af0346a99aa1cd1d555a4e9cce62c7f9634603ee406615833dc8c8d00367", // emSign Root CA - G1
+            "6c61dac3a2def031506be036d2a6fe401994fbd13df9c8d466599274c446ec98", // NetLock Arany, removed from NSS
+        ];
+
+        let mut trusted = Vec::new();
+        let mut seen: HashSet<&[u8]> = self.disallowed.iter().map(Vec::as_slice).collect();
+        for (der, allowed) in &self.installed {
+            if *allowed
+                && seen.insert(der.as_slice())
+                && let Some(certificate) = Certificate::from_der(der)
+            {
+                trusted.push(certificate);
+            }
+        }
+
+        // The bundle could have a root that Windows distrusts or limits.
+        if !self.knows_all_restrictions {
+            return trusted;
+        }
+
+        // An installed certificate that Windows won't use for servers mustn't come back through the bundle.
+        seen.extend(self.installed.iter().map(|(der, _)| der.as_slice()));
+        for der in roots {
+            if !seen.insert(der) {
+                continue;
+            }
+            if let Some(certificate) = Certificate::from_der(der) {
+                let fingerprint = certificate.as_ref().fingerprint();
+                if !fingerprint.is_empty() && !EXCLUDED_ROOTS.contains(&fingerprint.as_str()) {
+                    trusted.push(certificate);
+                }
+            }
+        }
+        trusted
+    }
+}
+
+#[cfg(any(windows, test))]
 struct SystemTrust {
     certificates: Vec<Certificate>,
     /// A store of just these certificates, which is made for the first connection that can use it.
     store: Option<CertificateStore>,
-    expiry: Option<Instant>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl SystemTrust {
-    /// As often as curl would replace a store that it caches.
-    const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
-
     const fn new() -> Self {
         Self {
             certificates: Vec::new(),
             store: None,
-            expiry: None,
         }
     }
 
-    /// Reads the DER encodings of the certificates with `read`, if that is due.
-    fn update(&mut self, now: Instant, read: impl FnOnce() -> Vec<Vec<u8>>) {
-        if self.expiry.is_some_and(|expiry| now < expiry) {
-            return;
-        }
-        let certificates: Vec<Certificate> = read()
-            .iter()
-            .filter_map(|encoded_certificate| Certificate::from_der(encoded_certificate))
-            .collect();
-
-        // NB: If the certificates could not be read, keep what was read before and try again for the next connection.
-        if certificates.is_empty() {
-            return;
-        }
+    /// Connections that are made from now on trust these certificates.
+    fn replace(&mut self, certificates: Vec<Certificate>) {
         self.certificates = certificates;
         self.store = None;
-        self.expiry = Some(now + Self::LIFETIME);
     }
 
     /// Has an SSL context trust the certificates. They replace what the context trusted if `replaces_store` is set.
@@ -374,32 +420,45 @@ impl SystemTrust {
 #[cfg(windows)]
 static SYSTEM_TRUST: Mutex<SystemTrust> = Mutex::new(SystemTrust::new());
 
-/// Has another thread read the certificates that Windows trusts, which the first connection would otherwise do before
-/// its handshake. A connection that comes before they are read waits for the rest.
+/// Parses the certificates that the UI process read from Windows' stores, on another thread.
 #[cfg(windows)]
-pub fn read_certificates_of_system_ahead() {
-    // NB: Without the thread, the first connection reads them.
-    let _ = std::thread::Builder::new()
-        .name("System certificates".to_owned())
-        .spawn(|| {
-            SYSTEM_TRUST
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .update(Instant::now(), certificates_trusted_by_system);
-        });
+pub(crate) async fn parse_certificates_of_system(certificates: WindowsCertificates) -> Option<Vec<Certificate>> {
+    tokio::task::spawn_blocking(move || certificates.trusted(mozilla_roots()))
+        .await
+        .ok()
+}
+
+/// Connections that are made from now on trust these certificates.
+#[cfg(windows)]
+pub(crate) fn set_certificates_of_system(trusted: Vec<Certificate>) {
+    SYSTEM_TRUST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(trusted);
+}
+
+/// Whether no server can be verified, since there are no roots to verify it with.
+pub fn has_no_roots() -> bool {
+    #[cfg(windows)]
+    return !USES_CUSTOM_ROOT_CERTIFICATES.load(Ordering::Relaxed)
+        && SYSTEM_TRUST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .certificates
+            .is_empty();
+    #[cfg(not(windows))]
+    false
 }
 
 /// curl can read the certificates that Windows trusts by itself (CURLSSLOPT_NATIVE_CA), but it then parses all of them
-/// for every connection, before the handshake starts. It also opens their stores for writing, which the system refuses
-/// to a low-integrity process, as RequestServer is in its sandbox. Opening the stores read-only still works, so we read
-/// them here, and all connections share one parsed store.
+/// for every connection, before the handshake starts. And the sandbox can keep this process from opening their stores.
+/// So the UI process reads them, and all connections share one parsed store.
 ///
 /// # Safety
 /// `ssl_context` must be a live SSL context.
 #[cfg(windows)]
 unsafe fn trust_certificates_of_system(ssl_context: *mut SSL_CTX) {
     let mut system_trust = SYSTEM_TRUST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    system_trust.update(Instant::now(), certificates_trusted_by_system);
 
     // NB: A custom certificate is only trusted by the handles that set it, so those handles can't share a store. They
     //     trust the certificates of the system as well.
@@ -515,7 +574,7 @@ unsafe extern "C" fn configure_ssl_context(
     CURLE_OK
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use core::ffi::c_ulong;
 
@@ -565,19 +624,16 @@ mod tests {
         }
     }
 
-    /// The first certificates that this machine trusts.
-    fn system_certificates(count: usize) -> Vec<Vec<u8>> {
-        let mut certificates = certificates_trusted_by_system();
-        certificates.dedup();
-        assert!(certificates.len() >= count);
-        certificates.truncate(count);
+    fn system_certificates(count: usize) -> Vec<Certificate> {
+        let certificates = WindowsCertificates::new().trusted(mozilla_roots().take(count));
+        assert_eq!(certificates.len(), count);
         certificates
     }
 
     #[test]
     fn connections_share_one_store_of_system_certificates() {
         let mut system_trust = SystemTrust::new();
-        system_trust.update(Instant::now(), || system_certificates(2));
+        system_trust.replace(system_certificates(2));
 
         let (first, second) = (Context::new(), Context::new());
         let store_of_second = second.store();
@@ -600,7 +656,7 @@ mod tests {
     #[test]
     fn connections_with_custom_certificates_keep_stores_of_their_own() {
         let mut system_trust = SystemTrust::new();
-        system_trust.update(Instant::now(), || system_certificates(2));
+        system_trust.replace(system_certificates(2));
 
         let context = Context::new();
         let own_store = context.store();
@@ -614,47 +670,330 @@ mod tests {
     }
 
     #[test]
-    fn system_certificates_are_reread_once_they_expire() {
+    fn replaced_system_certificates_apply_to_later_connections() {
         let mut system_trust = SystemTrust::new();
-        let start = Instant::now();
-        system_trust.update(start, || system_certificates(1));
+        let context = Context::new();
+        let own_store = context.store();
+        context.trust(&mut system_trust, true);
+        assert_eq!(context.store(), own_store);
+
+        system_trust.replace(system_certificates(1));
         let before = Context::new();
         before.trust(&mut system_trust, true);
-
-        system_trust.update(start + SystemTrust::LIFETIME / 2, || {
-            unreachable!("nothing has expired")
-        });
-        system_trust.update(start + SystemTrust::LIFETIME, || system_certificates(2));
+        system_trust.replace(system_certificates(2));
         let after = Context::new();
         after.trust(&mut system_trust, true);
         assert_eq!(before.trusted_certificate_count(), 1);
         assert_eq!(after.trusted_certificate_count(), 2);
     }
 
+    // A test CA and its two certificates for server.test, one for server authentication and one for client authentication.
+    const ROOT: &str = "MIIBJzCBzqADAgECAgEBMAoGCCqGSM49BAMCMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjA1MDAxMDEwMDAwMDBaMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARYEGsZQmoO9Bel7PBkkcH/znpn5KReIndVIdfK6zztzXokY1YE7hZ5k1mrVIxiLSG062XDrDmT3ngdaANrUc8+oxMwETAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQDOFiBTxKfBhLD5wA6w+31IJO/vfslqn3Pcm4GXnRKmrwIgIGr3d5GOjJ2TH437LIj5aGV3knpiuGaf/JQ7QwjwqCk=";
+    const SERVER: &str = "MIIBUzCB+qADAgECAgECMAoGCCqGSM49BAMCMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwHhcNMjAwMTAxMDAwMDAwWhcNMzAwMTAxMDAwMDAwWjAWMRQwEgYDVQQDDAtzZXJ2ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABOQGijBRkXL5wOxUVCrViIfOga8n1foERB3NIQAHSN5C2xyOd1O5uY7Zq73bS6QrfmLf4A0bXw4meq+PxRkcR1qjPTA7MAwGA1UdEwEB/wQCMAAwFgYDVR0RBA8wDYILc2VydmVyLnRlc3QwEwYDVR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSAAwRQIhANjArSKo0wROVt6HGd3Mug/rqVh5HGke1XNDtt0MBW2eAiBz1GQ3lk4WpENt1A8JyFUt8dv9kyQqNWC9gXDD6blebQ==";
+    const CLIENT: &str = "MIIBUzCB+qADAgECAgEDMAoGCCqGSM49BAMCMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwHhcNMjAwMTAxMDAwMDAwWhcNMzAwMTAxMDAwMDAwWjAWMRQwEgYDVQQDDAtzZXJ2ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGKp0iMZ7pumv19fZ7YsoAukQ1F/4k0LNJmOB1ZvswGi02YIkvlHISdssigSnaU9d5cVSTKnEHX64t+fbtOVPDKjPTA7MAwGA1UdEwEB/wQCMAAwFgYDVR0RBA8wDYILc2VydmVyLnRlc3QwEwYDVR0lBAwwCgYIKwYBBQUHAwIwCgYIKoZIzj0EAwIDSAAwRQIgBTPHzqVZacoPOA0t74sxkCyzxYPW2dnsso96mSxzHUECIQCIsnYFVDTKC2T8L7zypxh/dny9zvy9FPGW76RdOZuEBQ==";
+
+    fn decode(encoded: &str) -> Vec<u8> {
+        ak::base64::decode(
+            ak::Utf16View::Latin1(encoded.as_bytes()),
+            ak::base64::Alphabet::Standard,
+            ak::base64::LastChunkHandling::Strict,
+        )
+        .unwrap()
+    }
+
+    const VALID_TIME: libc::time_t = 1_735_689_600;
+
+    fn verify(certificates: Vec<Certificate>, leaf: &str, host: Option<&CStr>, time: libc::time_t) -> c_int {
+        verify_chain(certificates, leaf, &[], host, time)
+    }
+
+    fn verify_chain(
+        certificates: Vec<Certificate>,
+        leaf: &str,
+        untrusted: &[&str],
+        host: Option<&CStr>,
+        time: libc::time_t,
+    ) -> c_int {
+        unsafe extern "C" {
+            fn X509_STORE_CTX_set_default(context: *mut X509_STORE_CTX, name: *const core::ffi::c_char) -> c_int;
+            fn X509_VERIFY_PARAM_set_time(parameters: *mut X509_VERIFY_PARAM, time: libc::time_t);
+            fn X509_VERIFY_PARAM_set1_host(
+                parameters: *mut X509_VERIFY_PARAM,
+                host: *const core::ffi::c_char,
+                length: usize,
+            ) -> c_int;
+        }
+        let mut trust = SystemTrust::new();
+        trust.replace(certificates);
+        let context = Context::new();
+        context.trust(&mut trust, true);
+        let leaf = Certificate::from_der(&decode(leaf)).unwrap();
+        let untrusted: Vec<_> = untrusted
+            .iter()
+            .map(|certificate| Certificate::from_der(&decode(certificate)).unwrap())
+            .collect();
+        // SAFETY: The store and leaf outlive the verification context, which owns the parameters and copies the host.
+        unsafe {
+            let raw = X509_STORE_CTX_new();
+            assert!(!raw.is_null());
+            assert_eq!(
+                X509_STORE_CTX_init(raw, context.store(), leaf.as_ref().as_ptr(), std::ptr::null_mut()),
+                1
+            );
+            if let Some(host) = host {
+                assert_eq!(X509_STORE_CTX_set_default(raw, c"ssl_server".as_ptr()), 1);
+                assert_eq!(
+                    X509_VERIFY_PARAM_set1_host(X509_STORE_CTX_get0_param(raw), host.as_ptr(), 0),
+                    1
+                );
+            }
+            let parameters = X509_STORE_CTX_get0_param(raw);
+            X509_VERIFY_PARAM_set_time(parameters, time);
+            let mut verification = VerificationContext::from_ptr(raw).unwrap();
+            let result = verification.with_additional_untrusted(&untrusted, |verification| verification.verify());
+            let error = verification.error();
+            assert_eq!(result == 1, error == X509_V_OK);
+            X509_STORE_CTX_free(raw);
+            error
+        }
+    }
+
+    fn verify_server(certificates: Vec<Certificate>) -> c_int {
+        verify(certificates, SERVER, Some(c"server.test"), VALID_TIME)
+    }
+
     #[test]
-    fn failed_read_of_system_certificates_is_not_kept() {
-        let mut system_trust = SystemTrust::new();
-        let start = Instant::now();
-        system_trust.update(start, Vec::new);
-        let context = Context::new();
-        let own_store = context.store();
-        context.trust(&mut system_trust, true);
-        assert_eq!(context.store(), own_store);
+    fn bundled_root_verifies_a_chain_missing_from_windows() {
+        let windows = WindowsCertificates::new();
+        assert_eq!(
+            verify_server(windows.trusted([])),
+            X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+        );
+        assert_eq!(verify_server(windows.trusted([decode(ROOT).as_slice()])), X509_V_OK);
+    }
 
-        // The next connection tries again.
-        system_trust.update(start, || system_certificates(2));
-        context.trust(&mut system_trust, true);
-        assert_eq!(context.trusted_certificate_count(), 2);
+    #[test]
+    fn digicert_global_root_g2_verifies_its_intermediate_without_windows_roots() {
+        // https://cacerts.digicert.com/DigiCertGlobalG2TLSRSASHA2562020CA1-1.crt
+        const INTERMEDIATE: &str = concat!(
+            "MIIEyDCCA7CgAwIBAgIQDPW9BitWAvR6uFAsI8zwZjANBgkqhkiG9w0BAQsFADBhMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGln",
+            "aUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBHMjAeFw0y",
+            "MTAzMzAwMDAwMDBaFw0zMTAzMjkyMzU5NTlaMFkxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxMzAxBgNVBAMT",
+            "KkRpZ2lDZXJ0IEdsb2JhbCBHMiBUTFMgUlNBIFNIQTI1NiAyMDIwIENBMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEB",
+            "AMz3EGJPprtjb+2QUlbFbSd7ehJWivH0+dbn4Y+9lavyYEEVcNsSAPonCrVXOFt9slGTcZUOakGUWzUb+nv6u8W+JDD+Vu/E832X",
+            "4xT1FE3LpxDyFuqrIvAxIhFhaZAmunjZlx/jfWardUSVc8is/+9dCopZQ+GssjoP80j812s3wWPc3kbW20X+fSP9kOhRBx5Ro1/t",
+            "SUZUfyyIxfQTnJcVPAPooTncaQwywa8WV0yUR0J8osicfebUTVSvQpmowQTCd5zWSOTOEeAqgJnwQ3DPP3Zr0UxJqyRewg2C/Uao",
+            "q2yTzGJSQnWS+Jr6Xl6ysGHlHx+5fwmY6D36g39HaaECAwEAAaOCAYIwggF+MBIGA1UdEwEB/wQIMAYBAf8CAQAwHQYDVR0OBBYE",
+            "FHSFgMBmx9833s+9KTeqAx2+7c0XMB8GA1UdIwQYMBaAFE4iVCAYlebjbuYP+vq5Eu0GF485MA4GA1UdDwEB/wQEAwIBhjAdBgNV",
+            "HSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwdgYIKwYBBQUHAQEEajBoMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdpY2Vy",
+            "dC5jb20wQAYIKwYBBQUHMAKGNGh0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydEdsb2JhbFJvb3RHMi5jcnQwQgYD",
+            "VR0fBDswOTA3oDWgM4YxaHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0R2xvYmFsUm9vdEcyLmNybDA9BgNVHSAENjA0",
+            "MAsGCWCGSAGG/WwCATAHBgVngQwBATAIBgZngQwBAgEwCAYGZ4EMAQICMAgGBmeBDAECAzANBgkqhkiG9w0BAQsFAAOCAQEAkPFw",
+            "yyiXaZd8dP3A+iZ7U6utzWX9upwGnIrXWkOH7U1MVl+twcW1BSAuWdH/SvWgKtiwla3JLko716f2b4gp/DA/JIS7w7d7kwcsr4dr",
+            "djPtAFVSslme5LnQ89/nD/7d+MS5EHKBCQRfz5eeLjJ1js+aWNJXMX43AYGyZm0pGrFmCW3RbpD0ufovARTFXFZkAdl9h6g4U5+L",
+            "XUZtXMYnhIHUfoyMo5tS58aI7Dd8KvvwVVo4chDYABPPTHPbqjc1qCmBaZx2vN4Ye5DUys/vZwP9BFohFrH/6j/f3IL16/RZkiMN",
+            "JCqVJUzKoZHm1Lesh3Sz8W2jmdv51b2EQJ8HmA==",
+        );
+        let certificates = WindowsCertificates::new().trusted(mozilla_roots());
+        assert!(
+            certificates
+                .iter()
+                .any(|root| root.as_ref().subject_common_name() == "DigiCert Global Root G2")
+        );
+        assert_eq!(verify(certificates, INTERMEDIATE, None, VALID_TIME), X509_V_OK);
+    }
 
-        // A failed reread leaves what was read before in place, and the next connection tries again as well.
-        let expiry = start + SystemTrust::LIFETIME;
-        system_trust.update(expiry, Vec::new);
-        let context = Context::new();
-        context.trust(&mut system_trust, true);
-        assert_eq!(context.trusted_certificate_count(), 2);
-        system_trust.update(expiry, || system_certificates(1));
-        let context = Context::new();
-        context.trust(&mut system_trust, true);
-        assert_eq!(context.trusted_certificate_count(), 1);
+    #[test]
+    fn gts_root_r1_verifies_a_chain_that_leads_to_an_untrusted_root() {
+        // http://i.pki.goog/wr2.crt
+        const INTERMEDIATE: &str = concat!(
+            "MIIFCzCCAvOgAwIBAgIQf/AFoHxM3tEArZ1mpRB7mDANBgkqhkiG9w0BAQsFADBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29v",
+            "Z2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwHhcNMjMxMjEzMDkwMDAwWhcNMjkwMjIwMTQwMDAw",
+            "WjA7MQswCQYDVQQGEwJVUzEeMBwGA1UEChMVR29vZ2xlIFRydXN0IFNlcnZpY2VzMQwwCgYDVQQDEwNXUjIwggEiMA0GCSqGSIb3",
+            "DQEBAQUAA4IBDwAwggEKAoIBAQCp/5x/RR5wqFOfytnlDd5GV1d9vI+aWqxG8YSau5HbyfsvAfuSCQAWXqAc+MGr+XgvSszYhaLY",
+            "WTwO0xj7sfUkDSbutltkdnwUxy96zqhMt/TZCPzfhyM1IKjiaeKMTj+xWfpgoh6zySBTGYLKNlNtYE3pAJH8do1cCA8Kwtzxc2vF",
+            "E24KT3rC8gIcLrRjg9ox9i11MLL7q8Ju26nADrn5Z9TDJVd06wW06Y613ijNzHoU5HEDy01hLmFXxRmpC5iEGuh5KdmyjS//V2pm",
+            "4M6rlagplmNwEmceOuHbsCFx13ye/aoXbv4r+zgXFNFmp6+atXDMyGOBOozAKql2N87jAgMBAAGjgf4wgfswDgYDVR0PAQH/BAQD",
+            "AgGGMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjASBgNVHRMBAf8ECDAGAQH/AgEAMB0GA1UdDgQWBBTeGx7teRXUPjck",
+            "wyG77DQ5bUKyMDAfBgNVHSMEGDAWgBTkrysmcRorSCeFL1JmLO/wiRNxPjA0BggrBgEFBQcBAQQoMCYwJAYIKwYBBQUHMAKGGGh0",
+            "dHA6Ly9pLnBraS5nb29nL3IxLmNydDArBgNVHR8EJDAiMCCgHqAchhpodHRwOi8vYy5wa2kuZ29vZy9yL3IxLmNybDATBgNVHSAE",
+            "DDAKMAgGBmeBDAECATANBgkqhkiG9w0BAQsFAAOCAgEARXWL5R87RBOWGqtY8TXJbz3S0DNKhjO6V1FP7sQ02hYSTL8Tnw3UVOlI",
+            "ecAwPJQl8hr0ujKUtjNyC4XuCRElNJThb0Lbgpt7fyqaqf9/qdLeSiDLs/sDA7j4BwXaWZIvGEaYzq9yviQmsR4ATb0IrZNBRAq7",
+            "x9UBhb+TV+PfdBJTDhEl05vc3ssnbrPCuTNiOcLgNeFbpwkuGcuRKnZc8d/KI4RApW//mkHgte8y0YWuryUJ8GLFbsLIbjL9uNri",
+            "zkqRSvOFVU6xddZIMy9vhNkSXJ/UcZhjJY1pXAprffJBvei7j+Qi151lRehMCofa6WBmiA4fx+FOVsV2/7R6V2nyAiIJJkEd2nSi",
+            "5SnzxJrlXdaqev3htytmOPvoKWa676ATL/hzfvDaQBEcXd2Ppvy+275W+DKcH0FBbX62xevGiza3F4ydzxl6NJ8hk8R+dDXSqv1M",
+            "bRT1ybB5W0k8878XSOjvmiYTDIfyc9acxVJrY/cykHipa+te1pOhv7wYPYtZ9orGBV5SGOJm4NrB3K1aJar0RfzxC3ikr7Dyc6Qw",
+            "qDTBU39CluVIQeuQRgwG3MuSxl7zRERDRilGoKb8uY45JzmxWuKxrfwT/478JuHU/oTxUFqOl2stKnn7QGTq8z29W+GgBLCXSBxC",
+            "9epaHM0myFH/FJlniXJfHeytWt0=",
+        );
+        // GTS Root R1, as signed by GlobalSign Root CA
+        const CROSS_SIGNED_ROOT: &str = concat!(
+            "MIIFYjCCBEqgAwIBAgIQd70NbNs2+RrqIQ/E8FjTDTANBgkqhkiG9w0BAQsFADBXMQswCQYDVQQGEwJCRTEZMBcGA1UEChMQR2xv",
+            "YmFsU2lnbiBudi1zYTEQMA4GA1UECxMHUm9vdCBDQTEbMBkGA1UEAxMSR2xvYmFsU2lnbiBSb290IENBMB4XDTIwMDYxOTAwMDA0",
+            "MloXDTI4MDEyODAwMDA0MlowRzELMAkGA1UEBhMCVVMxIjAgBgNVBAoTGUdvb2dsZSBUcnVzdCBTZXJ2aWNlcyBMTEMxFDASBgNV",
+            "BAMTC0dUUyBSb290IFIxMIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAthECix7joXebO9y/lD63ladAPKH9gvl9MgaC",
+            "cfb2jH/76Nu8ai6Xl6OMS/kr9rH5zoQdsfnFl97vufKj6bwSiV6nqlKr+CMny6SxnGPb15l+8Ape62im9MZaRw1NEDPjTrETo8gY",
+            "bEvs/AmQ351kKSUjB6G00j0uYODP0gmHu81I8E3CwnqIiru6z1kZ1q+PsAewnjHxgsHA3y6mbWwZDrXYfiYaRQM9sHmklCitD38m",
+            "5agI/pboPGiUU+6DOogrFZYJsuB6jC511pzrp1Zkj5ZPaK49l8KEj8C8QMALXL32h7M1bKwYUH+E4EzNktMg6TO8UpmvMrUpsyUq",
+            "tEj5cuHKZPfmghCN6J3Cioj6OGaK/GP5Afl4/Xtcd/p2h/rs37EOeZVXtL0m79YB0esWCruOC7XFxYpVq9Os6pFLKcwZpDIlTirx",
+            "ZUTQAs6qzkm06p98g7BAe+dDq6dso499iYH6TKX/1Y7DzkvgtdizjkXPdsDtQCv9Uw+wp9U7DbGKogPeMa3Md+pvez7W35EiEua+",
+            "+tgy/BBjFFFy3l3WFpO9KWgz7zpm7AeKJt8T11dleCfeXkkUAKIAf5qoIbapsZWwpbkNFhHax2xIPEDgfg1azVY80ZcFuctL7TlL",
+            "nMQ/0lUTbiSw1nH69MG6zO0b9f6BQdgAmD06yK56mDcYBZUCAwEAAaOCATgwggE0MA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8E",
+            "BTADAQH/MB0GA1UdDgQWBBTkrysmcRorSCeFL1JmLO/wiRNxPjAfBgNVHSMEGDAWgBRge2YaRQ2XyolQL30EzTSo//z9SzBgBggr",
+            "BgEFBQcBAQRUMFIwJQYIKwYBBQUHMAGGGWh0dHA6Ly9vY3NwLnBraS5nb29nL2dzcjEwKQYIKwYBBQUHMAKGHWh0dHA6Ly9wa2ku",
+            "Z29vZy9nc3IxL2dzcjEuY3J0MDIGA1UdHwQrMCkwJ6AloCOGIWh0dHA6Ly9jcmwucGtpLmdvb2cvZ3NyMS9nc3IxLmNybDA7BgNV",
+            "HSAENDAyMAgGBmeBDAECATAIBgZngQwBAgIwDQYLKwYBBAHWeQIFAwIwDQYLKwYBBAHWeQIFAwMwDQYJKoZIhvcNAQELBQADggEB",
+            "ADSkHrEoo9C0dhemMXoh6dFSPsjbdBZBiLg9NR3t5P+T4Vxfq7vqfM/b5A3Ri1fyJm9bvhdGaJQ3b2t6yMAYN/olUazsaL+yyEn9",
+            "WprKASOshIArAoyZl+tJaox118fessmXn1hIVw41oeQa1v1vg4Fv74zPl6/AhSrw9U5pCZEt4Wi4wStz6dTZ/CLANx8LZh1J7QJV",
+            "j2fhMtfTJr9w4z30Z209fOU0iOMy+qduBmpvvYuR7hZL6Dupszfnw0Skfths18dG9ZKb59UhvmaSGZRVbNQpsg3BZlvid0lIKO2d",
+            "1xozclOzgjXPYovJJIultzkMu34qQb9Sz/yilrbCgj8=",
+        );
+        // http://pki.goog/gsr1/gsr1.crt
+        const UNTRUSTED_ROOT: &str = concat!(
+            "MIIDdTCCAl2gAwIBAgILBAAAAAABFUtaw5QwDQYJKoZIhvcNAQEFBQAwVzELMAkGA1UEBhMCQkUxGTAXBgNVBAoTEEdsb2JhbFNp",
+            "Z24gbnYtc2ExEDAOBgNVBAsTB1Jvb3QgQ0ExGzAZBgNVBAMTEkdsb2JhbFNpZ24gUm9vdCBDQTAeFw05ODA5MDExMjAwMDBaFw0y",
+            "ODAxMjgxMjAwMDBaMFcxCzAJBgNVBAYTAkJFMRkwFwYDVQQKExBHbG9iYWxTaWduIG52LXNhMRAwDgYDVQQLEwdSb290IENBMRsw",
+            "GQYDVQQDExJHbG9iYWxTaWduIFJvb3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDaDuaZjc6j40+Kfvvxi4Ml",
+            "a+pIH/EqsLmVEQS98GPR4mdmzxzdzxtIK+6NiY6arymAZavpxy0Sy6scTHAHoT0KMM0VjU/43dSMUBUc71DuxC73/OlS8pF94G3V",
+            "NTCOXkNz8kHp1Wrjsok6Vjk4bwY8iGlbKk3Fp1S4bInMm/k8yuX9ifUSPJJ4ltbcdG6TRGHRjcdGsnUOhugZitVtbNV4FpWi6cgK",
+            "OOvyJBNPc1STE4U6G7weNLWLBYy5d4ux2x8gkasJU26Qzns3dLlwR5EiUWMWea6xrkEmCMgZK9FGqkjWZCrXgzT/LCrBbBlDSgeF",
+            "59N89iFo7+ryUp9/k5DPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRge2YaRQ2X",
+            "yolQL30EzTSo//z9SzANBgkqhkiG9w0BAQUFAAOCAQEA1nPnfE920I2/7LqivjTFKDK1fPxsnCwrvQmeU79rXqoRSLblCKOzyj1h",
+            "TdNGCbM+w6DjY1Ub8rrvrTnhQ7k4o+YviiY776BQVvnGCv04zcQLcFGUl5gE38NflNUVyRRBnMRddWQVDf9VMOyGj/8N7yy5Y0b2",
+            "qvzfvGn9LhJIZJrglfCm7ymPAbEVtQwdpf5pLGkkeB6zpxxxYu7KyJesF12KwvhHhm4qxFYxldBniYUr+WymXUadDKqC5JlR3XC3",
+            "21Y9YeRq4VzW9v493kHMB65jUr9TU/Qr6cf9tveCX4XSQRjbgbMEHMUfpIBvFSDJ3gyICh3WZlXi/EjJKSZp4A==",
+        );
+        let verify = |certificates| {
+            let untrusted = [CROSS_SIGNED_ROOT, UNTRUSTED_ROOT];
+            verify_chain(certificates, INTERMEDIATE, &untrusted, None, VALID_TIME)
+        };
+        let windows = WindowsCertificates::new();
+        assert_eq!(verify(windows.trusted([])), X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN);
+        assert_eq!(verify(windows.trusted(mozilla_roots())), X509_V_OK);
+    }
+
+    #[test]
+    fn disallowed_bundled_root_is_not_trusted() {
+        let root = decode(ROOT);
+        let mut windows = WindowsCertificates::new();
+        windows.disallowed.insert(root.clone());
+        assert_eq!(
+            verify_server(windows.trusted([root.as_slice()])),
+            X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+        );
+    }
+
+    #[test]
+    fn disallowed_installed_root_is_not_trusted() {
+        let root = decode(ROOT);
+        let mut windows = WindowsCertificates::new();
+        windows.disallowed.insert(root.clone());
+        windows.installed.push((root, true));
+        assert_eq!(
+            verify_server(windows.trusted([])),
+            X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+        );
+    }
+
+    #[test]
+    fn unknown_restrictions_leave_only_windows_trust() {
+        let root = decode(ROOT);
+        let mut windows = WindowsCertificates::new();
+        windows.knows_all_restrictions = false;
+        assert_eq!(
+            verify_server(windows.trusted([root.as_slice()])),
+            X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+        );
+        windows.installed.push((root.clone(), true));
+        let certificates = windows.trusted(mozilla_roots());
+        assert_eq!(certificates.len(), 1);
+        assert_eq!(verify_server(certificates), X509_V_OK);
+
+        windows.disallowed.insert(root);
+        assert!(windows.trusted(mozilla_roots()).is_empty());
+    }
+
+    #[test]
+    fn bundled_root_cannot_override_windows_usage() {
+        let root = decode(ROOT);
+        let mut windows = WindowsCertificates::new();
+        windows.installed.push((root.clone(), false));
+        assert_eq!(
+            verify_server(windows.trusted([root.as_slice()])),
+            X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+        );
+    }
+
+    #[test]
+    fn installed_root_is_trusted_only_once() {
+        let root = decode(ROOT);
+        let mut windows = WindowsCertificates::new();
+        windows.installed.push((root.clone(), true));
+        assert_eq!(verify_server(windows.trusted([])), X509_V_OK);
+        let certificates = windows.trusted([root.as_slice()]);
+        assert_eq!(certificates.len(), 1);
+        assert_eq!(verify_server(certificates), X509_V_OK);
+    }
+
+    #[test]
+    fn excluded_roots_require_windows_trust() {
+        let mut excluded = 0;
+        for root in mozilla_roots() {
+            let certificate = Certificate::from_der(root).unwrap();
+            let name = certificate.as_ref().subject_common_name();
+            if !matches!(
+                name.as_str(),
+                "Izenpe.com" | "Autoridad de Certificacion Firmaprofesional CIF A62634068" | "emSign Root CA - G1"
+            ) && !name.starts_with("NetLock Arany")
+            {
+                continue;
+            }
+            excluded += 1;
+            let mut windows = WindowsCertificates::new();
+            assert!(windows.trusted([root]).is_empty(), "{name}");
+            windows.installed.push((root.to_vec(), true));
+            assert_eq!(windows.trusted([root]).len(), 1);
+        }
+        assert_eq!(excluded, 4);
+    }
+
+    #[test]
+    fn bundled_roots_parse_completely() {
+        let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
+        assert!(!roots.is_empty());
+        for root in roots {
+            assert!(Certificate::from_der(root.as_ref()).is_some());
+        }
+        let trusted = WindowsCertificates::new().trusted(mozilla_roots());
+        assert_eq!(trusted.len(), roots.len() - 4);
+    }
+
+    fn bundled_root() -> Vec<Certificate> {
+        WindowsCertificates::new().trusted([decode(ROOT).as_slice()])
+    }
+
+    #[test]
+    fn bundled_root_does_not_allow_another_host() {
+        assert_eq!(
+            verify(bundled_root(), SERVER, Some(c"wrong.test"), VALID_TIME),
+            X509_V_ERR_HOSTNAME_MISMATCH
+        );
+    }
+
+    #[test]
+    fn bundled_root_does_not_allow_an_expired_certificate() {
+        assert_eq!(
+            verify(bundled_root(), SERVER, Some(c"server.test"), 1_893_456_001),
+            X509_V_ERR_CERT_HAS_EXPIRED
+        );
+    }
+
+    #[test]
+    fn bundled_root_does_not_allow_a_client_certificate() {
+        const X509_V_ERR_INVALID_PURPOSE: c_int = 26;
+        assert_eq!(
+            verify(bundled_root(), CLIENT, Some(c"server.test"), VALID_TIME),
+            X509_V_ERR_INVALID_PURPOSE
+        );
     }
 }

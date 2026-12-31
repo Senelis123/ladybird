@@ -105,11 +105,6 @@ public:
     void compositor_process_reconnected(bool replaced_another_connection);
     void compositor_process_lost();
 
-    void toggle_media_play_state();
-    void toggle_media_mute_state();
-    void toggle_media_loop_state();
-    void toggle_media_controls_state();
-
     void set_geolocation_emulated_position(WebView::GeolocationPositionData const&, Optional<u16> error_code);
     void geolocation_position_response(u64 request_id, WebView::GeolocationPositionData const&, Optional<u16> error_code);
     Optional<URL::URL> generate_text_fragment_url(u64 generation_id);
@@ -502,6 +497,7 @@ private:
     bool m_rendering_opportunity_for_current_update { false };
     bool m_manual_rendering_opportunities { false };
     Optional<Gfx::IntSize> m_last_reported_preferred_size;
+    Optional<Gfx::Color> m_last_reported_background_color;
     bool m_has_reported_first_paint { false };
     bool m_has_reported_first_contentful_paint { false };
     Optional<double> m_granted_rendering_opportunity_time;

@@ -16,6 +16,7 @@
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/NavigatorGamepad.h>
@@ -29,7 +30,6 @@
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLSummaryElement.h>
-#include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -44,8 +44,6 @@
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/EventNames.h>
-#include <LibWeb/UIEvents/InputEvent.h>
-#include <LibWeb/UIEvents/KeyboardEvent.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
@@ -304,7 +302,7 @@ bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint h
         return false;
     web_page_pointers_update_hover(*m_pointers, mouse_context(), {
                                                                      .cause = HoverUpdate::Cause::PointerRests,
-                                                                     .hovered_node = document->hovered_node(),
+                                                                     .hovered_node = document->hovered_node().ptr(),
                                                                      .has_visual_animation_sample_time = sample_time.has_value(),
                                                                      .visual_animation_sample_time_nanoseconds = sample_time.value_or(0),
                                                                  });
@@ -335,7 +333,7 @@ EventHandler::KeyboardScrollSnapshot EventHandler::keyboard_scroll_snapshot() co
 
     // Remember the entire composed path even when scrolling is blocked: removing a listener on it can make the
     // next snapshot eligible. These weak dependencies let mutations elsewhere avoid invalidating keyboard routing.
-    auto event = UIEvents::create_keyboard_event_from_platform_event(UIEvents::EventNames::keydown, UIEvents::Key_Space, 0, ' ', false);
+    auto event = DOM::Event::create(UIEvents::EventNames::keydown, { .composed = true });
     DOM::EventTarget* event_target = focused_area.ptr();
     if (!event_target)
         event_target = document->body() ?: &document->root();
@@ -511,6 +509,8 @@ EventResult EventHandler::handle_pinch_event(CSSPixelPoint point, PinchEvent con
 extern "C" {
 // Defined in Bindings/Rust/src/clipboard/clipboard_actions.rs.
 DOM::RustFFI::EventResult web_clipboard_perform_paste_action(GC::ForeignCell*, DOM::Document*, Vector<Clipboard::SystemClipboardItem>*, FlatPtr text);
+// Defined in Bindings/Rust/src/html/shared_resource_request.rs.
+void web_rust_lend_current_image_resource(HTML::HTMLImageElement&, void* context, void (*steps)(void*, URL::FFI::RustUrl const&, ReadonlyBytes mime_type));
 }
 
 // https://w3c.github.io/clipboard-apis/#paste-action
@@ -773,11 +773,21 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
         if (link_url.has_value())
             link_navigation = HTML::prepare_navigation_from_document(*document, *link_url, link->hyperlink_referrer_policy());
 
-        Optional<String> image_mime_type;
+        struct ImageResource {
+            Optional<URL::URL> url;
+            Optional<String> mime_type;
+        } image_resource;
+        web_rust_lend_current_image_resource(*image_element, &image_resource, [](void* context, URL::FFI::RustUrl const& url, ReadonlyBytes mime_type) {
+            auto& resource = *static_cast<ImageResource*>(context);
+            resource.url = URL::URL {};
+            resource.url->set_from_rust(url);
+            if (!mime_type.is_empty())
+                resource.mime_type = MUST(String::from_utf8(mime_type));
+        });
+        auto& image_mime_type = image_resource.mime_type;
         Optional<BlobURLForContextMenu> blob_url;
-        if (auto request = HTML::image_current_shared_resource_request(*image_element)) {
-            image_mime_type = request->image_mime_type();
-            blob_url.emplace(image_element->document(), request->url());
+        if (image_resource.url.has_value()) {
+            blob_url.emplace(image_element->document(), *image_resource.url);
             if (auto url = blob_url->url(); url.has_value())
                 image_url = url.release_value();
         }
@@ -800,8 +810,7 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
         }
     } else if (is<HTML::HTMLMediaElement>(*context_menu_node)) {
         auto& media_element = as<HTML::HTMLMediaElement>(*context_menu_node);
-        auto* video_element = as_if<HTML::HTMLVideoElement>(*context_menu_node);
-        auto is_video = video_element != nullptr;
+        auto state = web_page_open_media_context_menu(media_element);
 
         // A media element without a source, or one whose source does not resolve against the document's base
         // URL, has no URL to open or copy.
@@ -811,19 +820,17 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
 
         Page::MediaContextMenu menu {
             .media_url = move(media_url),
-            .is_video = is_video,
-            .is_playing = HTML::is_media_potentially_playing(media_element),
-            .is_muted = HTML::is_media_muted(media_element),
-            .has_user_agent_controls = media_element.has_attribute(HTML::AttributeNames::controls),
-            .is_looping = media_element.has_attribute(HTML::AttributeNames::loop),
-            .is_showing_statistics = HTML::is_media_showing_statistics(media_element),
-            .is_fullscreen = is_video && media_element.is_fullscreen_element(),
-            .is_picture_in_picture = media_element.is_picture_in_picture_element(),
-            .can_enter_picture_in_picture = is_video && HTML::can_enter_picture_in_picture(*video_element),
-            .playback_rate = {},
+            .is_video = state.is_video,
+            .is_playing = state.is_playing,
+            .is_muted = state.is_muted,
+            .has_user_agent_controls = state.has_user_agent_controls,
+            .is_looping = state.is_looping,
+            .is_showing_statistics = state.is_showing_statistics,
+            .is_fullscreen = state.is_fullscreen,
+            .is_picture_in_picture = state.is_picture_in_picture,
+            .can_enter_picture_in_picture = state.can_enter_picture_in_picture,
+            .playback_rate = state.ignores_playback_rate ? Optional<double> {} : state.playback_rate,
         };
-        if (HTML::can_change_media_playback_rate(media_element))
-            menu.playback_rate = HTML::media_playback_rate(media_element);
 
         Optional<BlobURLForContextMenu> blob_url;
         if (auto fetched_url = HTML::media_fetched_url(media_element); fetched_url.has_value())
@@ -834,7 +841,7 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
             return HTML::prepare_navigation_from_document(media_element.document(), url.value_or(current_src), ReferrerPolicy::ReferrerPolicy::EmptyString);
         });
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Media, .target = media_element, .position = page_viewport_position, .media = menu });
-        m_navigable->page().did_request_media_context_menu(media_element.unique_id(), local_root_id, m_navigable->id(), page_viewport_position, "", modifiers, menu, move(navigation), { .cors_setting = HTML::media_cors_setting(media_element) }, move(extension_options));
+        m_navigable->page().client().page_did_request_media_context_menu(local_root_id, m_navigable->id(), page_viewport_position, "", modifiers, menu, move(navigation), { .cors_setting = HTML::media_cors_setting(media_element) }, move(extension_options));
     } else {
         ContextMenuText text;
         web_page_pointers_select_text_for_context_menu(pointers(), menu, nullptr, text);

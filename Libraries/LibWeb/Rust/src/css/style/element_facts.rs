@@ -346,7 +346,11 @@ pub(crate) fn record_element_facts(main_thread: &mut MainThread<'_>, element: No
             .borrow_mut()
             .writes()
             .set_element_backing_pseudo_kind(node, associated_pseudo_kind_plus_one);
-        if associated_pseudo_kind_plus_one != 0 {
+        // NB: The elements of a view transition tree keep the name they arrived with.
+        if associated_pseudo_kind_plus_one
+            .checked_sub(1)
+            .is_some_and(|kind| !super::publication::pseudo_kind::is_view_transition(kind))
+        {
             memo.note_backing_element(node);
         }
     }
@@ -367,10 +371,7 @@ pub extern "C" fn style_engine_element_asks_for_image_box(element: EntryNode<'_>
 }
 
 /// The element style adjustment facts of `element` that the box type transformation reads.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_element_box_type_adjustment_facts(element: EntryNode<'_>) -> u32 {
-    let (mut main_thread, element) = element.enter();
-    let read = element.read(&main_thread).as_element().expect("the node is an element");
-    (kind_facts(read).adjustment & BOX_TYPE_ADJUSTMENT_FACTS)
-        | open_box_type_adjustment_facts(&mut main_thread, element)
+pub(super) fn box_type_adjustment_facts(main_thread: &mut MainThread<'_>, element: NodeRef) -> u32 {
+    let read = element.read(main_thread).as_element().expect("the node is an element");
+    (kind_facts(read).adjustment & BOX_TYPE_ADJUSTMENT_FACTS) | open_box_type_adjustment_facts(main_thread, element)
 }

@@ -8,6 +8,8 @@
 //! reads and writes in place.
 
 use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField};
+use crate::dom::queries::hovered_element_of;
+use crate::html::available_images::AvailableImagesField;
 use ak::time::Duration;
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -921,6 +923,8 @@ pub enum DocumentLifecycleFlag {
     CompletelyLoadedIsDeferred = 1 << 3,
     /// https://html.spec.whatwg.org/multipage/semantics.html#will-declaratively-refresh
     WillDeclarativelyRefresh = 1 << 4,
+    /// https://html.spec.whatwg.org/multipage/parsing.html#parser-cannot-change-the-mode-flag
+    ParserCannotChangeTheMode = 1 << 5,
 }
 
 #[repr(u8)]
@@ -942,6 +946,10 @@ pub enum DocumentCell {
     IntersectionObservers,
     ResizeObservers,
     ViewTransitions,
+    CssImageResources,
+    SharedResourceRequests,
+    SvgResourceDocuments,
+    Favicons,
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#document-load-timing-info
@@ -1089,6 +1097,8 @@ pub struct DocumentCore {
     pub(crate) changed_by_content_blocker: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
     target_element: NodeMember,
+    /// The node that the mouse hovers, as the boundary events of the mouse moved to it.
+    hovered_node: NodeMember,
     /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
     pragma_set_default_language: OptionalStringField,
     /// The language the Content-Language header of the response the document was created from gave, which C++ sets as
@@ -1118,6 +1128,13 @@ pub struct DocumentCore {
     resize_observers: ForeignCellMember,
     /// https://drafts.csswg.org/css-view-transitions-1/#additions-to-document
     view_transitions: ForeignCellMember,
+    /// See Bindings/Rust/src/css/image_resources.rs.
+    css_image_resources: ForeignCellMember,
+    /// See Bindings/Rust/src/html/shared_resource_request.rs.
+    shared_resource_requests: ForeignCellMember,
+    /// See Bindings/Rust/src/svg/resource_document.rs.
+    svg_resource_documents: ForeignCellMember,
+    favicons: ForeignCellMember,
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
     browsing_context: BrowsingContextMember,
     deferred_parser_start: ParserStartMember,
@@ -1186,6 +1203,8 @@ pub struct DocumentCore {
     /// The observable array of the adopted style sheets of the document, or none where script did not ask for it, see
     /// Bindings/Rust/src/dom/adopted_style_sheets.rs.
     adopted_style_sheets: WrappableMember,
+    /// https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
+    available_images: AvailableImagesField,
     /// The shadow roots of the document, see document_shadow_roots.rs.
     #[gc(untraced = "the document holds its shadow roots weakly")]
     shadow_roots: ShadowRootLists,
@@ -1234,6 +1253,9 @@ pub struct DocumentCore {
     created_for_a_history_traversal: Cell<bool>,
     window_is_taken_over_after_unload: Cell<bool>,
     needs_to_call_page_did_load: Cell<bool>,
+    /// Whether the event loop has updated the rendering of the document.
+    has_been_rendered: Cell<bool>,
+    video_frame_request_callback_identifier: Cell<u32>,
     /// Whether the document had a body element as the children of its html element last changed.
     had_body_element: Cell<bool>,
     /// The DOCUMENT_STYLE_UPDATE_* flags.
@@ -1265,7 +1287,7 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 792);
+const _: () = assert!(size_of::<DocumentCore>() == 832);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -1324,6 +1346,7 @@ impl DocumentCore {
             observes_removals: Cell::new(false),
             changed_by_content_blocker: Cell::new(false),
             target_element: NodeMember::null(),
+            hovered_node: NodeMember::null(),
             pragma_set_default_language: OptionalStringField::none(),
             http_content_language: OptionalStringField::none(),
             referrer: StringField::from_owned(ak::Utf16String::default()),
@@ -1338,6 +1361,10 @@ impl DocumentCore {
             intersection_observers: ForeignCellMember::null(),
             resize_observers: ForeignCellMember::null(),
             view_transitions: ForeignCellMember::null(),
+            css_image_resources: ForeignCellMember::null(),
+            shared_resource_requests: ForeignCellMember::null(),
+            svg_resource_documents: ForeignCellMember::null(),
+            favicons: ForeignCellMember::null(),
             browsing_context: BrowsingContextMember::null(),
             deferred_parser_start: ParserStartMember(WrappableMember::null()),
             parser_start_hold_cap: TimerMember::null(),
@@ -1369,6 +1396,7 @@ impl DocumentCore {
             has_last_modified: Cell::new(false),
             media_query_lists: WrappableMember::null(),
             adopted_style_sheets: WrappableMember::null(),
+            available_images: AvailableImagesField::null(),
             shadow_roots: ShadowRootLists::default(),
             anchor_names: AnchorNameMapField::empty(),
             subtree_insertion_scope: SubtreeInsertionScopeField::null(),
@@ -1391,6 +1419,8 @@ impl DocumentCore {
             created_for_a_history_traversal: Cell::new(false),
             window_is_taken_over_after_unload: Cell::new(false),
             needs_to_call_page_did_load: Cell::new(false),
+            has_been_rendered: Cell::new(false),
+            video_frame_request_callback_identifier: Cell::new(0),
             had_body_element: Cell::new(false),
             style_update_flags: Cell::new(0),
             invalidated_viewport_axes: Cell::new(0),
@@ -1582,6 +1612,10 @@ impl DocumentCore {
         &self.opened_contents_still_loading
     }
 
+    pub(crate) fn has_been_rendered(&self) -> bool {
+        self.has_been_rendered.get()
+    }
+
     pub(crate) fn needs_to_call_page_did_load(&self) -> &Cell<bool> {
         &self.needs_to_call_page_did_load
     }
@@ -1649,6 +1683,10 @@ impl DocumentCore {
             DocumentCell::IntersectionObservers => self.intersection_observers.get(),
             DocumentCell::ResizeObservers => self.resize_observers.get(),
             DocumentCell::ViewTransitions => self.view_transitions.get(),
+            DocumentCell::CssImageResources => self.css_image_resources.get(),
+            DocumentCell::SharedResourceRequests => self.shared_resource_requests.get(),
+            DocumentCell::SvgResourceDocuments => self.svg_resource_documents.get(),
+            DocumentCell::Favicons => self.favicons.get(),
         }
     }
 
@@ -1664,6 +1702,10 @@ impl DocumentCore {
             DocumentCell::IntersectionObservers => self.intersection_observers.set(cell),
             DocumentCell::ResizeObservers => self.resize_observers.set(cell),
             DocumentCell::ViewTransitions => self.view_transitions.set(cell),
+            DocumentCell::CssImageResources => self.css_image_resources.set(cell),
+            DocumentCell::SharedResourceRequests => self.shared_resource_requests.set(cell),
+            DocumentCell::SvgResourceDocuments => self.svg_resource_documents.set(cell),
+            DocumentCell::Favicons => self.favicons.set(cell),
         }
     }
 
@@ -1695,6 +1737,8 @@ impl DocumentCore {
         self.selector_queries.release();
         // SAFETY: Nothing reads the highlights of a document that is being destroyed.
         unsafe { self.highlights.release() };
+        // SAFETY: As above.
+        unsafe { self.available_images.release() };
         // SAFETY: As above.
         unsafe { self.accessibility.release() };
         // SAFETY: As above.
@@ -1729,6 +1773,10 @@ impl DocumentCore {
     #[inline(always)]
     pub(super) fn highlights(&self) -> &DocumentHighlightsField {
         &self.highlights
+    }
+
+    pub(crate) fn available_images(&self) -> &AvailableImagesField {
+        &self.available_images
     }
 
     pub(crate) fn adopted_style_sheets(&self) -> &WrappableMember {
@@ -2150,6 +2198,13 @@ impl DocumentCore {
         (self.style_flags.get() & flags) == DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN
     }
 
+    /// Whether the document's type is "html".
+    /// https://dom.spec.whatwg.org/#html-document
+    #[inline(always)]
+    pub fn is_html_document(&self) -> bool {
+        self.flags() & DOCUMENT_IS_HTML_DOCUMENT != 0
+    }
+
     /// Whether the document is in quirks mode, see DOCUMENT_STYLE_IN_QUIRKS_MODE.
     #[inline(always)]
     pub fn in_quirks_mode(&self) -> bool {
@@ -2298,6 +2353,19 @@ impl DocumentCore {
             .map(|element| unsafe { NodeRef::from_pointer(element) })
     }
 
+    /// Increments the video frame request callback identifier of the document by one, and answers it.
+    /// https://wicg.github.io/video-rvfc/#video-frame-request-callback-identifier
+    pub(crate) fn next_video_frame_request_callback_identifier(&self) -> u32 {
+        let identifier = self.video_frame_request_callback_identifier.get().wrapping_add(1);
+        self.video_frame_request_callback_identifier.set(identifier);
+        identifier
+    }
+
+    pub(crate) fn set_picture_in_picture_element(&self, element: Option<NodeRef>) {
+        self.picture_in_picture_element
+            .set(element.map(|element| element.pointer()));
+    }
+
     /// The focused area of the document, or none where its viewport is focused.
     #[inline(always)]
     pub(crate) fn focused_area(&self) -> Option<NodeRef> {
@@ -2342,6 +2410,20 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn set_target_element(&self, element: Option<NodeRef>) {
         self.target_element.set(element.map(NodeRef::pointer));
+    }
+
+    pub(crate) fn hovered_node(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps its hovered node alive.
+        unsafe { NodeRef::from_member(&self.hovered_node) }
+    }
+
+    /// The element that the mouse hovers.
+    pub(crate) fn hovered_element(&self) -> Option<NodeRef> {
+        self.hovered_node().and_then(hovered_element_of)
+    }
+
+    pub(crate) fn set_hovered_node(&self, node: Option<NodeRef>) {
+        self.hovered_node.set(node.map(NodeRef::pointer));
     }
 
     pub(crate) fn reset_cursor_blink_cycle(&self) {
