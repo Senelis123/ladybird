@@ -26,7 +26,6 @@
 #include <LibWeb/IndexedDB/IndexedDBClient.h>
 #include <LibWeb/Loader/FileRequest.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Platform/Timer.h>
 #include <LibWeb/StorageAPI/StorageAreaMirrorClient.h>
 #include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/Bindings/NavigationType.h>
@@ -128,7 +127,7 @@ private:
     virtual void connect_to_web_ui(Web::PageId page_id, IPC::ChannelEnd<WebUIServerEndpoint> end) override;
     virtual void connect_to_request_server(IPC::ChannelEnd<RequestClientEndpoint> end, int client_id, Optional<Utf16String> top_level_site) override;
     virtual void connect_to_test_endpoint(IPC::ChannelEnd<WebContentTestServerEndpoint> end) override;
-    virtual void connect_to_compositor_process(IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id) override;
+    virtual void connect_to_compositor_process(i32 connection_id, IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id) override;
     virtual void set_site_compatibility_data(JsonValue data) override;
     virtual void set_permission_snapshot(Web::Permissions::PermissionSnapshot snapshot) override;
     virtual void compositor_process_reconnected() override;
@@ -180,7 +179,7 @@ private:
     virtual void unfullscreen_navigable_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void container_unfullscreen_complete(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void run_traversable_close_unload_task(Web::PageId page_id) override;
-    virtual void update_nonchanging_navigable_history_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, u64 script_history_length, u64 script_history_index, IPC::Reply<> reply) override;
+    virtual void update_nonchanging_navigable_history_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, u64 script_history_length, u64 script_history_index, Optional<Web::HTML::SessionHistoryEntryIdentity> oldest_entry, IPC::Reply<> reply) override;
     virtual void complete_history_operation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HistoryOperationOutcome outcome, Optional<i32> target_entry_step, u64 session_history_entry_count) override;
     virtual void set_viewport(Web::PageId page_id, Web::DevicePixelSize, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen) override;
     virtual void set_viewport_is_fullscreen(Web::PageId page_id, Web::ViewportIsFullscreen is_fullscreen) override;
@@ -193,6 +192,7 @@ private:
     virtual void update_hover_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers) override;
     virtual void drag_event(Web::PageId page_id, Web::DragEvent, u64 after_keyboard_dispatch_id) override;
     virtual void pinch_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::PinchEvent, u64 after_keyboard_dispatch_id) override;
+    virtual void set_page_options(Web::PageId, WebView::PageOptions) override;
     virtual void debug_request(Web::PageId page_id, ByteString, ByteString) override;
     virtual void get_source(Web::PageId page_id) override;
     virtual void inspect_dom_tree(Web::PageId page_id, IPC::Reply<String> reply) override;
@@ -346,11 +346,11 @@ private:
     virtual void get_selected_text(Web::PageId page_id, IPC::Reply<ByteString> reply) override;
     virtual void generate_text_fragment_url(Web::PageId page_id, u64 generation_id, IPC::Reply<Optional<URL::URL>> reply) override;
     virtual void get_dictionary_lookup(Web::PageId page_id, Optional<Web::DevicePixelPoint> position, IPC::Reply<Optional<WebView::DictionaryLookup>> reply) override;
-    virtual void copy_selection(Web::PageId page_id) override;
-    virtual void cut_selection(Web::PageId page_id) override;
-    virtual void select_all(Web::PageId page_id) override;
-    virtual void undo(Web::PageId page_id) override;
-    virtual void redo(Web::PageId page_id) override;
+    virtual void copy_selection(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) override;
+    virtual void cut_selection(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) override;
+    virtual void select_all(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) override;
+    virtual void undo(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) override;
+    virtual void redo(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) override;
 
     virtual void find_in_page(Web::PageId page_id, Utf16String query, CaseSensitivity) override;
     virtual void find_in_page_next_match(Web::PageId page_id) override;
@@ -358,7 +358,7 @@ private:
     virtual void find_in_page_end(Web::PageId page_id) override;
 
     virtual void paste(Web::PageId page_id, Utf16String text) override;
-    virtual void paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) override;
+    virtual void paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data, Optional<Web::HTML::CrossProcessId> only_document) override;
     virtual void set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) override;
     virtual void commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
     virtual void unmark_text_from_input_method(Web::PageId page_id) override;
@@ -377,6 +377,7 @@ private:
     virtual void set_document_cookie_version_index(Web::PageId page_id, i64 document_id, Core::SharedVersionIndex document_index) override;
     virtual void cookies_changed(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<HTTP::Cookie::Cookie>) override;
     virtual void broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) override;
+    virtual void web_lock_notice(Web::WebLocks::LockNotice notice) override;
     virtual void service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source) override;
     virtual void service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker) override;
     virtual void service_worker_update_found(u64 registration_id) override;
@@ -390,10 +391,8 @@ private:
     virtual void did_worker_agent_close(Web::HTML::WorkerAgentOwnerToken owner_token) override;
     virtual void did_worker_agent_die(Web::HTML::WorkerAgentOwnerToken owner_token) override;
 
-    virtual void request_close(Web::PageId page_id) override;
-    virtual void request_close_without_prompting(Web::PageId page_id) override;
+    virtual void traversable_close_requested(Web::PageId page_id) override;
     virtual void traversable_close_canceled(Web::PageId page_id) override;
-    virtual void force_close(Web::PageId page_id) override;
 
     virtual void exit_fullscreen(Web::PageId page_id) override;
 
@@ -406,7 +405,7 @@ private:
 
     RefPtr<TestConnection> m_test_connection;
     RefPtr<Web::Compositor::CompositorConnection> m_compositor_connection;
-    bool m_compositor_connection_replaced_another { false };
+    i32 m_compositor_connection_id { 0 };
     bool m_gave_up_waiting_for_first_compositor_connection { false };
     NonnullOwnPtr<PageHost> m_page_host;
     OwnPtr<DevToolsDebugger> m_devtools_debugger;

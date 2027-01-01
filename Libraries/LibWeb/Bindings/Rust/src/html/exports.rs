@@ -12,6 +12,7 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libweb_rust::dom::bindings::ScriptHook;
 
 use ak::Utf16String;
 use libgfx_rust::image_frame::ImageFrameHandle;
@@ -24,6 +25,7 @@ use super::image_bitmap::ImageBitmap;
 use super::message_port::MessagePort;
 use super::navigable;
 use super::navigable_scrolling;
+use super::rendering_update;
 use super::storage::Storage;
 use super::storage_event::{StorageEvent, StorageEventInit};
 use super::window::{PostedMessage, queue_posted_message};
@@ -94,17 +96,6 @@ pub extern "C" fn web_image_bitmap_is_detached(image_bitmap: &InterfaceCell) -> 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_image_bitmap_close(image_bitmap: &InterfaceCell) {
     image_bitmap.object::<ImageBitmap>().close_bitmap();
-}
-
-/// https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-origin-clean
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_bitmap_origin_clean(image_bitmap: &InterfaceCell) -> bool {
-    image_bitmap.object::<ImageBitmap>().origin_clean()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_bitmap_set_origin_clean(image_bitmap: &InterfaceCell, origin_clean: bool) {
-    image_bitmap.object::<ImageBitmap>().set_origin_clean(origin_clean);
 }
 
 /// The Gfx::DecodedImageFrame of the bitmap data of the ImageBitmap, or null if it has none. The frame is valid until
@@ -229,6 +220,7 @@ pub extern "C" fn web_rust_create_agent_vm() {
         animations: crate::animations::animation::HOOKS,
         clipboard: clipboard_actions::HOOKS,
         close_watchers: close_watcher::HOOKS,
+        create_range: crate::dom::range::create_range,
         custom_elements: custom_element_registry::HOOKS,
         discard_speculative_preloads: preload_entry::discard_speculative_preloads,
         document_lifecycle: document_lifecycle::HOOKS,
@@ -241,6 +233,7 @@ pub extern "C" fn web_rust_create_agent_vm() {
         highlight_registries: highlight_registry::HOOKS,
         images: html_image_element::HOOKS,
         intersection_observers: crate::intersection_observer::observers_of_documents::HOOKS,
+        make_attribute_map: crate::dom::named_node_map::make_attribute_map,
         media_elements: html_media_element::HOOKS,
         microtasks: microtask_queue::HOOKS,
         mutation_observers: mutation_observer::HOOKS,
@@ -249,7 +242,8 @@ pub extern "C" fn web_rust_create_agent_vm() {
         page: page::HOOKS,
         pointers: pointers::key_input::HOOKS,
         promises: webidl::promise::HOOKS,
-        run_linked_resource_steps: html_link_element::run_linked_resource_steps,
+        run_linked_resource_steps: ScriptHook::new(html_link_element::run_linked_resource_steps),
+        rendering_update: rendering_update::HOOKS,
         resource_documents: resource_document::HOOKS,
         scripts: html_script_element::HOOKS,
         scrolling: navigable_scrolling::HOOKS,
@@ -302,6 +296,7 @@ pub extern "C" fn web_rust_shut_down_agent() {
     crate::html::broadcast_channel::forget_broadcast_channels_of_agent();
     crate::html::event_source::forget_event_sources_of_agent();
     crate::html::window::forget_windows_of_agent();
+    crate::canvas_2d::context_loss::forget_contexts_of_agent();
     crate::web_gl::context_loss::forget_contexts_of_agent();
     crate::web_sockets::web_socket::forget_web_sockets_of_agent();
     crate::service_worker::shut_down_service_workers_of_agent();

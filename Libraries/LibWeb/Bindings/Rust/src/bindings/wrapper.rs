@@ -45,6 +45,7 @@ use libjs_rust::api::{
 };
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::bindings::OnMainThreadByContract;
+use libweb_rust::dom::bindings::ScriptHook;
 use libweb_rust::dom::event_target::{EVENT_TARGET_IS_RUST_EVENT_TARGET, RustEventTargetCore};
 use libweb_rust::dom::node::NodeCell;
 #[cfg(not(web_idl_bindings))]
@@ -190,7 +191,7 @@ pub(crate) const HOOKS: NodeObjectHooks = NodeObjectHooks {
     create_css_style_properties,
     css_style_properties_declarations,
     with_css_style_properties_block,
-    set_css_style_property,
+    set_css_style_property: ScriptHook::new(set_css_style_property),
     css_style_properties_is_updating,
     create_style_property_map,
     create_text_track: create_text_track_of_element,
@@ -374,7 +375,7 @@ pub(crate) fn preserve_wrapper(vm: &Vm, wrapper: Gc<Object>) {
             "a wrapper in the main world is the wrapper of its wrappable there"
         );
         // SAFETY: As above, and a wrappable that no object of an interface implemented in Rust owns is a
-        //         Bindings::GCAllocatedWrappable.
+        //         Bindings::Wrappable.
         unsafe { dom_bindings::preserve_wrappable_main_world_wrapper(wrappable) };
         return;
     }

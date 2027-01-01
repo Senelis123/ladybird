@@ -381,6 +381,7 @@ Application::~Application()
 {
     close_all_extension_popups();
     close_all_extension_sidebars();
+    m_views_being_unloaded.clear();
 
     // No event loop runs the handlers during teardown, so a signal from here on takes its default action again.
     for (auto handler : m_session_signal_handlers)
@@ -2183,18 +2184,6 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
         client->set_initial_top_level_history_entry({}, move(initial_history_entry), initial_document_id, move(initial_environment_id));
 
     TRY(client->request_server_site_bindings().connect(session));
-    client->async_set_site_compatibility_data(m_site_compatibility_data);
-    // A process learns a site's permissions only when it shows that site and asks; at launch, just the defaults.
-    client->async_set_permission_snapshot(client->session().permission_manager->snapshot_for({}));
-
-    // NB: A WebDriver BiDi session gives its state to every process hosting web content when it changes.
-    if (auto* webdriver_bidi = WebDriverBiDi::the(); webdriver_bidi && webdriver_bidi->session_state().is_active)
-        webdriver_bidi->push_session_state_for_client(*client);
-
-    if (m_content_blocker_list_buffer.has_value())
-        send_content_blockers(*client);
-    if (auto observed_urls = ExtensionWebRequests::urls_that_extensions_observe(client->is_private()); !observed_urls.is_empty())
-        client->async_set_urls_that_extensions_observe(Vector<String> { observed_urls });
 
     m_web_content_clients.set(client);
     return client;
@@ -2528,7 +2517,7 @@ ErrorOr<void> Application::connect_web_content_to_compositor(WebContentClient& w
         if (screenshot.client.ptr() == &web_content_client)
             ask_compositor_for_screenshot(request_id, web_content_connection_id);
     }
-    web_content_client.async_connect_to_compositor_process(channel.second, render_clock_channel.second, web_content_client.last_keyboard_dispatch_id());
+    web_content_client.async_connect_to_compositor_process(web_content_connection_id, channel.second, render_clock_channel.second, web_content_client.last_keyboard_dispatch_id());
     return {};
 }
 
@@ -3716,6 +3705,15 @@ void Application::send_motion_preference_to_compositor()
     m_compositor_presentation_client->async_set_reduces_motion(reduces_motion);
 }
 
+void Application::discard_input_events_routed_through_lost_compositor(WebContentClient& client)
+{
+    client.for_each_page([](WebContentPage& page) {
+        if (page.displays_tab())
+            page.view().discard_input_events_routed_through_lost_compositor({});
+        return IterationDecision::Continue;
+    });
+}
+
 void Application::handle_compositor_process_death()
 {
     m_compositor_client = nullptr;
@@ -3724,12 +3722,8 @@ void Application::handle_compositor_process_death()
     m_compositor_presentation_client = nullptr;
 
     // Nothing will forward or hand back the input events the dead compositor still held.
-    WebContentClient::for_each_client([](WebContentClient& client) {
-        client.for_each_page([](WebContentPage& page) {
-            if (page.displays_tab())
-                page.view().discard_input_events_routed_through_lost_compositor({});
-            return IterationDecision::Continue;
-        });
+    WebContentClient::for_each_client([this](WebContentClient& client) {
+        discard_input_events_routed_through_lost_compositor(client);
         return IterationDecision::Continue;
     });
 
@@ -3838,11 +3832,53 @@ void Application::bring_up_compositor_process()
 
     Vector<NonnullRefPtr<WebContentClient>> clients;
     WebContentClient::for_each_client([&](WebContentClient& client) {
+        client.compositor_connection_losses({}).forget();
         if (client.is_open())
             clients.append(NonnullRefPtr { client });
         return IterationDecision::Continue;
     });
+    if (!reconnect_to_compositor(move(clients)))
+        return;
 
+    auto workers = move(m_workers_awaiting_compositor);
+    for (auto& [weak_worker, client, reply] : workers) {
+        if (auto worker = weak_worker.strong_ref(); worker && worker->is_open())
+            connect_worker_to_compositor(*worker, move(client), move(reply));
+    }
+    WorkerAgentManager::the().notify_compositor_process_reconnected(m_compositor_generation);
+}
+
+void Application::reconnect_after_compositor_connection_loss(WebContentClient& client)
+{
+    // NB: A Compositor that is gone itself is replaced, which reconnects every process.
+    if (m_compositor_recovery_state != CompositorRecoveryState::Idle || !can_send_compositor_process_ipc(m_compositor_client))
+        return;
+
+    if (!client.compositor_connection_losses({}).may_reconnect_after_another()) {
+        warnln("WebContent process {} keeps losing its connection to the Compositor", client.pid());
+        end_process_that_cannot_show_anything(client);
+        return;
+    }
+
+    dbgln("WebContent process {} lost its connection to the Compositor, connecting it again", client.pid());
+    // NB: The Compositor may have yet to hear of the loss, and lets go of the contexts that are made anew here first.
+    m_compositor_client->async_disconnect_web_content(*client.compositor_connection_id({}));
+    Vector<NonnullRefPtr<WebContentClient>> clients;
+    clients.append(NonnullRefPtr { client });
+    (void)reconnect_to_compositor(clients);
+    // NB: The Compositor has created the new contexts by now, so the input that was held back can't reach the old ones.
+    discard_input_events_routed_through_lost_compositor(client);
+}
+
+void Application::end_process_that_cannot_show_anything(WebContentClient& client)
+{
+    (void)process_manager().terminate_child(client.child_id(), Core::Process::TerminationMode::Forceful);
+    client.shutdown();
+}
+
+// Answers whether the Compositor was there to the end.
+bool Application::reconnect_to_compositor(Vector<NonnullRefPtr<WebContentClient>> clients)
+{
     Vector<NonnullRefPtr<WebContentClient>> unreachable_clients;
     for (auto& client : clients) {
         if (auto result = client->reconnect_to_compositor_process({}); result.is_error()) {
@@ -3860,29 +3896,22 @@ void Application::bring_up_compositor_process()
             unreachable_clients.append(client);
         }
     }
-    m_compositor_context_nesting.compositor_did_restart();
+    m_compositor_context_nesting.nest_contexts_made_anew();
     // A Compositor that died while the pages reconnected has its own recovery queued, which reconnects them again.
     if (!can_send_compositor_process_ipc(m_compositor_client))
-        return;
+        return false;
 
     // A page process that can't reach the Compositor can't show anything, so it's ended, and its tabs show the crashed
     // page, from which a reload starts a process that connects afresh.
     for (auto& client : unreachable_clients) {
         clients.remove_first_matching([&](auto& other) { return other.ptr() == client.ptr(); });
-        (void)process_manager().terminate_child(client->child_id(), Core::Process::TerminationMode::Forceful);
-        client->shutdown();
+        end_process_that_cannot_show_anything(client);
     }
     for (auto& client : clients)
         client->replay_compositor_view_state_after_reconnect({});
     for (auto& client : clients)
         client->notify_compositor_process_reconnected({});
-
-    auto workers = move(m_workers_awaiting_compositor);
-    for (auto& [weak_worker, client, reply] : workers) {
-        if (auto worker = weak_worker.strong_ref(); worker && worker->is_open())
-            connect_worker_to_compositor(*worker, move(client), move(reply));
-    }
-    WorkerAgentManager::the().notify_compositor_process_reconnected(m_compositor_generation);
+    return true;
 }
 
 static Function<void()> post_report_through_request_server(URL::URL url, Vector<HTTP::Header> headers, ByteString body, Function<void(ReportSubmission::PostResponse)> on_response)
@@ -4550,6 +4579,14 @@ NonnullRefPtr<Core::Promise<Application::BrowsingDataSizes>> Application::estima
     return promise;
 }
 
+static void clear_http_memory_caches()
+{
+    WebContentClient::for_each_client([](WebContentClient& client) {
+        client.async_clear_http_memory_cache(false, [](IPC::ReplyOr<void>) { });
+        return IterationDecision::Continue;
+    });
+}
+
 NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsingDataOptions const& options)
 {
     RefPtr<Core::Promise<Empty>> cache_clear;
@@ -4685,35 +4722,26 @@ void Application::set_user_agent_string(String user_agent)
 {
     m_user_agent_string = move(user_agent);
     update_ui_process_loader_config();
-
-    // Workers take no debug requests; the worker process manager hands the new value to every live worker.
     WorkerAgentManager::the().update_user_agent(m_user_agent_string);
-
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.debug_request("spoof-user-agent"sv, m_user_agent_string.to_byte_string());
-        view.debug_request("clear-cache"sv); // Clear the cache to ensure requests are re-done with the new value.
-        return IterationDecision::Continue;
-    });
+    update_page_options();
+    clear_http_memory_caches();
 }
 
 void Application::set_navigator_compatibility_mode(Web::NavigatorCompatibilityMode mode)
 {
     m_navigator_compatibility_mode = mode;
-
-    // Workers take no debug requests; the worker process manager hands the new value to every live worker.
     WorkerAgentManager::the().update_navigator_compatibility_mode(m_navigator_compatibility_mode);
-
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.debug_request("navigator-compatibility-mode"sv, navigator_compatibility_mode_to_string(m_navigator_compatibility_mode));
-        view.debug_request("clear-cache"sv); // Clear the cache to ensure requests are re-done with the new value.
-        return IterationDecision::Continue;
-    });
+    update_page_options();
+    clear_http_memory_caches();
 }
 
-static void send_debug_switch_to_every_view(StringView request, bool on)
+void Application::update_page_options()
 {
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.debug_request(request, on ? "on"sv : "off"sv);
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        client.for_each_page([&](WebContentPage& page) {
+            send_page_options(page);
+            return IterationDecision::Continue;
+        });
         return IterationDecision::Continue;
     });
 }
@@ -4721,25 +4749,25 @@ static void send_debug_switch_to_every_view(StringView request, bool on)
 void Application::set_scripting_enabled(bool enabled)
 {
     m_scripting_enabled = enabled;
-    send_debug_switch_to_every_view("scripting"sv, enabled);
+    update_page_options();
 }
 
 void Application::set_blocks_pop_ups(bool blocks)
 {
     m_blocks_pop_ups = blocks;
-    send_debug_switch_to_every_view("block-pop-ups"sv, blocks);
+    update_page_options();
 }
 
 void Application::set_shows_line_box_borders(bool shows)
 {
     m_shows_line_box_borders = shows;
-    send_debug_switch_to_every_view("set-line-box-borders"sv, shows);
+    update_page_options();
 }
 
 void Application::set_shows_caret_hit_test_debug_overlay(bool shows)
 {
     m_shows_caret_hit_test_debug_overlay = shows;
-    send_debug_switch_to_every_view("set-caret-hit-test-debug-overlay"sv, shows);
+    update_page_options();
 }
 
 void Application::set_shows_compositor_layers(bool shows)
@@ -4760,13 +4788,24 @@ void Application::dump_cookies() const
 void Application::apply_view_options(Badge<ViewImplementation>, WebContentPage& page)
 {
     apply_content_blocking_policy(page);
+    send_page_options(page);
+}
 
-    page.async_debug_request("set-line-box-borders"sv, m_shows_line_box_borders ? "on"sv : "off"sv);
-    page.async_debug_request("set-caret-hit-test-debug-overlay"sv, m_shows_caret_hit_test_debug_overlay ? "on"sv : "off"sv);
-    page.async_debug_request("scripting"sv, m_scripting_enabled ? "on"sv : "off"sv);
-    page.async_debug_request("block-pop-ups"sv, m_blocks_pop_ups ? "on"sv : "off"sv);
-    page.async_debug_request("spoof-user-agent"sv, m_user_agent_string);
-    page.async_debug_request("navigator-compatibility-mode"sv, navigator_compatibility_mode_to_string(m_navigator_compatibility_mode));
+PageOptions Application::page_options() const
+{
+    return {
+        .user_agent = m_user_agent_string,
+        .navigator_compatibility_mode = m_navigator_compatibility_mode,
+        .scripting_enabled = m_scripting_enabled,
+        .blocks_pop_ups = m_blocks_pop_ups,
+        .shows_line_box_borders = m_shows_line_box_borders,
+        .shows_caret_hit_test_debug_overlay = m_shows_caret_hit_test_debug_overlay,
+    };
+}
+
+void Application::send_page_options(WebContentPage& page)
+{
+    page.async_set_page_options(page_options());
 }
 
 bool Application::sites_can_ask_for_location() const

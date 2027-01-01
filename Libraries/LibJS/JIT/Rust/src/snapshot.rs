@@ -144,6 +144,8 @@ pub struct ExecutableSnapshot {
     /// Whether the snapshotted function has a legacy `arguments` property.
     /// Other closures of its executable need not have the same eligibility.
     pub supports_legacy_arguments: bool,
+    /// The shape of an empty object with a null prototype in this realm.
+    pub null_prototype_shape: Option<CellId>,
     /// The shape `NewObject` gives an object without a cached shape: an
     /// empty shape with `%Object.prototype%` of the executable's realm.
     pub new_object_shape: Option<ShapeSnapshot>,
@@ -158,10 +160,16 @@ pub struct ExecutableSnapshot {
     /// and `GetByValue` look up the properties of booleans, which have no own properties,
     /// if the realm created it. Booleans take the slow path otherwise.
     pub boolean_prototype: Option<CellId>,
+    /// The other prototypes ToObject gives primitives, if created yet in the executable's realm.
+    pub symbol_prototype: Option<CellId>,
+    pub bigint_prototype: Option<CellId>,
     /// The shapes object literals reached before (`NewObject` with a cache
     /// index creates its object with that shape if there is one), indexed
     /// like `Executable::object_shape_caches`.
     pub object_shape_caches: List<Option<ShapeSnapshot>>,
+    /// The literal shapes and transitions a defineProperty call can use.
+    pub descriptor_literals: List<DescriptorLiteralSnapshot>,
+    pub literal_properties: List<LiteralPropertySnapshot>,
     /// For the compiled function only: the closures its `NewFunction`
     /// instructions create, indexed by `shared_function_data_index`, if JIT
     /// code can create them by copying (see `FunctionAllocationInfo`).
@@ -360,6 +368,28 @@ pub struct ClosureTemplateSnapshot {
     pub inline_executable: Option<u32>,
 }
 
+/// A plain data descriptor with no inherited descriptor fields. The
+/// prototype chain watchpoint guards the absence of the missing fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorLiteralSnapshot {
+    pub shape: CellId,
+    pub prototype_chain: CellId,
+    pub value: Option<u32>,
+    /// The slots of writable, enumerable and configurable, in that order.
+    pub flags: [Option<u32>; 3],
+}
+
+/// A named data property defineProperty can add or update on a literal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiteralPropertySnapshot {
+    pub key: u64,
+    pub target: CellId,
+    pub offset: u32,
+    /// For an addition, the cached transition and the values of writable,
+    /// enumerable and configurable. An existing property has all three set.
+    pub addition: Option<(CellId, [bool; 3])>,
+}
+
 /// A shape objects can be created with. Code that does so embeds it and must
 /// list it in `CompiledCode::embedded_cells`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -528,6 +558,8 @@ pub struct CallFeedbackSnapshot {
     /// How `target` forwarded the calls of this site, if it always forwarded
     /// them the same way to the same function.
     pub forwarded: OptionalRow<ForwardedCallSnapshot>,
+    /// The shape determined by the argument of a builtin that only saw one shape.
+    pub argument_shape: OptionalRow<ArgumentShapeSnapshot>,
     /// Which intrinsic `target` is, if it is one the compiler knows.
     pub target_intrinsic: Option<Intrinsic>,
     /// The callee a site that saw several callees called last, as far as
@@ -538,6 +570,44 @@ pub struct CallFeedbackSnapshot {
     pub target_builtin: Option<Builtin>,
     /// `target`, if JIT code can inline its constructs.
     pub construct: Option<ConstructTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgumentShapeSnapshot {
+    OwnKeys(OwnKeysSnapshot),
+    /// A constant string key tested by a call. A missing property
+    /// has no enumerable bit.
+    OwnProperty {
+        shape: CellId,
+        key: u64,
+        enumerable: Option<bool>,
+    },
+    /// The prototype has already been used with Object.create, so the
+    /// transition to this empty shape needs no further bookkeeping.
+    Create {
+        prototype: Option<CellId>,
+        shape: CellId,
+    },
+}
+
+/// The named properties a builtin enumerates on an object of this non-dictionary shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnKeysSnapshot {
+    pub shape: CellId,
+    pub count: i32,
+    /// A shared ValueStorage containing the keys in enumeration order.
+    pub storage: Option<CellId>,
+    /// Individual strings and symbols for key lists or the keys of entry pairs.
+    pub keys: List<u64>,
+    /// Slots whose current values have to be read, in enumeration order.
+    pub values: List<OwnValueSlot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnValueSlot {
+    pub offset: u32,
+    /// The shape makes the property writable, so it cannot be an accessor.
+    pub holds_data: bool,
 }
 
 /// A constructor whose construct JIT code can inline: a base constructor
@@ -814,8 +884,8 @@ pub struct PropertyCacheSnapshot {
     pub megamorphic_for_primitives: bool,
     /// The non-empty entries.
     pub entries: List<PropertyCacheEntrySnapshot>,
-    /// The method the cache only ever found for strings or for numbers, if it did (see `PrimitiveMethodSnapshot`).
-    pub primitive_method: Option<PrimitiveMethodSnapshot>,
+    /// The result of a watched lookup for one kind of primitive, if known.
+    pub primitive_property: Option<PrimitivePropertySnapshot>,
     /// How the only proxies the cache saw get the property, if it saw nothing else.
     pub proxy_get: OptionalRow<ProxyGetSnapshot>,
 }
@@ -839,25 +909,27 @@ pub struct ProxyGetSnapshot {
     pub key_cell: CellId,
 }
 
-/// The primitives whose methods compiled code takes as constants.
+/// The primitives for which compiled code can know the result of a named property lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimitiveReceiver {
     String,
     Number,
+    Boolean,
+    Symbol,
+    BigInt,
 }
 
-/// The object (such as a method) that the prototype of the primitives of `receiver` (`%String.prototype%` or
-/// `%Number.prototype%`) holds in the property a cache only ever looked up for such primitives, which have no own
-/// properties that `GetById` names.
+/// A constant result of GetById on a primitive, usually a method on its prototype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrimitiveMethodSnapshot {
+pub struct PrimitivePropertySnapshot {
     pub receiver: PrimitiveReceiver,
-    pub method: CellId,
-    /// Which intrinsic `method` is, if it is one the compiler knows.
+    pub result: CellId,
+    /// Which intrinsic `result` is, if it is one the compiler knows.
     pub intrinsic: Option<Intrinsic>,
-    /// The `WatchpointSet` cell that stays valid while the prototype keeps `method` in the property and its shape
-    /// (see `Shape::watch_slot_for_replacements()` in the runtime).
+    /// The watchpoint set of the slot holding the property.
     pub watchpoint: CellId,
+    /// For an inherited getter, the validity of the chain starting with the primitive's prototype.
+    pub prototype_chain: Option<CellId>,
 }
 
 /// `PropertyLookupCache::Entry::Type`.
@@ -1122,32 +1194,44 @@ intrinsics! {
     /// `Object.is`.
     ObjectIs: helper(Value; [Value, Value] => Bool);
     /// `Object.keys`.
-    ObjectKeys: helper(Value; [Value] => Value, reads(SHAPES | ELEMENTS_AND_COUNTS));
+    ObjectKeys: helper(Value; [Value] => Value, reads(SHAPES | ELEMENTS_AND_COUNTS | TYPED_ARRAY_STORAGE));
     /// `Object.keys` when only the length of the result is needed.
-    ObjectKeysLength: helper(Value; [Value] => Int32, reads(SHAPES | ELEMENTS_AND_COUNTS));
+    ObjectKeysLength: helper(Value; [Value] => Int32, reads(SHAPES | ELEMENTS_AND_COUNTS | TYPED_ARRAY_STORAGE));
+    ObjectGetOwnPropertyNamesLength: like(ObjectKeysLength);
+    ObjectGetOwnPropertySymbolsLength: like(ObjectKeysLength);
+    ReflectOwnKeysLength: like(ObjectKeysLength);
+    // NB: Skipping the property reads of values and entries requires checking the slots for accessors.
+    ObjectValuesLength: helper(Value; [Value] => Int32, reads(NAMED | ELEMENTS_AND_COUNTS | TYPED_ARRAY_STORAGE));
     /// `Object.values`.
-    // NB: The helpers decline for values that are no objects, which
-    //     the builtins convert, and for objects whose shapes and
-    //     storage do not hold all their own properties as data
-    //     properties, whose values the builtins may read through
-    //     getters and proxy traps.
-    ObjectValues: helper(Value; [Value] => Value, reads(NAMED | ELEMENTS_AND_COUNTS));
+    // NB: The helpers decline where ToObject throws or reading the
+    //     properties could run code, such as getters or proxy traps.
+    ObjectValues: helper(Value; [Value] => Value, reads(NAMED | ELEMENTS_AND_COUNTS | TYPED_ARRAY_STORAGE | BUFFER_BYTES));
     /// `Object.entries`.
     ObjectEntries: like(ObjectValues);
-    /// `Object.getPrototypeOf` and `Reflect.getPrototypeOf`, which agree
-    /// for objects.
-    // NB: The helper declines for values that are no objects, for
-    //     which one builtin throws and the other converts them, and
-    //     for objects without the ordinary [[GetPrototypeOf]], whose
-    //     builtins run other code.
+    /// `Object.fromEntries`. Making the result can create transitions and
+    /// consuming a Map or Set iterator can leave it done.
+    ObjectFromEntries: helper(
+        Value; [Value] => Value,
+        reads(NAMED | ELEMENTS_AND_COUNTS | COLLECTIONS | ITERATORS),
+        writes(SHAPES | ITERATORS), facts(declines_for_whole_kinds)
+    );
+    /// `Object.getPrototypeOf`. Code can return the wrapper prototype for primitives.
     GetPrototypeOf: helper(Value; [Value] => Lookup, reads(SHAPES));
+    /// `Reflect.getPrototypeOf` throws for primitives.
+    ReflectGetPrototypeOf: like(GetPrototypeOf);
     /// `Object.create`.
     // NB: The first object that inherits from an object makes the
     //     shape of that object a prototype shape, and the transition
     //     to the shape of objects with that prototype leaves the
     //     realm's empty object shape unstable.
+    //     An optional descriptor map contributes named and indexed reads.
     ObjectCreate: helper(
-        Value; [Value, OptionalValue] => Value, reads(SHAPES), writes(SHAPES), facts(extra_arguments_are_observable)
+        Value; [Value, OptionalValue] => Value, reads(NAMED | ELEMENTS_AND_COUNTS), writes(SHAPES), facts(declines_for_whole_kinds)
+    );
+    /// `Object.defineProperties`. The helper only adds properties to empty ordinary objects.
+    ObjectDefineProperties: helper(
+        Value; [Value, Value] => Value, reads(NAMED | ELEMENTS_AND_COUNTS),
+        writes(NAMED | ELEMENTS_AND_COUNTS), facts(declines_for_whole_kinds)
     );
     /// `Object.assign`.
     // NB: The helper declines where the target does not take all
@@ -1158,49 +1242,81 @@ intrinsics! {
     //     with the shapes it makes, on the shape of the source.
     ObjectAssign: helper(
         Value; [Value, Values] => Value,
-        reads(NAMED | ELEMENT_COUNTS),
-        writes(NAMED),
+        reads(NAMED | ELEMENTS_AND_COUNTS | TYPED_ARRAY_STORAGE | BUFFER_BYTES),
+        writes(NAMED | ELEMENTS_AND_COUNTS),
         facts(declines_for_whole_kinds),
     );
     /// `Object.getOwnPropertyNames`.
-    // NB: Like `ObjectKeys`, whose shape the helper reads the keys
-    //     from too. The index keys come from the elements.
-    ObjectGetOwnPropertyNames: helper(Value; [Value] => Value, reads(SHAPES | ELEMENTS_AND_COUNTS));
+    ObjectGetOwnPropertyNames: like(ObjectKeys);
     /// `Object.getOwnPropertySymbols`.
     ObjectGetOwnPropertySymbols: like(ObjectGetOwnPropertyNames);
+    /// `Object.getOwnPropertyDescriptors`.
+    // NB: Making the result can create transitions from existing shapes.
+    ObjectGetOwnPropertyDescriptors: helper(
+        Value; [Value] => Value,
+        reads(NAMED | ELEMENTS_AND_COUNTS | TYPED_ARRAY_STORAGE | BUFFER_BYTES),
+        writes(SHAPES), facts(declines_for_whole_kinds)
+    );
     /// `Object.getOwnPropertyDescriptor`.
-    // NB: The helper declines for an object key, where the object
-    //     lacks the ordinary internal methods, and where the realm
-    //     has not made the shape of the descriptor object yet. It reads a property and makes an
-    //     object, which changes nothing that compiled code caches.
+    // NB: As well as ordinary properties this reads array lengths, string
+    //     indices and elements of unshared typed arrays.
     ObjectGetOwnPropertyDescriptor: helper(
-        Value; [Value, Value] => Value, reads(NAMED | ELEMENTS_AND_COUNTS), facts(declines_for_whole_kinds)
+        Value; [Value, Value] => Value,
+        reads(NAMED | ELEMENTS_AND_COUNTS | TYPED_ARRAY_STORAGE | BUFFER_BYTES),
+        facts(declines_for_whole_kinds)
     );
     /// `Object.defineProperty`.
     // NB: The helpers decline, before they define anything, where the
     //     fields of the attributes are not data properties of
     //     objects with the ordinary lookups, or the target lacks the
-    //     ordinary internal methods. Defining changes shapes and
-    //     slots.
-    ObjectDefineProperty: helper(Value; [Value, Value, Value] => Value, reads(NAMED), writes(NAMED));
+    //     ordinary internal methods for the key. An indexed definition
+    //     can change the storage kind, attributes and array length.
+    ObjectDefineProperty: helper(
+        Value; [Value, Value, Value] => Value,
+        reads(NAMED | ELEMENTS_AND_COUNTS), writes(NAMED | ELEMENTS_AND_COUNTS)
+    );
     /// `Reflect.defineProperty`.
     ReflectDefineProperty: like(ObjectDefineProperty);
     /// `Object.prototype.hasOwnProperty`.
     ObjectPrototypeHasOwnProperty;
+    /// `Object.prototype.propertyIsEnumerable`.
+    ObjectPrototypePropertyIsEnumerable;
     /// `Object.prototype.isPrototypeOf`.
     ObjectPrototypeIsPrototypeOf;
+    /// `Object.prototype.__defineGetter__`.
+    // NB: Defining an accessor can change a slot or move indexed properties to a dictionary.
+    ObjectPrototypeDefineGetter: helper(
+        Value; [Value, Value] => Value,
+        reads(NAMED | ELEMENTS_AND_COUNTS), writes(NAMED | ELEMENTS_AND_COUNTS), facts(declines_for_whole_kinds)
+    );
+    /// `Object.prototype.__defineSetter__`.
+    ObjectPrototypeDefineSetter: like(ObjectPrototypeDefineGetter);
+    /// `Object.prototype.__lookupGetter__`.
+    // NB: The lookup reads slots along an ordinary prototype chain without invoking accessors.
+    ObjectPrototypeLookupGetter: helper(
+        Value; [Value] => Value, reads(NAMED | ELEMENTS_AND_COUNTS), facts(declines_for_whole_kinds)
+    );
+    /// `Object.prototype.__lookupSetter__`.
+    ObjectPrototypeLookupSetter: like(ObjectPrototypeLookupGetter);
     /// The getter of `Object.prototype.__proto__`.
     // NB: Like `GetPrototypeOf`, of the `this` value, for which the
     //     getter converts primitives to objects.
     ObjectPrototypeProtoGetter: helper(Value; [] => Lookup, reads(SHAPES));
+    /// The setter of `Object.prototype.__proto__`.
+    // NB: Setting a prototype can change the shapes of both objects and reify properties
+    //     on the new prototype. The ordinary operation makes no changes on failure.
+    ObjectPrototypeProtoSetter: helper(Value; [Value] => Value, reads(NAMED), writes(NAMED), facts(declines_for_whole_kinds));
+    /// `Object.setPrototypeOf`.
+    ObjectSetPrototypeOf: helper(Value; [Value, Value] => Value, reads(NAMED), writes(NAMED), facts(declines_for_whole_kinds));
     /// `Object.prototype.toString`.
     // NB: The helper gives what the special property cache of the
     //     shape of an object knows the builtin gives, which depends on
     //     the shapes and the @@toStringTag properties along its
-    //     prototype chain, the strings for undefined and null, and for
-    //     strings, numbers and booleans whose prototypes have no
-    //     @@toStringTag along their chains, and declines for the rest.
+    //     prototype chain. For primitives it reads the cache of the
+    //     wrapper shape or returns the strings for undefined and null.
     ObjectPrototypeToString: helper(Value; [] => Lookup, reads(NAMED));
+    /// `Object.prototype.toLocaleString` with a known builtin `toString` and result.
+    ObjectPrototypeToLocaleString: like(ObjectPrototypeToString);
     /// `Object.hasOwn`.
     ObjectHasOwn;
     /// `Reflect.has`.
@@ -1224,11 +1340,17 @@ intrinsics! {
     ObjectIsExtensible;
     /// `Reflect.isExtensible`.
     ReflectIsExtensible;
+    /// `Object.freeze`.
+    // NB: Decline before any changes for objects that may run code. A successful call can
+    //     replace the shape, change indexed attributes and make an array's length read-only.
+    ObjectFreeze: helper(Value; [Value] => Value, reads(NAMED | ELEMENTS_AND_COUNTS), writes(NAMED | ELEMENTS_AND_COUNTS));
+    /// `Object.seal`.
+    ObjectSeal: like(ObjectFreeze);
+    /// `Object.preventExtensions`.
+    ObjectPreventExtensions: helper(Value; [Value] => Value, reads(SHAPES), writes(SHAPES));
     /// `Object.isFrozen`.
-    // NB: The helpers also decline for non-extensible objects whose own properties are not only those of
-    //     their shape, like arrays with elements. They read the attributes of the properties of the shape,
-    //     and whether the values of the properties are accessors.
-    ObjectIsFrozen: helper(Value; [Value] => Lookup, reads(NAMED));
+    // NB: The helpers read extensibility, named and indexed attributes and array length writability.
+    ObjectIsFrozen: helper(Value; [Value] => Lookup, reads(NAMED | ELEMENTS_AND_COUNTS));
     /// `Object.isSealed`.
     ObjectIsSealed: like(ObjectIsFrozen);
     /// `String.fromCharCode`.
@@ -1908,6 +2030,8 @@ pub struct IntrinsicHelpers {
     /// `u64 (VM*, u64 object, u64 key)`: `Object.prototype.hasOwnProperty`
     /// called on an object with a string or symbol key, as a boolean.
     pub has_own_property: u64,
+    /// `u64 (VM*, u64 object, u64 key)`: whether the property is own and enumerable.
+    pub property_is_enumerable: u64,
     /// `u64 (VM*, u64 key, u64 object)`: `key in object` for a string or
     /// symbol key, as a boolean.
     pub has_property: u64,
@@ -2103,13 +2227,12 @@ pub struct RuntimeInfo {
     /// Like `array_splice`, but returns undefined instead of an array of the
     /// removed elements.
     pub array_splice_without_result: u64,
-    /// `void libjs_jit_store_holey_element(Object*, u32 index, u64 value)`:
-    /// stores `value` at `index`, below the length of the holey elements of
-    /// an array whose prototype chain has no indexed properties, growing the
-    /// elements where they have no room for it (or making them a dictionary,
-    /// where the store is sparse), and makes them packed if it filled their
-    /// last hole.
-    pub store_holey_element: u64,
+    /// `void libjs_jit_store_indexed_element(Object*, u32 index, u64 value)`:
+    /// stores `value` at `index`, below the length of the elements of
+    /// an array. This can copy shared storage or grow holey storage
+    /// and change its kind. Either the index is present and writable
+    /// or no indexed property can be inherited.
+    pub store_indexed_element: u64,
     /// `u64 libjs_jit_slice_arguments(VM*, ExecutionContext* frame, i32 start)`:
     /// `Array.prototype.slice.call(arguments, start)` with the arguments
     /// object of `frame`, which the code never created, as an array value.
@@ -2483,7 +2606,9 @@ pub struct SubstringAllocationInfo {
 /// The template refers to `shape`, which code that allocates arrays embeds.
 /// If `allocator` is 0, there is no fast path. Slow path:
 /// `Array* libjs_jit_allocate_array(VM*, u32 count)` returns an array of
-/// `count` packed `undefined` elements.
+/// `count` packed `undefined` elements. For a shared allocation the code
+/// needs no storage cell. It asks for zero elements on the slow path.
+/// Both paths install the shared buffer and record its length and kind.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ArrayAllocationInfo {
     pub allocator: u64,
@@ -2811,6 +2936,8 @@ rows! {
     call_feedback: CallFeedbackSnapshot,
     direct_call_targets: DirectCallTarget,
     forwarded_calls: ForwardedCallSnapshot,
+    argument_shapes: ArgumentShapeSnapshot,
+    own_value_slots: OwnValueSlot,
     proxy_gets: ProxyGetSnapshot,
     keyed_feedback: KeyedFeedbackSnapshot,
     captured_bindings: (EnvironmentCoordinate, GlobalValueSnapshot),
@@ -2818,6 +2945,8 @@ rows! {
     imports: ImportSnapshot,
     namespace_exports: NamespaceExportSnapshot,
     object_shape_caches: Option<ShapeSnapshot>,
+    descriptor_literals: DescriptorLiteralSnapshot,
+    literal_properties: LiteralPropertySnapshot,
     closure_templates: Option<ClosureTemplateSnapshot>,
     lexical_environment_templates: Option<LexicalEnvironmentTemplateSnapshot>,
     environment_templates: EnvironmentTemplateSnapshot,
@@ -3071,9 +3200,11 @@ pub struct RuntimeLayout {
     pub indexed_elements_capacity: i32,
     /// `IndexedStorageKind::None`, `IndexedStorageKind::Packed` and
     /// `IndexedStorageKind::Holey`.
+    pub indexed_storage_kind_dictionary: u8,
     pub indexed_storage_kind_none: u8,
     pub indexed_storage_kind_packed: u8,
     pub indexed_storage_kind_holey: u8,
+    pub indexed_storage_kind_shared: u8,
     /// `value_storage::MAX_CELL_CAPACITY`: packed and holey indexed storage
     /// with a larger capacity gives memory back where a truncation leaves a
     /// third of it or less in use (see `Object::truncate_indexed_elements()`
@@ -3113,6 +3244,8 @@ pub struct RuntimeLayout {
     pub object_flag_is_global_object: u16,
     /// The flag of objects with other properties than those of their shape.
     pub object_flag_has_properties_beyond_shape: u16,
+    /// Plain objects with these flags can have unimplemented or lazily initialized properties.
+    pub object_flags_preventing_direct_enumeration: u16,
     /// `Object::Flag::RequiresSlowAddOwnProperty`.
     pub object_flag_requires_slow_add_own_property: u16,
     /// The capacity (u32) of heap named property storage, relative to the
@@ -3120,6 +3253,8 @@ pub struct RuntimeLayout {
     pub named_properties_capacity: i32,
     /// `Shape::property_count` (u32).
     pub shape_property_count: u32,
+    pub shape_flags: u32,
+    pub shape_flag_needs_property_filter: u8,
     /// `TypedArrayBase::cached_data_offset` (u64): the offset of the
     /// element data in the primitive storage cage, or
     /// `typed_array_cached_data_offset_invalid`.
@@ -3218,6 +3353,8 @@ pub struct RuntimeLayout {
     /// of a concatenation at `key_concatenation_cache_lhs` and
     /// `key_concatenation_cache_rhs` and the string that it made at
     /// `key_concatenation_cache_string`, as values (0 in an empty entry).
+    /// Entries for Object.prototype.toString have the empty value as
+    /// their left operand, so no concatenation of strings matches them.
     /// The concatenation of the string values `l` and `r` is at index
     /// `((l >> 4) ^ ((r >> 4) * 33)) & key_concatenation_cache_mask` if it is
     /// there.
@@ -3384,9 +3521,10 @@ pub struct RuntimeLayout {
     /// The VM's shared store cache, laid out and probed like the lookup
     /// cache. It records additions and changes to writable data properties.
     pub keyed_store_cache_entries: u64,
-    /// The offset of the name in a shared entry. Its other fields have
-    /// the same offsets as in a `PropertyLookupCacheEntry`.
+    /// The offsets of the name and enumerability in a shared entry. Its other
+    /// fields have the same offsets as in a `PropertyLookupCacheEntry`.
     pub keyed_lookup_cache_name: u32,
+    pub keyed_lookup_cache_enumerable: u32,
     /// The tag bits of `PropertyLookupCache::data` of a polymorphic cache,
     /// whose entries follow its most recently used one.
     pub property_lookup_cache_polymorphic_tag: u64,

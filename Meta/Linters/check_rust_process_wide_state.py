@@ -41,7 +41,6 @@ ALLOWED = {
     "Libraries/LibGfx/Rust/src/system_fonts/matcher_direct_write.rs:DIRECT_WRITE": "the system fonts of DirectWrite, in a module that only LibGfx's copy of the crate has, under its `direct-write` feature",
     "Libraries/LibGfx/Rust/src/system_fonts/matcher.rs:MATCH_CACHES": "memo of which installed font files load, for the matcher of the font database and the font service, which both come from LibGfx's copy of the crate; a second copy costs memory, never an answer",
     "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:NEXT_ID": "test stub for LibGfx's C++ counters, in the cargo test binary that has no C++ side",
-    "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:FLY_STRINGS": "test stub for AK's table of fly strings, in the cargo test binary that has no C++ side",
     "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:FACES": "test stub for LibGfx's registry of pending faces, in the cargo test binary that has no C++ side",
     "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:DATABASE": "test stub for LibGfx's font database, in the cargo test binary that has no C++ side",
     "Libraries/LibGfx/Rust/src/font.rs:LAST_FONT_FILL": "numbers the fills of cascades, which only LibWeb's copy of the crate applies and compares: libweb_rust publishes and paints the frames, and the archive of libweb_bindings_rust, which has the style engine fill cascades, holds that copy",
@@ -117,9 +116,9 @@ IN_ONE_LIBRARY = {
         "a dependency of libweb_bindings_rust alone, whose archive LibWeb's library links",
     ),
     "libweb_css_syntax": (
-        {"libweb_bindings_rust", "libweb_css_parser", "libweb_rust", "ua_stylesheet_compiler"},
+        {"libweb_bindings_rust", "libweb_css_parser"},
         "a dependency of libweb_bindings_rust and of the CSS parser, which is one library with it, whose archive LibWeb's "
-        "library links, of the LibWeb unit tests, and of the standalone user agent style sheet compiler",
+        "library links",
     ),
     "libweb_css_parser": (
         {"libweb_rust", "ua_stylesheet_compiler"},
@@ -176,7 +175,6 @@ def render_state_entries(reason, entries, crate=RENDER_STATE_CRATE):
 
 RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/css/cascaded_properties.rs:STORE_POOL": SCRATCH,
-    f"{CSS_SYNTAX_CRATE}/src/standalone.rs:FLY_STRINGS": "the standalone compiler and test binaries intern their own fly strings",
     **render_state_entries(
         SCRATCH,
         [
@@ -187,9 +185,7 @@ RENDER_STATE_ALLOWED = {
     **render_state_entries(
         DIAGNOSTIC,
         [
-            "css/ffi_stats.rs:COMPLETE_STYLE_UPDATE_STATE",
-            "css/ffi_stats.rs:CPP_CALLBACK_COUNT",
-            "css/ffi_stats.rs:THREAD_UNSAFE_CPP_CALLBACK_COUNT",
+            "css/deferred_string_releases.rs:COMPLETE_STYLE_UPDATE_STATE",
             "css/parser/syntax_parser/error_reporter.rs:REPORTED_ERRORS",
         ],
         CSS_PARSER_CRATE,
@@ -222,6 +218,7 @@ RENDER_STATE_ALLOWED = {
             "css/style_compute/working_set.rs:NEXT_OVERLAY_IDENTITY",
             "css/style_sheet.rs:NEXT_SHEET_IDENTITY",
             "dom/element.rs:LAST_ANIMATION_STYLE_GENERATION",
+            "html/keyboard_scroll.rs:LAST",
             "html/option.rs:SELECTEDNESS_UPDATES",
             "layout/fragment_tree.rs:NEXT_UNRESERVED_IDENTITY",
             "layout/tree_update_marks.rs:LAST_GENERATION",
@@ -264,9 +261,6 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:DOCUMENT_TYPE_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every DocumentType node with",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:DOCUMENT_FRAGMENT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every DocumentFragment that is no shadow root with",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:SHADOW_ROOT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every shadow root with",
-    f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:PAYLOAD_TYPE_INFOS": "the type infos LibGC allocates and dispatches the nodes of the classes whose objects Rust lays out as a prefix and a C++ payload with, one for each class, which C++ registers before any node exists and which never change after",
-    f"{RENDER_STATE_CRATE}/src/dom/element_objects.rs:ELEMENT_TYPE_INFOS": "the type infos LibGC allocates and dispatches the elements whose objects Rust defines with, one for each class, which C++ registers before any node exists and which never change after",
-    f"{RENDER_STATE_CRATE}/src/dom/element_objects.rs:ELEMENT_OBJECTS": "the C++ callbacks and vtable pointers of the elements whose objects Rust defines, and their allocators, which C++ registers before any node exists and never changes after; only the main thread, which makes, finalizes and destroys every element, and traces those whose C++ members hold cells, reads them",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:NODE_OBJECTS": "the C++ callbacks and vtable pointers of the nodes whose objects Rust defines, and their allocators, which C++ registers before any node exists and never changes after; only the main thread, which makes, traces and destroys every node, reads them",
     f"{RENDER_STATE_CRATE}/src/dom/element_core.rs:CLASS_VALUE_LISTS": "the shared class lists of the class attribute values that live elements have, which only the main thread, which owns the DOM, makes, reads and frees, as its token proves; the unit tests keep a table per thread",
     f"{RENDER_STATE_CRATE}/src/dom/qualified_name.rs:NAMES": "the interned qualified names, which only the main thread, which owns the DOM, makes, reads and frees, as its token proves; the unit tests keep a table per thread",
@@ -274,6 +268,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/html/key_input.rs:HANDLES_KEY_PRESS_OR_PASTE_OF_USER": "whether a key press or a paste of the user is being handled, which only the main thread, which handles all input and runs every script of a document, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/bitmap_image.rs:IMAGES": "the raster images whose frames the main thread keeps, which only the main thread, whose cells own them and whose timer and draws reach them, reads and writes",
     f"{RENDER_STATE_CRATE}/src/image_decoder.rs:IMAGE_DECODER": "the connection of the agent on the thread to its image decoder, which only the threads that run script have: they alone ask for decodes, and hear of them on their own event loops",
+    f"{RENDER_STATE_CRATE}/src/html/event_loop/documents.rs:DOCUMENTS": "the documents, which only the main thread, which makes and finalizes every document, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/navigable_container.rs:NAVIGABLE_CONTAINERS": "the navigable containers, which only the main thread, which makes and finalizes every element, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/parser.rs:PARSER_ALLOCATOR": "the allocator of HTML parsers, which only the main thread, which makes every parser, makes and reads, as its token proves",
     f"{RENDER_STATE_CRATE}/src/html/parser.rs:PARSER_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every HTML parser with",
@@ -292,6 +287,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/layout/parallel_layout.rs:SUBTREE_LEASE_OF_THIS_THREAD": "per-thread lease of the subtree the layout task running on the thread may write, held only while LIBWEB_VERIFY_LAYOUT_FORK_SCOPE checks it and only for that task",
     f"{RENDER_STATE_CRATE}/src/layout/layout_pass.rs:WORKER_SCRATCH_OF_THIS_THREAD": "per-thread spare layout buffers and the fragment identities the thread reserved; a thread without one only allocates more and reserves another range",
     f"{RENDER_STATE_CRATE}/src/thread_pool.rs:COMPLETIONS": "what the thread waits for from the thread pool, which only the threads that run script use; the results come back on their own event loops",
+    f"{RENDER_STATE_CRATE}/src/stage.rs:TREE_IS_CHANGING": "whether the DOM tree is being changed, which only debug builds note, to check that no script runs meanwhile; only the main thread, which owns the DOM, reads and writes it, as its token proves",
     f"{RENDER_STATE_CRATE}/src/stage_thread.rs:UNFINISHED_HANDED": "per-thread count of the jobs the thread made for each stage thread that have yet to run",
     f"{CSS_PARSER_CRATE}/src/css/static_data.rs:PREPARSED_UA_STYLESHEETS": "the user agent style sheets LibWeb was built with, which a static initializer of the library registers before main() and which never change after; every thread reads the same immutable tables",
     f"{CSS_PARSER_CRATE}/src/platform/font_plugin.rs:PLUGIN": "the generic font families and the default font of the platform, which the process installs once before it resolves a font; the choices it remembers are behind a lock, as threads of a style pass ask for them",

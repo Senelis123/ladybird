@@ -19,23 +19,24 @@ use super::document_lifecycle::{self, run};
 use super::event_loop::task::TaskSource;
 use super::event_loop::task::queue_a_global_task;
 use super::navigable_container::content_navigable_completely_finished_loading;
-use super::navigable_container::node_navigable;
+use super::navigable_container::{node_navigable, report_container_state_of_child_navigables};
 use super::the_end;
 use super::title::document_title;
 use super::window_hooks;
-use crate::dom::dispatch::relevant_window;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks;
 use crate::dom::node_core::DocumentLifecycleFlag;
 use crate::dom::node_ref::NodeRef;
 use crate::html::document_followers;
-use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use crate::svg::animation::begin_timelines_once_loaded;
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
-pub(crate) fn make_active(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn make_active(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     // 1. Let window be document's relevant global object.
-    let window = relevant_window(main_thread, document.into()).expect("a document that is made active has a Window");
+    let window = document
+        .relevant_window()
+        .expect("a document that is made active has a Window");
     document.document_core().set_window(window);
 
     // 2. Set document's browsing context's active document to document.
@@ -85,12 +86,12 @@ pub(crate) fn make_active(main_thread: &mut MainThread<'_>, document: NodeRef) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_make_active(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     make_active(&mut main_thread, document);
 }
 
 /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
-pub(crate) fn completely_finish_loading(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn completely_finish_loading(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     let core = document.document_core();
 
     run(main_thread, document, Operation::ForgetNavigationFetch);
@@ -107,13 +108,13 @@ pub(crate) fn completely_finish_loading(main_thread: &mut MainThread<'_>, docume
         // NB: The requests of this document no longer use the cache mode of its navigation, and neither do the
         //     navigations of its child navigables, which a process that hosts one reads from its container's state.
         if core.navigation_cache_mode().get() != CacheMode::Default {
-            run(main_thread, document, Operation::ReportContainerStateOfChildNavigables);
+            report_container_state_of_child_navigables(main_thread, document);
         }
 
         the_end::stop_sharing_responses(document.cell());
     }
 
-    begin_timelines_once_loaded(document);
+    begin_timelines_once_loaded(main_thread, document);
 
     let navigable = node_navigable(document);
     core.set_lifecycle_flag(DocumentLifecycleFlag::CompletelyLoadedIsDeferred, navigable.is_none());
@@ -127,7 +128,7 @@ pub(crate) fn completely_finish_loading(main_thread: &mut MainThread<'_>, docume
     assert!(core.has_browsing_context());
 
     // NOTE: See the end of shared_declarative_refresh_steps.
-    core.active_refresh_timer().start();
+    core.active_refresh_timer.start();
 
     // 3. Let container be document's node navigable's container.
     let container = navigable.container();
@@ -145,6 +146,6 @@ pub(crate) fn completely_finish_loading(main_thread: &mut MainThread<'_>, docume
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_completely_finish_loading(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     completely_finish_loading(&mut main_thread, document);
 }

@@ -570,15 +570,6 @@ void WebContentPage::begin_top_level_load(URL::URL const& url)
     }
 }
 
-void WebContentPage::request_close()
-{
-    // The frontend may destroy the view immediately after this for pages that cannot prompt during beforeunload.
-    // Keep owning the WebContent close until the page reports that its top-level traversable has been closed.
-    m_detached_close_pending = true;
-    client().did_change_activity();
-    async_request_close();
-}
-
 void WebContentPage::discard()
 {
     async_discard_embedded_page();
@@ -779,6 +770,7 @@ void WebContentPage::close(WebContentProcessLost process_lost)
     ExtensionWebRequests::page_did_close(*this);
     ExtensionWebNavigation::page_did_close(*this);
     Passkeys::page_did_close(*this);
+    end_web_locks();
     m_is_open = false;
     m_page_requests.cancel_all();
     // NB: The process can outlive the page, for the shared workers it runs, or for other pages.
@@ -3869,7 +3861,7 @@ void WebContentPage::begin_navigation_unload_check(CanonicalNavigable& target_na
             return;
         }
     }
-    target_navigable.top_level_traversable().check_if_unloading_is_canceled(target_navigable, move(on_complete), navigation_id);
+    (void)target_navigable.top_level_traversable().check_if_unloading_is_canceled(target_navigable, move(on_complete), navigation_id);
 }
 
 Optional<WebContentPage::SourceOfNavigation> WebContentPage::source_of_navigation(CanonicalNavigable const& navigable, WebContentPage& page, Web::HTML::SerializedEnvironmentSettingsObject const& fetch_client)
@@ -5196,6 +5188,16 @@ void WebContentPage::did_post_broadcast_channel_message(Web::HTML::PostedBroadca
         WorkerAgentManager::the().post_broadcast_channel_message(move(message), *settings, client(), client().is_private());
 }
 
+void WebContentPage::did_issue_web_lock_command(Web::WebLocks::LockCommand command)
+{
+    WebLockRegistry::the().handle_command(*this, &client().session(), hosted_environment(command.environment_id).ptr(), command);
+}
+
+void WebContentPage::send_web_lock_notice(Web::WebLocks::LockNotice notice)
+{
+    client().async_web_lock_notice(move(notice));
+}
+
 void WebContentPage::did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request, IPC::Reply<Web::ServiceWorker::ServiceWorkerJobResult> reply)
 {
     auto document = document_with_hosted_environment(request.client.id);
@@ -5446,17 +5448,25 @@ Messages::WebContentTestClient::DidRequestTabAudibilityTransitionsForTestingResp
     return view.has_value() ? view->playing_audio_indicator_transitions() : Vector<bool> {};
 }
 
-void WebContentPage::did_request_close_tab_for_testing()
+void WebContentPage::did_request_close_tab_for_testing(bool prompt_to_unload)
 {
-    if (displays_tab())
-        view().close_tab_for_testing();
+    auto view = traversable().view();
+    if (!view.has_value())
+        return;
+    if (prompt_to_unload)
+        view->request_close();
+    else if (displays_tab())
+        view->close_tab_for_testing();
 }
 
 void WebContentPage::did_request_crash_of_remote_frame_processes_for_testing()
 {
-    traversable().for_each_in_subtree([](CanonicalNavigable& child_frame) {
-        if (child_frame.has_remote_host())
-            child_frame.remote_host().async_debug_request("crash-current-page"sv, ""sv);
+    traversable().for_each_in_inclusive_subtree([](CanonicalNavigable& navigable) {
+        if (navigable.has_remote_host())
+            navigable.remote_host().async_debug_request("crash-current-page"sv, ""sv);
+        navigable.for_each_pending_host([](WebContentPage& host) {
+            host.async_debug_request("crash-current-page"sv, ""sv);
+        });
         return IterationDecision::Continue;
     });
 }

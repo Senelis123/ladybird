@@ -23,7 +23,6 @@
 //! The style engine's invalidation for the rendered in the top layer flag is C++'s, which the algorithms here reach
 //! through a hook.
 
-use crate::dom::entry_node::EntryNode;
 use core::cell::OnceCell;
 
 use libgc_api::Trace;
@@ -211,12 +210,6 @@ pub(crate) fn has_pending_top_layer_changes(document: NodeRef) -> bool {
     top_layer_lists(document).is_some_and(|lists| !lists.pending_membership_changes.is_empty())
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_has_pending_top_layer_changes(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
-    has_pending_top_layer_changes(document)
-}
-
 /// A membership change builds the element's box again: the layout tree build plans the child list of the viewport, where
 /// the boxes of the top layer members are, and the list the element's box was in before. Runs after style update so
 /// that the build sees the elements' up-to-date computed display.
@@ -319,7 +312,7 @@ pub(crate) fn remove_an_element_from_the_top_layer_immediately(main_thread: &mut
 }
 
 /// https://drafts.csswg.org/css-position-4/#process-top-layer-removals
-fn process_top_layer_removals(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn process_top_layer_removals(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let Some(lists) = top_layer_lists(document) else {
         return;
     };
@@ -348,12 +341,4 @@ fn process_top_layer_removals(main_thread: &mut MainThread<'_>, document: NodeRe
         // NB: This finds the elements that were relevant to the user only for what left the top layer by itself.
         crate::dom::element_visibility::update_relevance_to_the_user_around(main_thread, document, []);
     }
-}
-
-/// Processes the top layer removals of `document`, for the rendering update.
-/// https://drafts.csswg.org/css-position-4/#process-top-layer-removals
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_process_top_layer_removals(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
-    process_top_layer_removals(&mut main_thread, document);
 }

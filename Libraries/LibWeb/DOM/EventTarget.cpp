@@ -10,15 +10,10 @@
 
 #include <LibGC/Heap.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/Node.h>
-#include <LibWeb/EventTiming/EventTiming.h>
-#include <LibWeb/HTML/Window.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 
 namespace Web::DOM {
 
@@ -46,11 +41,11 @@ EventTarget::EventTarget()
 
     // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
     //     its tail padding, where only the Itanium ABI could.
-    static_assert(offsetof(EventTarget, m_event_target_core) >= sizeof(Bindings::GCAllocatedWrappable));
+    static_assert(offsetof(EventTarget, m_event_target_core) >= sizeof(Bindings::Wrappable));
 }
 
 EventTarget::EventTarget(RustMadePrefix)
-    : GCAllocatedWrappable(EmbedderTypeIdIsWritten {})
+    : Wrappable(EmbedderTypeIdIsWritten {})
 {
 }
 
@@ -70,21 +65,13 @@ void EventTarget::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
 
-    // NB: libweb_rust traces the fields it defines of a target that is no node, and its data, see Rust/src/dom/trace.rs.
-    //     Every node is an object libweb_rust defines, which traces them before it calls this.
+    // NB: libweb_rust traces the fields it defines of a target that is no node, see Rust/src/dom/trace.rs.
     RustFFI::rust_dom_trace_event_target(this, reinterpret_cast<GCVisitor*>(&visitor));
 }
 
 size_t EventTarget::external_memory_size() const
 {
     return JS::saturating_add_external_memory_size(Base::external_memory_size(), RustFFI::rust_dom_event_target_data_external_memory_size(m_data.ptr()));
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#erase-all-event-listeners-and-handlers
-void EventTarget::erase_all_event_listeners_and_handlers()
-{
-    // NB: libweb_rust runs the steps, see Rust/src/dom/event_handlers.rs.
-    RustFFI::rust_dom_erase_all_event_listeners_and_handlers(this);
 }
 
 bool EventTarget::dispatch_event(Event& event)
@@ -119,39 +106,6 @@ size_t EventTarget::event_listener_count() const
 Utf16FlyString EventTarget::event_listener_type_at(size_t index) const
 {
     return Utf16FlyString::from_raw(RustFFI::rust_dom_event_listener_type_at(this, index));
-}
-
-bool EventTarget::has_blocking_wheel_event_listener() const
-{
-    return RustFFI::rust_dom_event_listener_list_has(this, RustFFI::EventListenerQuery::BlockingWheel, 0);
-}
-
-bool EventTarget::has_blocking_keyboard_event_listener() const
-{
-    return RustFFI::rust_dom_event_listener_list_has(this, RustFFI::EventListenerQuery::BlockingKeyboard, 0);
-}
-
-}
-
-namespace Web::DOM {
-
-// Called by the dispatch in libweb_rust, see Rust/src/dom/dispatch.rs.
-extern "C" {
-EventTarget* web_dom_window_of_document(Node* document, RustFFI::WindowOfDocument);
-EventTarget* web_dom_relevant_window_of_event_target(EventTarget*);
-}
-
-EventTarget* web_dom_window_of_document(Node* document, RustFFI::WindowOfDocument which)
-{
-    auto& node_document = as<Document>(*document);
-    if (which == RustFFI::WindowOfDocument::IfActive && !node_document.is_active())
-        return nullptr;
-    return node_document.window().ptr();
-}
-
-EventTarget* web_dom_relevant_window_of_event_target(EventTarget* target)
-{
-    return EventTiming::relevant_window_of_event_target(*target);
 }
 
 }

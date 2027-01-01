@@ -112,6 +112,23 @@ struct GeolocationRequestKey {
     bool operator==(GeolocationRequestKey const&) const = default;
 };
 
+// What the user can ask a document for with a key that its page leaves to the browser.
+enum class DocumentCommand : u8 {
+    Reload,
+    ReloadBypassingCache,
+    Undo,
+    Redo,
+    CopySelection,
+    CutSelection,
+    Paste,
+    PasteAndMatchStyle,
+    SelectAll,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
+    ViewSource,
+};
+
 enum class PermissionPromptKind : u8 {
     Question,
     // Tells the user the system keeps the feature from the browser, so no site can have it. Its answer decides nothing.
@@ -166,6 +183,10 @@ public:
     void network_prediction_changed();
 
     virtual ~ViewImplementation();
+
+    // Destroys the view of a tab that the user closed once its documents are unloaded, or after a while if they aren't.
+    // The browser stops counting it among its views at once.
+    static void destroy_after_unload(NonnullOwnPtr<ViewImplementation>);
 
     static void for_each_view(Function<IterationDecision(ViewImplementation&)>);
     static void for_each_session_storage(BrowsingSession const&, Function<void(StorageJar&)> const&);
@@ -235,8 +256,6 @@ public:
 
     CanonicalTraversable& traversable() const;
     bool has_traversable() const { return m_top_level_traversable != nullptr; }
-    // Sends what every page holding part of the tab needs, even one that only represents the tab in its process.
-    void initialize_page(WebContentPage&);
     // A page that comes to host any navigable of the tab gets the tab's settings: the spoofed User-Agent and
     // navigator compatibility mode, the preferred languages and color scheme, the window geometry, and the rest of
     // what the UI decides for the tab. A page that displays the tab gets its viewport and focus on top of that.
@@ -379,7 +398,9 @@ public:
     void set_next_history_visit_transition(HistoryVisitTransition transition) { m_history_visit_transition_for_next_load = transition; }
     void load_html(StringView);
 
-    void reload(BypassCache = BypassCache::No);
+    void reload(BypassCache = BypassCache::No, Optional<Web::HTML::CrossProcessId> only_document = {});
+    // Does nothing once the tab shows another document.
+    void run_command_for_document(Web::HTML::CrossProcessId document_id, DocumentCommand);
     void reload_for_webdriver_bidi(BypassCache, Utf16String navigation_id);
     void stop_loading();
     bool is_loading() const { return m_is_loading; }
@@ -495,18 +516,14 @@ public:
 
     String current_host_for_settings() const;
 
-    bool force_dark_enabled() const;
-    bool can_set_force_dark() const;
-    void set_force_dark_enabled(bool);
-
     void preferred_color_scheme_changed();
     bool websites_prefer_dark();
     // Sends the interface theme to the pages showing the browser's own pages, which follow it.
     void update_interface_color_scheme();
     void preferred_contrast_changed();
     void preferred_motion_changed();
-    // A page created to host documents of the tab in another process takes the preferences the view's page has.
-    void send_preferences_to_page(WebContentPage&);
+    // Sends what every page holding part of the tab needs, even one that only represents the tab in its process.
+    void send_tab_state(WebContentPage&);
     void send_system_theme_to_page(WebContentPage&);
     // Sends the theme to every page hosting documents of the tab, including the pages of out-of-process iframes.
     void update_system_theme(Core::AnonymousBuffer const&);
@@ -535,9 +552,10 @@ public:
 
     NonnullRefPtr<Core::Promise<ByteString>> selected_text();
     bool look_up_selected_text_at(Gfx::IntPoint widget_position);
-    void select_all();
-    void undo();
-    void redo();
+    // The editing commands do nothing once the focused navigable shows another document than only_document.
+    void select_all(Optional<Web::HTML::CrossProcessId> only_document = {});
+    void undo(Optional<Web::HTML::CrossProcessId> only_document = {});
+    void redo(Optional<Web::HTML::CrossProcessId> only_document = {});
     void set_editing_history_state(bool can_undo, bool can_redo);
     bool can_undo() const { return m_can_undo; }
     bool can_redo() const { return m_can_redo; }
@@ -665,9 +683,9 @@ public:
     void file_picker_closed(Vector<Web::HTML::SelectedFile> selected_files);
     void select_dropdown_closed(Optional<u32> const& selected_item_id);
 
-    void copy_selection();
-    void cut_selection();
-    void paste_from_clipboard(Web::Clipboard::PasteMode);
+    void copy_selection(Optional<Web::HTML::CrossProcessId> only_document = {});
+    void cut_selection(Optional<Web::HTML::CrossProcessId> only_document = {});
+    void paste_from_clipboard(Web::Clipboard::PasteMode, Optional<Web::HTML::CrossProcessId> only_document = {});
 
     // Used by platform input methods to drive marked/preedit-text composition, and to query the on-screen caret
     // position for placing IME overlays.
@@ -1101,6 +1119,7 @@ protected:
     void handle_resize();
     void send_viewport_to_page(WebContentPage&);
     void cancel_page_requests();
+    void end_requests_after_window_close();
     void set_debugger_paused(bool);
     bool handle_picture_in_picture_controls_mouse_event(Web::MouseEvent const&);
     void set_picture_in_picture_controls_shown(bool);
@@ -1168,6 +1187,7 @@ protected:
     void request_context_menu_dictionary_lookup(Function<void(Optional<DictionaryLookup> const&)> on_complete);
     NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> request_dictionary_lookup(Optional<Web::DevicePixelPoint>);
     void finish_closing_browsing_context();
+    void leave_browser();
     void unregister_view();
 
     String m_window_handle;
@@ -1304,6 +1324,10 @@ protected:
         // When the view delivered a paste shortcut, until the page reads the clipboard for it.
         Optional<MonotonicTime> paste_shortcut_time {};
         WeakPtr<CanonicalDocument> shortcut_document {};
+
+        // The document the tab showed when the view delivered the event.
+        Optional<Web::HTML::CrossProcessId> document_id {};
+        MonotonicTime delivered_at { MonotonicTime::now() };
     };
     Vector<PendingInputEvent> m_pending_input_events;
 
@@ -1320,7 +1344,9 @@ protected:
         Web::Clipboard::SystemClipboardItem item;
     };
     Optional<ClipboardWrite> m_last_clipboard_write_by_a_page;
-    void finish_input_event(PendingInputEvent const&, Web::EventResult);
+    bool shows_document(Optional<Web::HTML::CrossProcessId> const&) const;
+    Optional<Web::HTML::CrossProcessId> id_of_focused_document() const;
+    void finish_input_event(PendingInputEvent&, Web::EventResult);
     void send_queued_input_events();
     enum class FinishDroppedInput : bool {
         No,
@@ -1395,6 +1421,7 @@ protected:
     // Tells the processes that host pages of the tab.
     void did_change_activity();
     bool m_was_asked_to_close { false };
+    RefPtr<Core::Timer> m_unload_timer;
 
     bool m_is_loading { false };
     // WebDriver's observation of the top-level navigation completion state. The navigation itself is the

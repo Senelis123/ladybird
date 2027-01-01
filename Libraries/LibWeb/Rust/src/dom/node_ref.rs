@@ -43,7 +43,6 @@ use super::element_objects::HTMLElementObjectWithPayload;
 use super::element_objects::RustPayload;
 use super::element_objects::SVGElementObject;
 use super::event_target::EventTargetRef;
-use super::mutation_observers::RareDataField;
 use super::node::Node;
 use super::node::NodeCell;
 use super::node::compress;
@@ -71,6 +70,7 @@ use super::prefix::HTMLElementPrefix;
 use super::prefix::NodePrefix;
 use super::prefix::ShadowRootPrefix;
 use super::prefix::prefix_of;
+use super::rare_data::RareDataField;
 use super::rare_extras::ensure_text_extras;
 use super::rare_extras::text_extras;
 use super::slots::SHADOW_ROOT_IS_USER_AGENT_INTERNAL;
@@ -225,7 +225,7 @@ impl NodeRef {
         &unsafe { prefix_of::<NodePrefix, _>(self.pinned_cell()) }.associated_animation_count_in_subtree
     }
 
-    /// The node's rare data field, which C++ writes as it allocates the rare data.
+    /// The node's rare data field.
     #[inline(always)]
     pub(crate) fn rare_data(&self) -> &RareDataField {
         // SAFETY: Every node starts with a NodePrefix, which Node.h asserts, and the node is alive for as long as the
@@ -235,7 +235,7 @@ impl NodeRef {
 
     /// The node's core, read for as long as the reference is borrowed, during which nothing may call into C++.
     #[inline(always)]
-    pub(super) fn core(&self) -> &NodeCore {
+    pub(crate) fn core(&self) -> &NodeCore {
         // SAFETY: Every node starts with a NodePrefix, which Node.h asserts, and the node is alive for as long as the
         //         reference is held.
         &unsafe { prefix_of::<NodePrefix, _>(self.pinned_cell()) }.core
@@ -533,6 +533,14 @@ impl NodeRef {
         unsafe { EventTargetRef::from_member(self.document_core().window().as_event_target_member()) }
     }
 
+    /// The relevant global object of a document, if that is a Window.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-global
+    #[inline]
+    pub(crate) fn relevant_window(self) -> Option<EventTargetRef> {
+        // SAFETY: A document keeps its relevant global object alive.
+        unsafe { EventTargetRef::from_member(self.document_core().relevant_global()) }.filter(EventTargetRef::is_window)
+    }
+
     /// The shadow root of an element, which DOM::Element keeps in its core, or none for any other node.
     /// https://dom.spec.whatwg.org/#concept-element-shadow-root
     #[inline(always)]
@@ -623,7 +631,7 @@ impl NodeRef {
         if !self.class_id().is_a(NodeClassId::HTMLElement) {
             return None;
         }
-        // SAFETY: Every HTML element starts with an HTMLElementPrefix, which ElementObjects.cpp asserts.
+        // SAFETY: Every HTML element starts with an HTMLElementPrefix, see HTMLElementObject.
         Some(unsafe { prefix_of::<HTMLElementPrefix, _>(self.pinned_cell()) })
     }
 

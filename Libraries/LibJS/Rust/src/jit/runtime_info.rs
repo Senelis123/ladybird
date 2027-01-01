@@ -68,7 +68,7 @@ use crate::runtime::function_environment::{
 };
 use crate::runtime::object::ObjectMethods;
 use crate::runtime::proxy_object::ProxyObject;
-use crate::runtime::shape::{SHAPE_EXTRA_PROPERTY_ITERATOR_CACHE_OFFSET, SHAPE_EXTRA_TAG};
+use crate::runtime::shape::{SHAPE_EXTRA_PROPERTY_ITERATOR_CACHE_OFFSET, SHAPE_EXTRA_TAG, shape_flag};
 use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::value_storage;
 
@@ -185,15 +185,33 @@ fn runtime_offsets() -> RuntimeOffsets {
 }
 
 fn runtime_layout() -> RuntimeLayout {
+    // Codegen::branch_on_block_class compares the class stored on the block directly.
+    const {
+        assert!(!Object::CLASS.shares_allocator());
+        assert!(!ProxyObject::CLASS.shares_allocator());
+        assert!(!DataView::CLASS.shares_allocator());
+    }
+
+    // Codegen::emit_has_element uses Holey as a mask for the dense
+    // storage kinds after ruling out None and Dictionary.
+    const {
+        use IndexedStorageKind::*;
+        let holes = Holey as u8;
+        assert!(HoleySealed as u8 & holes != 0 && HoleyFrozen as u8 & holes != 0);
+        assert!((Packed as u8 | Shared as u8 | Sealed as u8 | Frozen as u8) & holes == 0);
+    }
+
     let entry = |field: usize| offset(offset_of!(GlobalVariableCache, entry) + field);
     RuntimeLayout {
         object_indexed_elements: offset(offset_of!(Object, indexed_elements)),
         object_indexed_storage_kind: offset(offset_of!(Object, indexed_storage_kind)),
         object_indexed_array_like_size: offset(offset_of!(Object, indexed_array_like_size)),
         indexed_elements_capacity: -(INDEXED_ELEMENTS_HEADER_SIZE as i32),
+        indexed_storage_kind_dictionary: IndexedStorageKind::Dictionary as u8,
         indexed_storage_kind_none: IndexedStorageKind::None as u8,
         indexed_storage_kind_packed: IndexedStorageKind::Packed as u8,
         indexed_storage_kind_holey: IndexedStorageKind::Holey as u8,
+        indexed_storage_kind_shared: IndexedStorageKind::Shared as u8,
         indexed_elements_max_cell_capacity: value_storage::MAX_CELL_CAPACITY,
         object_flag_is_extensible: object_flag::IS_EXTENSIBLE,
         object_flag_has_magical_length: object_flag::HAS_MAGICAL_LENGTH_PROPERTY,
@@ -214,11 +232,15 @@ fn runtime_layout() -> RuntimeLayout {
         host_class_parent: offset(offset_of!(crate::layout::host_class::JSHostClass, parent)),
         object_flag_is_global_object: object_flag::IS_GLOBAL_OBJECT,
         object_flag_has_properties_beyond_shape: object_flag::HAS_PROPERTIES_BEYOND_SHAPE,
+        object_flags_preventing_direct_enumeration: object_flag::HAS_UNIMPLEMENTED_PROPERTIES
+            | object_flag::HAS_STATIC_PLACEHOLDERS,
         object_flag_requires_slow_add_own_property: object_flag::REQUIRES_SLOW_ADD_OWN_PROPERTY,
         // NB: Named properties beyond the inline storage live in storage with its capacity in front, like indexed
         //     elements.
         named_properties_capacity: -(INDEXED_ELEMENTS_HEADER_SIZE as i32),
         shape_property_count: offset(offset_of!(Shape, property_count)),
+        shape_flags: offset(offset_of!(Shape, flags)),
+        shape_flag_needs_property_filter: shape_flag::NEEDS_PROPERTY_FILTER,
         typed_array_cached_data_offset: offset(offset_of!(TypedArrayBase, window.cached_data_offset)),
         typed_array_cached_data_offset_invalid: TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64,
         typed_array_array_length: offset(offset_of!(TypedArrayBase, window.length)),
@@ -390,6 +412,7 @@ fn runtime_layout() -> RuntimeLayout {
         keyed_lookup_cache_entries: 0,
         keyed_store_cache_entries: 0,
         keyed_lookup_cache_name: 0,
+        keyed_lookup_cache_enumerable: 0,
     }
 }
 
@@ -410,6 +433,7 @@ pub fn runtime_info(
     layout.keyed_lookup_cache_entries = keyed_lookup_cache.entries;
     layout.keyed_store_cache_entries = vm.keyed_property_store_cache().jit_layout().entries;
     layout.keyed_lookup_cache_name = keyed_lookup_cache.property_name;
+    layout.keyed_lookup_cache_enumerable = keyed_lookup_cache.enumerable;
     layout.single_latin1_character_strings = vm.single_latin1_character_strings_address();
     layout.utf16_static_string_data = ak::static_string_data_address().expose_provenance() as u64;
     layout.fly_string_cache = vm.fly_string_cache().as_ptr().expose_provenance() as u64;
@@ -455,7 +479,7 @@ pub fn runtime_info(
         array_push: jit_function_address!(super::calls::libjs_jit_array_push),
         array_splice: jit_function_address!(super::intrinsics::libjs_jit_array_splice),
         array_splice_without_result: jit_function_address!(super::intrinsics::libjs_jit_array_splice_without_result),
-        store_holey_element: jit_function_address!(super::calls::libjs_jit_store_holey_element),
+        store_indexed_element: jit_function_address!(super::calls::libjs_jit_store_indexed_element),
         slice_arguments: jit_function_address!(super::calls::libjs_jit_slice_arguments),
         open_property_iteration: jit_function_address!(super::intrinsics::libjs_jit_open_property_iteration),
         open_array_iteration: jit_function_address!(super::intrinsics::libjs_jit_open_array_iteration),
@@ -485,6 +509,7 @@ pub fn runtime_info(
         to_object: jit_function_address!(super::calls::libjs_jit_to_object),
         array_create: jit_function_address!(super::calls::libjs_jit_array_create),
         intrinsic_helpers: IntrinsicHelpers {
+            property_is_enumerable: jit_function_address!(super::intrinsics::libjs_jit_property_is_enumerable),
             has_own_property: jit_function_address!(super::intrinsics::libjs_jit_has_own_property),
             has_property: jit_function_address!(super::intrinsics::libjs_jit_has_property),
         },

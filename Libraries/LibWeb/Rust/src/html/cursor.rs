@@ -12,15 +12,17 @@ use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::{FloatRect, IntSize};
 
 use crate::css::computed_color::for_style;
-use crate::css::computed_value_types::{ComputedCursor, ComputedStyleValueHandle};
+use crate::css::computed_value_types::ComputedCursor;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{image_rendering, user_select};
 use crate::css::css_pixels::{CssPixelSize, CssPixels};
 use crate::css::style::sheet_input::host_if_made;
 use crate::css::style::style_computer::preferred_color_scheme;
+use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::StyleValueData;
-use crate::dom::bindings::{OnMainThread, main_thread_and_node};
-use crate::dom::cssom_view::{forced_read, layout_node, viewport_and_page_facts};
+use crate::dom::bindings::main_thread_and_node;
+use crate::dom::bindings::{OnMainThread, may_run_script_and_node};
+use crate::dom::cssom_view::{forced_read, layout_node, page_scales};
 use crate::dom::editability::is_editable_or_editing_host;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -38,9 +40,8 @@ use crate::painting::rasterize::{RasterImage, rasterize_image};
 use crate::painting::record::paint::background::to_gfx_scaling_mode;
 use crate::painting::record::paint::gradient_resolution::resolve_gradient_paint_with_input;
 use crate::painting::record::vector_images::render_vector_image;
-use crate::painting::style_queries::handle_value;
 use crate::render_state::{DocumentHost, resolve_predefined_cursor, standard_cursor_for_css_cursor};
-use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 pub use crate::render_state::{FfiPageCursor, StandardCursor};
 
@@ -57,6 +58,7 @@ pub struct CursorTarget<'a> {
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     /// Asks the client of the page of `document` to show the Gfx::DecodedImageFrame as the cursor, unless it shows that.
     fn web_page_show_image_cursor(document: &NodeCell, frame: *const c_void, hotspot_x: i32, hotspot_y: i32);
 }
@@ -95,10 +97,10 @@ impl PaintedSource {
 /// The image of a cursor value as it was painted.
 pub(crate) struct PaintedCursor {
     // NB: This keeps the value alive, so another value cannot have the same address.
-    value: ComputedStyleValueHandle,
+    value: RetainedStyleValueData,
     source: PaintedSource,
     /// The color, and its value without the rounding, which relative colors in a gradient start from.
-    current_color: (u32, ComputedStyleValueHandle),
+    current_color: (u32, RetainedStyleValueData),
     color_scheme: u8,
     device_pixels_per_css_pixel: f64,
     frame: ImageFrameHandle,
@@ -108,7 +110,7 @@ pub(crate) struct PaintedCursor {
 /// of an element without one where it is the invalid slot. The image is painted for the box in `painted_for`, or for the
 /// parent of the owner where that is the invalid slot. Answers whether there is an image to show.
 fn show_image_cursor(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     host: &DocumentHost,
     cursor: &ComputedCursor,
@@ -116,7 +118,7 @@ fn show_image_cursor(
     owner: NodeSlotId,
     painted_for: NodeSlotId,
 ) -> bool {
-    let value = handle_value(&cursor.cursor).expect("a cursor value is there");
+    let value = cursor.cursor.optional_data().expect("a cursor value is there");
     let Some(image) = style_cursor_image(host, owner, index, value) else {
         return false;
     };
@@ -131,7 +133,7 @@ fn show_image_cursor(
     };
     // A cursor image is not embedded by any element, so it follows the page's own preference.
     let color_scheme = preferred_color_scheme(document);
-    let device_pixels_per_css_pixel = viewport_and_page_facts(document).device_pixels_per_css_pixel;
+    let device_pixels_per_css_pixel = page_scales(document).device_pixels_per_css_pixel;
 
     let painted_cursors = &host.host_tables().painted_cursors;
     let Some((current_color, kept_frame, gradient)) = host.read_rows(forced_read(), false, |rows| {
@@ -142,7 +144,7 @@ fn show_image_cursor(
             .borrow()
             .iter()
             .find(|painted| {
-                painted.value.pointer == cursor.cursor.pointer
+                painted.value.pointer() == cursor.cursor.pointer()
                     && painted.source.is(&image.content)
                     && painted.current_color == current_color
                     && painted.color_scheme == color_scheme
@@ -207,7 +209,7 @@ fn show_image_cursor(
 
 /// How to rasterize the image data at `size`.
 fn raster_image_of(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     image_data: DecodedImageDataRef,
     size: IntSize,
     color_scheme: u8,
@@ -264,7 +266,7 @@ fn cursor_list(style: ComputedValuesView<'_>, shows_text: bool) -> CursorList {
 
 /// The predefined cursor of the list, or none where the client shows the image of one of its values.
 fn show_cursor(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     host: &DocumentHost,
     list: CursorList,
@@ -308,7 +310,7 @@ fn is_over_text_control(node: NodeRef) -> bool {
 /// The predefined cursor to show over `target` in the layout of `document`, or none where the client was asked to show an
 /// image instead.
 pub fn cursor_over(cx: impl OnMainThread, document: &NodeCell, target: &CursorTarget<'_>) -> Option<StandardCursor> {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     let Some(host) = host_if_made(document) else {
         return Some(StandardCursor::Arrow);
     };

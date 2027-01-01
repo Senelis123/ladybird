@@ -15,8 +15,6 @@
 #include <LibCompositing/Types.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
-#include <LibGC/Weak.h>
-#include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
@@ -80,7 +78,6 @@ public:
     GC::Ptr<GC::ForeignCell> pointers_if_created() const { return m_pointers; }
     bool should_ignore_device_input_event() const;
 
-    EventResult insert_replacement_text(Utf16String const&);
     GC::Ptr<DOM::Range> dictionary_lookup_range_at(CSSPixelPoint visual_viewport_position);
     void update_hover_at_last_known_mouse_position();
     void update_hover_from_embedder(Optional<CSSPixelPoint> position, CSSPixelPoint screen_position, unsigned buttons, unsigned modifiers);
@@ -106,17 +103,13 @@ public:
     // Call as the compositor reports a frame of a transform animation it runs that moved content under the pointer at
     // rest, or away from it. The hover follows with the animations sampled at the frame's time.
     void note_animated_content_moved_under_pointer(i64 frame_time_nanoseconds);
-    GC::Ptr<DOM::Node> target_node_for_mouse_position(CSSPixelPoint);
+    UniqueNodeID element_id_at_mouse_position(CSSPixelPoint);
 
     // The compositor left a key behind that it scrolled for later input since, which scrolls nothing anymore.
     EventResult handle_keydown(Web::KeyEvent const&, bool was_left_behind_by_compositor);
     EventResult handle_keyup(Web::KeyEvent const&);
-    struct KeyboardScrollSnapshot {
-        Compositing::KeyboardScrollState state;
-        Vector<GC::Weak<DOM::EventTarget>> event_path;
-        GC::Weak<DOM::Node> scroll_target;
-    };
-    KeyboardScrollSnapshot keyboard_scroll_snapshot() const;
+    // What the compositor scrolls for keys, for a frame of the active document, see Rust/src/html/keyboard_scroll.rs.
+    Compositing::KeyboardScrollState take_keyboard_scroll_state(DOM::Document&) const;
 
     // A step of the handling of a key in the document, see Rust/src/html/key_input.rs.
     static DOM::RustFFI::EventResult key_input_step(DOM::Node* document, DOM::RustFFI::EventHandlerStep, u32 modifiers);
@@ -132,8 +125,6 @@ public:
     void handle_gamepad_disconnected(Gamepad::GamepadHandle);
 
     void process_auto_scroll(double frame_timestamp);
-
-    bool is_handling_mouse_selection() const { return mouse_state().is_selecting; }
 
     void read_selection_drag_for_lanes(Layout::RustFFI::SelectionDragForLanes&) const;
 

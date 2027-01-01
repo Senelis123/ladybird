@@ -14,24 +14,25 @@ use core::ptr::NonNull;
 use libgc_api::Trace;
 use libgfx_rust::{AffineTransform, FloatPoint, FloatRect};
 
-use super::bindings::{OnMainThreadByContract, main_thread_and_node};
+use super::bindings::OnMainThreadByContract;
 use super::cssom_view::{
-    PendingScrollEventType, append_pending_scroll_event_at, forced_read, viewport_and_page_facts, viewport_rect,
+    PendingScrollEventType, append_pending_scroll_event_at, forced_read, page_scales, viewport_rect,
 };
 use super::dispatch;
 use super::document::{
     is_fully_active, update_layout_for_viewport_scroll_offset_of, update_layout_that_sizes_viewport_of,
 };
 use super::event_target::{EventTargetCell, EventTargetMember, EventTargetRef};
-use super::hooks;
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
 use super::trace::WrappableMember;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels, FfiCssPixelPoint};
+use crate::dom::document::request_frame_for_pending_repaint;
 use crate::painting::ffi::{render_state_has_visual_context_tree, update_visual_viewport_transform};
 use crate::painting::host::FfiVisualContextTreeInputs;
-use crate::painting::paint_changes::render_state_visual_context_request_full_rebuild;
+use crate::painting::paint_changes::visual_context_request_full_rebuild;
 use crate::painting::visual_context::dirty::VisualContextUpdateScope;
+use crate::stage::MayRunScript;
 use crate::stage::{MainThread, OnMainThread};
 
 const MIN_ALLOWED_SCALE: f64 = 1.0;
@@ -113,7 +114,7 @@ pub(crate) fn visual_context_tree_inputs(
 /// The visual viewport of a document that the caller keeps alive.
 /// https://drafts.csswg.org/cssom-view/#visualviewport
 pub struct DocumentVisualViewport {
-    main_thread: MainThread<'static>,
+    main_thread: MayRunScript<'static>,
     document: NodeRef,
 }
 
@@ -126,8 +127,10 @@ struct Sizes {
 
 impl DocumentVisualViewport {
     pub fn of(cx: impl OnMainThread, document: &NodeCell) -> Self {
-        let (main_thread, document) = main_thread_and_node(cx, document);
-        Self { main_thread, document }
+        Self {
+            main_thread: MayRunScript::of(cx),
+            document: crate::dom::bindings::node(cx, document),
+        }
     }
 
     fn state(&self) -> &VisualViewportState {
@@ -258,14 +261,14 @@ impl DocumentVisualViewport {
         if let Some(host) = self.document.document_core().style_engine_host() {
             let read = host.begun_read_of_script_call(forced_read());
             if self.document.cpp_flags().is_rendered() && render_state_has_visual_context_tree(host, read) {
-                let device_pixels_per_css_pixel = viewport_and_page_facts(self.document).device_pixels_per_css_pixel;
+                let device_pixels_per_css_pixel = page_scales(self.document).device_pixels_per_css_pixel;
                 let inputs = visual_context_tree_inputs(self.document, device_pixels_per_css_pixel, false);
                 update_visual_viewport_transform(host, read, inputs);
             } else {
-                render_state_visual_context_request_full_rebuild(host, VisualContextUpdateScope::FreshTree);
+                visual_context_request_full_rebuild(host, VisualContextUpdateScope::FreshTree);
             }
         }
-        hooks::request_frame_for_pending_repaint(&mut self.main_thread, self.document);
+        request_frame_for_pending_repaint(self.document);
     }
 
     fn append_pending_scroll_event(&mut self, event_type: PendingScrollEventType) {
@@ -485,26 +488,16 @@ pub unsafe extern "C" fn rust_dom_visual_viewport_metrics(document: &NodeCell) -
 }
 
 /// Whether a viewport of `document` changed size since its resize steps ran last.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_has_resize_steps_to_run(document: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut visual_viewport = unsafe { visual_viewport_of(document) };
+pub(crate) fn has_resize_steps_to_run(_: &mut MainThread<'_>, document: NodeRef) -> bool {
+    // SAFETY: The document is live, and the token shows that this is the main thread.
+    let mut visual_viewport = unsafe { visual_viewport_of(document.cell()) };
     Some(visual_viewport.sizes()) != visual_viewport.last_sizes()
 }
 
 /// Runs the resize steps of `document`. Can run script.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_run_the_resize_steps(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { visual_viewport_of(document) }.run_the_resize_steps();
+pub(crate) fn run_the_resize_steps(_: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The document is live, and the token shows that this is the main thread.
+    unsafe { visual_viewport_of(document.cell()) }.run_the_resize_steps();
 }
 
 /// Records the sizes of the viewports of `document` as those its resize steps saw last, unless they ran already.

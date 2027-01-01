@@ -12,25 +12,31 @@ use crate::dom::layout_invalidation::{LayoutUpdateReason, set_needs_layout_updat
 use crate::html::image_provider::push_shown_image_paint_facts;
 use core::cell::{Cell, RefCell};
 
+use ak::{Generation, GenerationCounter};
 use libgc_api::Trace;
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
 
 use crate::dom::dispatch::{ERROR, LOAD, fire_an_event};
-use crate::dom::document::is_temporary_document_for_fragment_parsing;
+use crate::dom::document::{is_fully_active, is_temporary_document_for_fragment_parsing};
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::as_element;
+use crate::dom::hooks::{
+    IMAGE_REQUEST_STATE_BROKEN, IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE, IMAGE_REQUEST_STATE_UNAVAILABLE,
+};
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::html::event_loop::task::{TaskSource, queue_an_element_task};
 use crate::html::hyperlink::{href_or_xlink_href_value, svg_href_after_change};
-use crate::html::image::CORS_SETTING_NO_CORS;
+use crate::html::image::{CORS_SETTING_NO_CORS, ImageDecodeFacts};
 use crate::html::image_hooks::{self, ImageElementFetchEnd};
 use crate::html::image_provider::{
     ElementImage, SharedResourceRequestRef, fetch_image, shared_resource_request_for_url,
 };
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::TreeChange;
 use crate::svg::use_element::{ensure_svg_image_state, svg_image_state};
 
 #[derive(Clone, Copy)]
@@ -51,6 +57,8 @@ pub(crate) struct ImageElementState {
     image: ElementImage,
     load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
     current_fetch_id: Cell<u64>,
+    /// Tells the image requests of the element apart, which change as soon as its URL does.
+    request_generation: GenerationCounter,
     pending_event: Cell<Option<PendingEvent>>,
     current_event_task_id: Cell<u64>,
     /// Whether the current fetch ended without an image.
@@ -75,13 +83,35 @@ pub(crate) fn is_broken(image: NodeRef) -> bool {
     svg_image_state(image).is_some_and(|state| state.is_broken.get())
 }
 
+/// What decode() on `image`, an SVG image element, needs to know. An element without a URL to fetch counts as broken.
+pub(crate) fn decode_facts(image: NodeRef) -> ImageDecodeFacts {
+    let state = svg_image_state(image);
+    let shared_resource_request = resource_request(image);
+    let image_data = state.and_then(|state| state.image.image_data());
+    ImageDecodeFacts {
+        shared_resource_request,
+        node_document_is_fully_active: is_fully_active(image.document()),
+        has_lazy_load_resumption_steps: false,
+        starts_requests_at_once: true,
+        state: if shared_resource_request.is_none() || is_broken(image) {
+            IMAGE_REQUEST_STATE_BROKEN
+        } else if image_data.is_some() {
+            IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE
+        } else {
+            IMAGE_REQUEST_STATE_UNAVAILABLE
+        },
+        image_data,
+        serial: state.map_or(Generation::NEVER, |state| state.request_generation.current()),
+    }
+}
+
 pub(crate) fn finalize(image: NodeRef) {
     if let Some(state) = svg_image_state(image) {
         state.image.unregister_client(image);
     }
 }
 
-pub(crate) fn adopting_steps(main_thread: &mut MainThread<'_>, image: NodeRef, old_document: NodeRef) {
+pub(crate) fn adopting_steps(tree: &mut TreeChange<'_, '_>, image: NodeRef, old_document: NodeRef) {
     if let Some(state) = svg_image_state(image) {
         if state.load_event_delayer.borrow().is_some() {
             state
@@ -91,19 +121,25 @@ pub(crate) fn adopting_steps(main_thread: &mut MainThread<'_>, image: NodeRef, o
 
         // NB: A task queued for the old document is dropped with it, so the new document gets the pending event instead.
         if let Some(PendingEvent { fetch_id, event }) = state.pending_event.get() {
-            fire_event_for_fetch(main_thread, image, state, fetch_id, event);
+            fire_event_for_fetch(tree, image, state, fetch_id, event);
         }
     }
 
     // NB: See process_the_url().
     if is_temporary_document_for_fragment_parsing(old_document) {
-        let href = href_or_xlink_href_value(as_element(main_thread, image)).map(|value| value.to_utf16_string());
-        process_the_url(main_thread, image, href);
+        tree.owe(
+            |main_thread, image| {
+                let href =
+                    href_or_xlink_href_value(as_element(main_thread, image)).map(|value| value.to_utf16_string());
+                process_the_url(main_thread, image, href);
+            },
+            image,
+        );
     }
 }
 
 pub(crate) fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     image: NodeRef,
     name: &QualifiedNameImpl,
     _old_value: Option<BorrowedString>,
@@ -122,7 +158,7 @@ pub(crate) fn attribute_change_steps(
 }
 
 // https://svgwg.org/svg2-draft/linking.html#processingURL
-fn process_the_url(main_thread: &mut MainThread<'_>, image: NodeRef, href: Option<ak::Utf16String>) {
+fn process_the_url(main_thread: &mut MayRunScript<'_>, image: NodeRef, href: Option<ak::Utf16String>) {
     // AD-HOC: An element in a temporary document for fragment parsing does not fetch anything, so that markup parsed
     //         into such a document, for example by the Sanitizer API, causes no network requests for elements that
     //         are never inserted anywhere. The URL is processed once the element is adopted into another document.
@@ -144,6 +180,7 @@ fn abandon_the_current_fetch(main_thread: &mut MainThread<'_>, image: NodeRef, s
     //         not fire events or keep delaying the load event, and an image that has already loaded is no longer the
     //         element's image.
     state.current_fetch_id.set(state.current_fetch_id.get() + 1);
+    state.request_generation.advance();
     state.load_event_delayer.replace(None);
     state.is_broken.set(false);
     if state.image.resource_request().is_none() {
@@ -161,7 +198,7 @@ fn image_changed(main_thread: &mut MainThread<'_>, image: NodeRef) {
 }
 
 // https://svgwg.org/svg2-draft/linking.html#processingURL-fetch
-fn fetch_the_document(main_thread: &mut MainThread<'_>, image: NodeRef, state: &ImageElementState, url: &Url) {
+fn fetch_the_document(main_thread: &mut MayRunScript<'_>, image: NodeRef, state: &ImageElementState, url: &Url) {
     // NB: Replacing the delayer releases the one held for the previous request, so the document only waits for the
     //     current request.
     state
@@ -171,6 +208,7 @@ fn fetch_the_document(main_thread: &mut MainThread<'_>, image: NodeRef, state: &
     state.image.set_resource_request(image, Some(resource_request));
     let fetch_id = state.current_fetch_id.get() + 1;
     state.current_fetch_id.set(fetch_id);
+    state.request_generation.advance();
     state.is_broken.set(false);
     record_replaced_content_input(main_thread, image);
     fetch_image(main_thread, image, resource_request, fetch_id);
@@ -219,6 +257,7 @@ fn process_an_image_that_finished_loading(main_thread: &mut MainThread<'_>, imag
     let url = ak::Utf16String::from_utf8(href.serialize(ExcludeFragment::No));
     (image_hooks::hooks(main_thread).process_an_image_that_finished_loading)(
         image.cell(),
+        0,
         url,
         state.image.image_data(),
     );
@@ -246,7 +285,7 @@ fn fire_event_for_fetch(
 }
 
 /// Runs the task `task_id` that fire_event_for_fetch() queued for `image`.
-fn fire_pending_event(main_thread: &mut MainThread<'_>, image: NodeRef, task_id: u64) {
+fn fire_pending_event(main_thread: &mut MayRunScript<'_>, image: NodeRef, task_id: u64) {
     let state = svg_image_state(image).expect("an image element that fetched has its state");
     if task_id != state.current_event_task_id.get() {
         return;

@@ -247,20 +247,6 @@ pub(super) fn bump_character_data_version(main_thread: &mut MainThread<'_>, node
     bump_tree_version(main_thread, node, TreeVersions::set_character_data_version);
 }
 
-/// Moves the DOM tree version of the tree `node` is in, for DOM::Node.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_bump_dom_tree_version(node: EntryNode<'_>) {
-    let (mut main_thread, node) = node.enter();
-    bump_dom_tree_version(&mut main_thread, node);
-}
-
-/// See [`dom_tree_version`], for DOM::Node.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_dom_tree_version(node: EntryNode<'_>) -> u64 {
-    let (_, node) = node.enter();
-    dom_tree_version(node)
-}
-
 /// Starts both version counters of the tree `shadow_root` heads over, with a stamp no tree has had, as it leaves the
 /// document whose counters its tree followed while it was connected.
 pub(super) fn restart_tree_versions(main_thread: &mut MainThread<'_>, shadow_root: NodeRef) {
@@ -292,14 +278,15 @@ mod tests {
     use super::super::node_core::NodeType;
     use super::super::test_tree;
     use super::*;
+    use crate::stage::MayRunScript;
 
     #[test]
     fn a_change_moves_the_version_of_the_tree_it_is_in_only() {
-        let mut main_thread = MainThread::for_test();
+        let mut main_thread = MayRunScript::for_test();
         let [root, other_root] = [NodeType::DOCUMENT_FRAGMENT_NODE; 2]
             .map(|node_type| NodeRef::from(test_tree::node(&main_thread, node_type)));
         let child = NodeRef::from(test_tree::node(&main_thread, NodeType::ELEMENT_NODE));
-        insert_child(&mut main_thread, root, child, None);
+        main_thread.change_tree(|tree| insert_child(tree, root, child, None));
         let before = (dom_tree_version(root), dom_tree_version(other_root));
 
         bump_dom_tree_version(&mut main_thread, child);
@@ -311,7 +298,7 @@ mod tests {
 
     #[test]
     fn trees_whose_root_is_an_element_share_the_versions_their_document_keeps_for_them() {
-        let mut main_thread = MainThread::for_test();
+        let mut main_thread = MayRunScript::for_test();
         let [document, other_document] =
             [NodeType::DOCUMENT_NODE; 2].map(|node_type| test_tree::node(&main_thread, node_type));
         let [root, child, sibling_root, other_root] =
@@ -322,7 +309,7 @@ mod tests {
         test_tree::set_document(other_root, other_document);
         let [document, root, child, sibling_root, other_root] =
             [document, root, child, sibling_root, other_root].map(NodeRef::from);
-        insert_child(&mut main_thread, root, child, None);
+        main_thread.change_tree(|tree| insert_child(tree, root, child, None));
         let before = (dom_tree_version(document), dom_tree_version(other_root));
 
         bump_dom_tree_version(&mut main_thread, child);

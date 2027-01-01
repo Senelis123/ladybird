@@ -16,7 +16,6 @@
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/StyleValueRustFFI.h>
 #include <LibWebCommon/CSS/SizeWithAspectRatio.h>
 
 namespace Web::CSS {
@@ -44,28 +43,6 @@ void StyleEngineFFI::web_css_request_frame(DOM::Node const* node)
     document.page().client().request_frame();
 }
 
-void StyleEngineFFI::web_css_enter_style_stabilization_epoch(DOM::Node const*)
-{
-    HTML::ForbidScript::begin(HTML::main_thread_event_loop());
-    HTML::main_thread_event_loop().defer_microtask_checkpoints();
-}
-
-void StyleEngineFFI::web_css_leave_style_stabilization_epoch(DOM::Node const*)
-{
-    HTML::main_thread_event_loop().resume_microtask_checkpoints();
-    HTML::ForbidScript::end(HTML::main_thread_event_loop());
-}
-
-void StyleEngineFFI::web_html_forbid_script()
-{
-    HTML::ForbidScript::begin(HTML::main_thread_event_loop());
-}
-
-void StyleEngineFFI::web_html_allow_script()
-{
-    HTML::ForbidScript::end(HTML::main_thread_event_loop());
-}
-
 bool StyleEngineFFI::web_css_streams_rule_writes(DOM::Node const* document_node)
 {
     auto& document = document_of(document_node);
@@ -83,14 +60,6 @@ void StyleEngineFFI::web_css_for_each_user_style_source(DOM::Node const* documen
     auto top_level_origin = document.relevant_settings_object().top_level_origin().value_or(origin);
     for (auto const& selector : current_loader_config()->config.site_compatibility->data.selectors_to_hide(top_level_origin, origin))
         callback(context, FfiUserStyleSource::SelectorToHide, Utf16String::from_utf8(selector).into_raw());
-}
-
-void StyleEngineFFI::web_css_set_needs_to_record_display_list(DOM::Node* document, DisplayListInvalidation invalidate)
-{
-    static_assert(to_underlying(DisplayListInvalidation::No) == to_underlying(InvalidateDisplayList::No));
-    static_assert(to_underlying(DisplayListInvalidation::PaintCommands) == to_underlying(InvalidateDisplayList::PaintCommands));
-    static_assert(to_underlying(DisplayListInvalidation::PaintCommandsAndHitTestList) == to_underlying(InvalidateDisplayList::PaintCommandsAndHitTestList));
-    as<DOM::Document>(*document).set_needs_to_record_display_list(static_cast<InvalidateDisplayList>(invalidate));
 }
 
 void StyleEngineFFI::web_css_prepare_to_disconnect(DOM::Node const* node)

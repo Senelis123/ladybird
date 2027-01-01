@@ -958,10 +958,11 @@ void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activa
     auto fallback_url = source_tab.url();
 
     if (history.has_value() && history_step.has_value()) {
-        auto step_index = history->used_steps.find_first_index(*history_step);
-        if (!step_index.has_value())
+        // NB: The snapshot has no steps of frames. At one of them, the tab displays the last entry before it.
+        auto step_of_tab = history->used_steps.last_matching([&](auto step) { return step <= *history_step; });
+        if (!step_of_tab.has_value())
             return;
-        history->current_used_step_index = *step_index;
+        history->current_used_step_index = history->used_steps.find_first_index(*step_of_tab).value();
 
         auto top_level_entry = history->entries.last_matching([&](auto const& entry) { return entry.step <= *history_step; });
         if (top_level_entry.has_value())
@@ -1327,7 +1328,7 @@ void BrowserWindow::initialize_tab_view(Tab* tab)
         report_window_to_hub();
     });
 
-    QObject::connect(&tab->view(), &WebContentView::urls_dropped, this, [this](auto& dropped_urls) {
+    QObject::connect(&tab->view(), &WebContentView::urls_dropped, this, [this, tab](auto& dropped_urls) {
         Vector<URL::URL> urls;
         for (auto const& dropped_url : dropped_urls) {
             if (auto url = ak_url_from_qurl(dropped_url); url.has_value())
@@ -1336,14 +1337,14 @@ void BrowserWindow::initialize_tab_view(Tab* tab)
         if (urls.is_empty())
             return;
 
-        m_current_tab->view().load_from_user_input(urls[0]);
+        tab->view().load_from_user_input(urls[0]);
 
         for (size_t i = 1; i < urls.size(); ++i) {
             auto const& url = urls[i];
             if (WebView::is_url_handled_internally(url))
                 new_tab_from_url(url, Web::HTML::ActivateTab::No, TabLocation::end());
             else
-                m_current_tab->view().open_url_in_new_tab(url, Web::HTML::ActivateTab::No);
+                tab->view().open_url_in_new_tab(url, Web::HTML::ActivateTab::No);
         }
     });
 
@@ -2414,14 +2415,7 @@ void BrowserWindow::toggle_window_maximized()
 
 bool BrowserWindow::start_window_move()
 {
-    auto* handle = windowHandle();
-    if (!handle)
-        return false;
-#if defined(AK_OS_MACOS)
-    if (start_appkit_window_drag(*this))
-        return true;
-#endif
-    return handle->startSystemMove();
+    return m_tabs_container->start_window_move();
 }
 
 void BrowserWindow::set_always_on_top(bool always_on_top)
@@ -2764,9 +2758,8 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
         if (auto edges = resize_edges_for_position(position); edges & (Qt::LeftEdge | Qt::RightEdge)) {
             // NB: Even if the resize does not start, a press here must not reach the button and close the window.
             if (is_press) {
-                auto* handle = windowHandle();
-                if (handle && event->type() == QEvent::MouseButtonPress && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton)
-                    handle->startSystemResize(edges);
+                if (event->type() == QEvent::MouseButtonPress && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton)
+                    m_tabs_container->start_window_resize(edges);
                 return true;
             }
             is_button = false;
@@ -2790,11 +2783,8 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
 
     auto edges = uses_client_side_decorations() ? resize_edges_for_position(position) : Qt::Edges {};
     if (event->type() == QEvent::MouseButtonPress && !isMaximized() && !isFullScreen()) {
-        if (edges != Qt::Edges {}) {
-            auto* handle = windowHandle();
-            if (handle && handle->startSystemResize(edges))
-                return true;
-        }
+        if (edges != Qt::Edges {} && m_tabs_container->start_window_resize(edges))
+            return true;
     }
 
     if (is_empty_window_drag_region(*widget, mouse_event->position().toPoint()) && !isFullScreen()) {

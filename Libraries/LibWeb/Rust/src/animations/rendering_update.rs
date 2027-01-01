@@ -28,6 +28,7 @@ use crate::dom::entry_node::EntryNode;
 use crate::dom::node_object_hooks::with_temporary_execution_context;
 use crate::dom::node_ref::NodeRef;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// Samples the effects whose animated style the next animated style update of `document` samples, in the composite order
 /// of their animations, or, where `force_throttled`, those of every animation associated with it that is not idle,
@@ -35,7 +36,7 @@ use crate::stage::MainThread;
 /// asked for unless `force_throttled`. `has_throttled` is whether an earlier update left a throttled effect unsampled.
 /// Answers whether one is left unsampled now, or nothing where there were no effects to sample.
 pub(super) fn sample_effects(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     force_throttled: bool,
     has_throttled: bool,
@@ -105,7 +106,7 @@ pub(super) fn sample_effects(
             if is_only_animation_of_target(animation) {
                 continue;
             }
-            run_procedure(animation, |procedures| {
+            run_procedure(main_thread, animation, |procedures| {
                 procedures.leave_target_if_inert();
             });
         }
@@ -221,10 +222,14 @@ pub(super) fn request_observation_samples(
     }
 }
 
-/// Whether animations are associated with `document`.
 #[unsafe(no_mangle)]
 pub extern "C" fn animations_document_has_associated_animations(document: EntryNode<'_>) -> bool {
     let (_, document) = document.enter();
+    document_has_associated_animations(document)
+}
+
+/// Whether animations are associated with `document`.
+pub(crate) fn document_has_associated_animations(document: NodeRef) -> bool {
     // SAFETY: The document is live, and the borrow ends here.
     unsafe { &mut *animations_of(document) }
         .set_mut(DocumentAnimationSetKind::Associated)
@@ -235,9 +240,7 @@ pub extern "C" fn animations_document_has_associated_animations(document: EntryN
 
 /// Whether a scroll timeline is associated with `document`, or an animation looked up the timelines its elements
 /// declare by name.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_document_has_scroll_timelines(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
+pub(crate) fn has_scroll_timelines(document: NodeRef) -> bool {
     // SAFETY: The document is live, and the borrow ends with this function.
     let animations = unsafe { &*animations_of(document) };
     animations.named_timelines.is_some()
@@ -347,14 +350,26 @@ pub extern "C" fn animations_document_run_pending_css_play_tasks(
     document: EntryNode<'_>,
     ends_rendering_update: EndsRenderingUpdate,
 ) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
+    run_pending_css_play_tasks(&mut main_thread, document, ends_rendering_update);
+}
+
+pub(crate) fn run_pending_css_play_tasks(
+    main_thread: &mut MayRunScript<'_>,
+    document: NodeRef,
+    ends_rendering_update: EndsRenderingUpdate,
+) {
     // NB: A play task resolves the animation's ready promise.
-    with_temporary_execution_context(&mut main_thread, document, |_| {
-        run_pending_css_play_tasks(document, ends_rendering_update);
+    with_temporary_execution_context(main_thread, document, |main_thread| {
+        run_pending_css_play_tasks_of(main_thread, document, ends_rendering_update);
     });
 }
 
-fn run_pending_css_play_tasks(document: NodeRef, ends_rendering_update: EndsRenderingUpdate) {
+fn run_pending_css_play_tasks_of(
+    main_thread: &mut MayRunScript<'_>,
+    document: NodeRef,
+    ends_rendering_update: EndsRenderingUpdate,
+) {
     let animations = animations_of(document);
     // SAFETY: The document is live, and the borrow ends here.
     let timelines = unsafe { &*animations }.timelines.clone();
@@ -386,7 +401,7 @@ fn run_pending_css_play_tasks(document: NodeRef, ends_rendering_update: EndsRend
             roots.keep_alive(animation);
         }
         for animation in &pending {
-            run_procedure(animation, |procedures| {
+            run_procedure(main_thread, animation, |procedures| {
                 procedures.run_pending_play_task_if_ready();
             });
         }
@@ -418,12 +433,7 @@ pub extern "C" fn animations_document_set_css_animations_begin(
 /// Whether an animation associated with a timeline of `document` has a rendering
 /// update hold the tasks of the document until the whole of it has run: any, where the update did not take in the style
 /// of the document, or else one the update makes ready or one the compositor runs, which the update's frame publishes.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_document_timelines_hold_rendering_update_tasks(
-    document: EntryNode<'_>,
-    style_taken_in: bool,
-) -> bool {
-    let (_, document) = document.enter();
+pub(crate) fn timelines_hold_rendering_update_tasks(document: NodeRef, style_taken_in: bool) -> bool {
     // SAFETY: The document is live, and the borrow ends with this function.
     let animations = unsafe { &*animations_of(document) };
     animations.timelines.iter().any(|timeline| {

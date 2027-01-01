@@ -57,6 +57,7 @@
 #include <LibWebCommon/Page/ViewportIsFullscreen.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
+#include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 #include <LibWebCommon/ServiceWorker/CacheStorageTypes.h>
 #include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 #include <LibWebCommon/StorageAPI/StorageAreaId.h>
@@ -67,6 +68,7 @@
 #include <LibWebCommon/WebDriver/UserPrompt.h>
 #include <LibWebCommon/WebExtensions/ContentScriptsCodecs.h>
 #include <LibWebCommon/WebExtensions/ExtensionViewType.h>
+#include <LibWebCommon/WebLocks/WebLockMessages.h>
 #include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <LibWebCommon/WebView/Attribute.h>
 #include <LibWebCommon/WebView/BrowsingBehavior.h>
@@ -77,6 +79,15 @@
 #include <LibWebCommon/WebView/Geolocation.h>
 #include <LibWebCommon/WebView/PageInfo.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
+
+struct WebView::PageOptions {
+    String user_agent;
+    Web::NavigatorCompatibilityMode navigator_compatibility_mode;
+    bool scripting_enabled;
+    bool blocks_pop_ups;
+    bool shows_line_box_borders;
+    bool shows_caret_hit_test_debug_overlay;
+}
 
 endpoint WebContentServer routed by Web::PageId page_id
 {
@@ -108,7 +119,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     connect_to_web_ui(Web::PageId page_id, IPC::ChannelEnd<WebUIServerEndpoint> end) =|
     connect_to_request_server(IPC::ChannelEnd<RequestClientEndpoint> end, int client_id, Optional<Utf16String> top_level_site) =|
     connect_to_test_endpoint(IPC::ChannelEnd<WebContentTestServerEndpoint> end) =|
-    connect_to_compositor_process(IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id) =|
+    connect_to_compositor_process(i32 connection_id, IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id) =|
     compositor_process_reconnected() =|
     set_site_compatibility_data(JsonValue data) =|
     set_permission_snapshot(Web::Permissions::PermissionSnapshot snapshot) =|
@@ -162,7 +173,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     unfullscreen_navigable_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     container_unfullscreen_complete(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     run_traversable_close_unload_task(Web::PageId page_id) =|
-    update_nonchanging_navigable_history_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, u64 script_history_length, u64 script_history_index) => async ()
+    update_nonchanging_navigable_history_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, u64 script_history_length, u64 script_history_index, Optional<Web::HTML::SessionHistoryEntryIdentity> oldest_entry) => async ()
     complete_history_operation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HistoryOperationOutcome outcome, Optional<i32> target_entry_step, u64 session_history_entry_count) =|
 
     set_viewport(Web::PageId page_id, Web::DevicePixelSize size, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen) =|
@@ -183,6 +194,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     gamepad_disconnected(Web::Gamepad::GamepadHandle handle) =|
     gamepad_states_changed() =|
 
+    set_page_options(Web::PageId page_id, WebView::PageOptions options) =|
     debug_request(Web::PageId page_id, ByteString request, ByteString argument) =|
     get_source(Web::PageId page_id) =|
     inspect_dom_tree(Web::PageId page_id) => async (String dom_tree)
@@ -262,13 +274,13 @@ endpoint WebContentServer routed by Web::PageId page_id
     get_selected_text(Web::PageId page_id) => async (ByteString selection)
     generate_text_fragment_url(Web::PageId page_id, u64 generation_id) => async (Optional<URL::URL> url)
     get_dictionary_lookup(Web::PageId page_id, Optional<Web::DevicePixelPoint> position) => async (Optional<WebView::DictionaryLookup> lookup)
-    copy_selection(Web::PageId page_id) =|
-    cut_selection(Web::PageId page_id) =|
-    select_all(Web::PageId page_id) =|
-    undo(Web::PageId page_id) =|
-    redo(Web::PageId page_id) =|
+    copy_selection(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) =|
+    cut_selection(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) =|
+    select_all(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) =|
+    undo(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) =|
+    redo(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) =|
     paste(Web::PageId page_id, Utf16String text) =|
-    paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) =|
+    paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data, Optional<Web::HTML::CrossProcessId> only_document) =|
     set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) =|
     commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
     unmark_text_from_input_method(Web::PageId page_id) =|
@@ -352,6 +364,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_document_cookie_version_index(Web::PageId page_id, i64 document_id, Core::SharedVersionIndex document_index) =|
     cookies_changed(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<HTTP::Cookie::Cookie> cookies) =|
     broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) =|
+    web_lock_notice(Web::WebLocks::LockNotice notice) =|
     service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source) =|
     service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker) =|
     service_worker_update_found(u64 registration_id) =|
@@ -366,10 +379,8 @@ endpoint WebContentServer routed by Web::PageId page_id
     did_worker_agent_close(Web::HTML::WorkerAgentOwnerToken owner_token) =|
     did_worker_agent_die(Web::HTML::WorkerAgentOwnerToken owner_token) =|
 
-    request_close(Web::PageId page_id) =|
-    request_close_without_prompting(Web::PageId page_id) =|
+    traversable_close_requested(Web::PageId page_id) =|
     traversable_close_canceled(Web::PageId page_id) =|
-    force_close(Web::PageId page_id) =|
 
     exit_fullscreen(Web::PageId page_id) =|
 

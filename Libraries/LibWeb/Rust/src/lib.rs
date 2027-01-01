@@ -18,7 +18,6 @@ pub(crate) mod cow_column;
 pub(crate) mod cow_map;
 pub mod encoding_declaration_prescan;
 pub mod encoding_detection;
-#[cfg(not(test))]
 pub mod encoding_sniffing;
 pub(crate) mod fork;
 pub(crate) mod fork_vec;
@@ -30,9 +29,11 @@ pub(crate) use libweb_css_parser::heap_size;
 #[cfg(test)]
 #[path = "../../../../Tests/LibWeb/css_test_stubs.rs"]
 mod css_test_stubs;
-#[cfg(not(test))]
 pub mod incremental_document_parser;
 pub(crate) mod main_thread_cell;
+#[cfg(test)]
+#[path = "../../../../AK/Rust/strings_without_ak.rs"]
+mod strings_without_ak;
 // The unit tests link the C++ libraries through it that the library's users do.
 #[cfg(test)]
 use ladybird_test_links as _;

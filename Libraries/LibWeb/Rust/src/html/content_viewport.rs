@@ -11,19 +11,18 @@
 use super::navigable::LocalNavigableRef;
 use super::navigable_container::{
     ReportedContentNavigableViewport, composited_context_of_content_navigable, content_navigable,
-    for_each_navigable_container, is_in_hidden_container, natural_size_of_shown_content_document, node_navigable,
+    for_each_navigable_container_in, is_in_hidden_container, natural_size_of_shown_content_document, node_navigable,
     report_rendering_displayed, report_used_color_scheme, report_viewport,
 };
 use crate::css::color_resolution::PREFERRED_COLOR_SCHEME_DARK;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize, CssPixels};
 use crate::css::style::sheet_input::host_if_made;
 use crate::dom::bindings::OnMainThreadByContract;
-use crate::dom::cssom_view::{forced_read, layout_node, viewport_and_page_facts, viewport_mapping_of, viewport_rect};
+use crate::dom::cssom_view::{forced_read, layout_node, page_scales, viewport_mapping_of, viewport_rect};
 use crate::dom::document::layout_is_up_to_date;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks::intersection_observation_facts;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::visual_viewport::map_from_layout_viewport;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::painting::hit_test::to_css_point;
@@ -178,23 +177,6 @@ pub(super) fn map_rect_to_page(
     }
 }
 
-fn for_each_navigable_container_in(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    mut steps: impl FnMut(&mut MainThread<'_>, NodeRef),
-) {
-    with_rooted_nodes(main_thread, |main_thread, containers| {
-        for_each_navigable_container(|container| {
-            if container.document() == document {
-                containers.push(container);
-            }
-        });
-        for &container in containers.as_slice() {
-            steps(main_thread, container);
-        }
-    });
-}
-
 /// Has the box of each navigable container in `document` paint what its content navigable composites, and returns
 /// whether any of them composites something.
 #[unsafe(no_mangle)]
@@ -224,16 +206,14 @@ pub extern "C" fn rust_html_update_paint_facts_of_navigable_containers(document:
 /// Reports what the UI process has to know of the viewport of each content navigable in `document`: it routes input
 /// over a navigable that another process hosts by the rect of its viewport in that of the local root, and tells that
 /// navigable the part of it that the top-level viewport shows.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_report_content_navigable_viewports(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
+pub(crate) fn report_content_navigable_viewports(main_thread: &mut MainThread<'_>, document: NodeRef) {
     // NB: A hit test records the display list of its own document only, so another document under the same local root
     //     may still be waiting for layout. Its containers report on the next rendering update, which lays out every
     //     document before it records.
     if !layout_is_up_to_date(document) {
         return;
     }
-    for_each_navigable_container_in(&mut main_thread, document, report_content_navigable_viewport);
+    for_each_navigable_container_in(main_thread, document, report_content_navigable_viewport);
 }
 
 /// Whether the used color scheme of `container` is dark, as its document last laid it out, or none where it has no box.
@@ -318,7 +298,7 @@ fn report_content_navigable_viewport(main_thread: &mut MainThread<'_>, container
     report_rendering_displayed(main_thread, container, displayed);
 
     // The report is in the device pixels the content is laid out in, so a change of zoom level reports again.
-    let device_pixels_per_css_pixel = viewport_and_page_facts(document).device_pixels_per_css_pixel;
+    let device_pixels_per_css_pixel = page_scales(document).device_pixels_per_css_pixel;
     let to_device_pixels = |rect: CssPixelRect| {
         [rect.x, rect.y, rect.width, rect.height]
             .map(|length: CssPixels| (length.to_double() * device_pixels_per_css_pixel) as i32)

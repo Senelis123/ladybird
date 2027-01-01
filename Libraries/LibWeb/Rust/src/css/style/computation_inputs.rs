@@ -23,7 +23,6 @@ use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
 use crate::dom::dispatch::document_with_api_base_url;
 use crate::dom::document::device_pixels_per_css_pixel_for_style;
 use crate::dom::document_shadow_roots::shadow_roots;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::node_ref::NodeRef;
 use crate::fast_hash::FastSet;
 use crate::stage::MainThread;
@@ -103,14 +102,14 @@ impl StyleSheetResourceContexts {
 /// Whether a style scope of `document` holds a `@starting-style` rule, without which every element's starting style is
 /// its after-change style.
 // OPTIMIZATION: Only a change to the document's style sheets or shadow roots moves the answer.
-fn has_starting_style_rules(document: NodeRef) -> bool {
+pub(crate) fn has_starting_style_rules(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
     let memo = host_of(document).engine_memo();
     let generation = Some(document.document_core().style_sheet_set_generation());
     if memo.starting_style_rules_checked_generation.replace(generation) != generation {
         memo.document_has_starting_style_rules.set(false);
         memo.document_has_size_dependent_starting_style.set(false);
         for scope in std::iter::once(document).chain(shadow_roots(document)) {
-            with_rule_cache(scope, |cache| {
+            with_rule_cache(main_thread, scope, |cache| {
                 let Some(cache) = cache else {
                     return;
                 };
@@ -126,16 +125,8 @@ fn has_starting_style_rules(document: NodeRef) -> bool {
     memo.document_has_starting_style_rules.get()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_document_has_starting_style_rules(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
-    has_starting_style_rules(document)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_document_has_size_dependent_starting_style(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
-    has_starting_style_rules(document)
+pub(crate) fn has_size_dependent_starting_style(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
+    has_starting_style_rules(main_thread, document)
         && host_of(document)
             .engine_memo()
             .document_has_size_dependent_starting_style
@@ -145,13 +136,15 @@ pub extern "C" fn style_engine_document_has_size_dependent_starting_style(docume
 /// Whether a style scope of `document` holds an `@function` rule.
 // OPTIMIZATION: Only a change to the document's style sheets or shadow roots moves the answer, so a style update visits
 //               them only after one, and a document with many shadow trees pays nothing per update.
-fn has_function_rules(document: NodeRef) -> bool {
+fn has_function_rules(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
     let memo = host_of(document).engine_memo();
     let generation = Some(document.document_core().style_sheet_set_generation());
     if memo.function_rules_checked_generation.replace(generation) != generation {
-        let has_function_rules = std::iter::once(document)
-            .chain(shadow_roots(document))
-            .any(|scope| with_rule_cache(scope, |cache| cache.is_some_and(|cache| cache.has_functions())));
+        let has_function_rules = std::iter::once(document).chain(shadow_roots(document)).any(|scope| {
+            with_rule_cache(main_thread, scope, |cache| {
+                cache.is_some_and(|cache| cache.has_functions())
+            })
+        });
         memo.document_has_function_rules.set(has_function_rules);
     }
     memo.document_has_function_rules.get()
@@ -170,7 +163,7 @@ pub(super) struct LentComputationInputs {
 pub(super) fn gather_computation_inputs(main_thread: &mut MainThread<'_>, document: NodeRef) -> LentComputationInputs {
     let host = host_of(document);
     let memo = host.engine_memo();
-    publish_rule_caches_of_document(document);
+    publish_rule_caches_of_document(main_thread, document);
 
     let api_document = document_with_api_base_url(document);
     let document_api_base_url = api_document.document_object().borrow_base_url();
@@ -200,10 +193,10 @@ pub(super) fn gather_computation_inputs(main_thread: &mut MainThread<'_>, docume
     // definitions. The style engine decides which of them a call names. Most documents hold none, and then no scope is
     // published.
     let mut custom_functions = Vec::new();
-    if has_function_rules(document) {
+    if has_function_rules(main_thread, document) {
         for scope in std::iter::once(document).chain(shadow_roots(document)) {
             let parent = parent_style_scope(scope);
-            with_rule_cache(scope, |cache| {
+            with_rule_cache(main_thread, scope, |cache| {
                 add_custom_functions_of_scope(
                     &mut custom_functions,
                     host,
@@ -215,7 +208,7 @@ pub(super) fn gather_computation_inputs(main_thread: &mut MainThread<'_>, docume
         }
     }
 
-    let has_starting_style_rules = has_starting_style_rules(document);
+    let has_starting_style_rules = has_starting_style_rules(main_thread, document);
     memo.last_style_update_has_starting_style_rules
         .set(has_starting_style_rules);
 

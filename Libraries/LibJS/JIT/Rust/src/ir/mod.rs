@@ -158,6 +158,10 @@ pub enum BranchCondition {
     /// The input is the `Repr::Pointer` of an object: does it have a
     /// magical length, like an array?
     MagicalLength,
+    /// Is the object at the input pointer a plain object whose keys
+    /// are all in its shape, with no indexed or unimplemented properties?
+    /// If given, its shape must be the one specified as well.
+    PlainNamedObject(Option<CellId>),
     /// The input is the `Repr::Pointer` of an object: is it extensible?
     Extensible,
     /// The input is the `Repr::Pointer` of an object: is its
@@ -189,12 +193,10 @@ pub enum BranchCondition {
     /// The input is the `Repr::Pointer` of an object: is it a typed array, of
     /// any kind, like `Op::CheckTypedArray` checks?
     TypedArray,
-    /// The input is the `Repr::Pointer` of an object: is it an array whose
-    /// prototype is the realm's `%Array.prototype%`, and do that and
-    /// `%Object.prototype%` have no indexed properties and nothing that may
-    /// interfere with indexed property access, so that indices it has no
-    /// element at read undefined?
-    PlainArrayPrototypeChain,
+    /// The input is the pointer to an object with ordinary elements.
+    /// Does it have a null prototype, or the realm's default prototype
+    /// chain with no indexed properties, so missing indices read undefined?
+    NoInheritedElements,
     /// The input is the `Repr::Pointer` of an object: is it an array whose
     /// shape has the realm's `%Array.prototype%` as its prototype and no
     /// named properties, so that it has no own `@@iterator`?
@@ -243,6 +245,17 @@ pub enum BranchCondition {
     /// The input is a tagged value: is it an accessor, whose getter is the
     /// function `getter` if there is one?
     Accessor { getter: Option<CellId> },
+}
+
+/// Which properties `ProbeHasProperty` accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyTest {
+    /// An own or inherited property, like `in`.
+    Any,
+    /// An own property, like `Object.hasOwn`.
+    Own,
+    /// An enumerable own property, like `Object.prototype.propertyIsEnumerable`.
+    Enumerable,
 }
 
 /// What `typeof` results in.
@@ -361,10 +374,22 @@ pub enum ElementsKind {
     /// access.
     Packed,
     Holey,
+    /// Like Packed and Holey but also admitting shared, immutable packed
+    /// storage. These checks suffice for loads only.
+    PackedOrShared,
+    HoleyOrShared,
     TypedArray(TypedArrayElement),
 }
 
 impl ElementsKind {
+    pub fn including_shared(self) -> Self {
+        match self {
+            Self::Packed => Self::PackedOrShared,
+            Self::Holey => Self::HoleyOrShared,
+            kind => kind,
+        }
+    }
+
     /// The representation of the elements a load produces: a `Repr::Int32`
     /// or `Repr::Float64` number for typed arrays, and a tagged value
     /// otherwise.
@@ -1064,11 +1089,12 @@ define_ops! {
             kind: VirtualObjectKind,
             allocation: NodeId,
         },
-        /// A new array of `count` packed elements, all `undefined`, of the
-        /// realm of the compiled code (see `ArrayAllocationInfo`). Like
-        /// `AllocateObject`, the node only allocates.
+        /// A new array in the compiled code's realm (see `ArrayAllocationInfo`).
+        /// Its `count` packed elements are either all `undefined` or supplied
+        /// by an immutable storage cell with exactly that many elements.
         AllocateArray {
             count: u32,
+            shared: Option<CellId>,
         },
         /// Stores input 1 into element `index` of the array in input 0, made by
         /// an `AllocateArray` with more elements, and seen by nothing but the
@@ -1149,10 +1175,17 @@ define_ops! {
         CheckShape {
             shapes: &'z [ShapeCheck],
         },
+        /// The number of named properties on the shape of the object
+        /// at input 0 (a `CellAddress`). Exits unless the shape has only
+        /// default string properties. The result can exceed i32::MAX.
+        LoadDefaultPropertyCount,
         /// Exits unless the `WatchpointSet` cell `validity` is still valid.
         CheckPrototypeChainValid {
             validity: CellId,
         },
+        /// The [[Prototype]] of input 0, or the prototype of its wrapper in the realm of `executable`
+        /// for a primitive if given. Empty where the builtin must handle the lookup, including proxies.
+        GetPrototypeOf { executable: Option<u32> },
         /// Whether the `[[Prototype]]` chain of input 0 contains input 1, like
         /// the loop of OrdinaryHasInstance: false for values that are not
         /// objects, as a `Repr::Bool`. Exits with `ExitKind::BadType` unless
@@ -1501,14 +1534,13 @@ define_ops! {
         /// registers the call clobbers and restores them afterwards, so it is no
         /// call for the register allocator. The node's value is the new length.
         CallArrayPush,
-        /// Stores the tagged input 2 at the `Repr::Int32` index input 1, below the
-        /// length of the holey elements of the array at the `Repr::Pointer` input
-        /// 0, through `RuntimeInfo::store_holey_element`, which grows the elements
-        /// where they have no room for it (or makes them a dictionary, where the
-        /// store is sparse), and makes them packed if it filled their last hole. A branch on `BranchCondition::HoleFillableArray`
-        /// established that this runs no code. It saves the registers the call
-        /// clobbers, like `CallArrayPush`.
-        CallStoreHoleyElement,
+        /// Stores the tagged input 2 at the `Repr::Int32` index input 1, below
+        /// the length of the elements at the `Repr::Pointer` input 0. The runtime
+        /// copies shared storage before writing and grows holey storage as
+        /// needed, possibly changing its kind. The index is either present
+        /// or `BranchCondition::HoleFillableArray` established that filling
+        /// a hole runs no code. Saves registers like `CallArrayPush`.
+        CallStoreIndexedElement,
 
         // For-of loops over arrays.
         /// `RuntimeInfo::open_array_iteration` of the tagged iterable input 0:
@@ -1643,16 +1675,18 @@ define_ops! {
             cache: u32,
         },
         /// Whether the object in input 0 has the property that the key in input
-        /// 1 names, as its own (`own`, like `Object.prototype.hasOwnProperty`)
-        /// or in its prototype chain too (like `in`), as a tagged boolean, where
+        /// 1 names under `test`, as a tagged boolean, where
         /// the VM can tell without running code (from its keyed lookup cache,
         /// the elements, or the runtime's lookup of objects whose lookups run no
-        /// code). The empty value otherwise, and for other values than objects.
+        /// code). Own property probes can also test primitive receivers. The
+        /// empty value otherwise.
         /// Like `ProbeKeyedCache`, it may have a for-in loop's property
         /// iterator cache address and index as inputs 2 and 3, which tell for own
         /// properties of objects of the cache's shape.
         ProbeHasProperty {
-            own: bool,
+            test: PropertyTest,
+            /// The inline storage word of a constant short string key, or zero.
+            short_name: u64,
         },
     }
 }

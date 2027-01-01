@@ -10,6 +10,7 @@
 use core::ffi::c_void;
 use core::hash::BuildHasherDefault;
 use core::ptr::NonNull;
+use libweb_rust::dom::bindings::ScriptHook;
 use std::rc::Rc;
 
 use ak::{FastHasher, Utf16FlyString, Utf16String};
@@ -56,14 +57,14 @@ use crate::html::history::HistoryHandlingBehavior;
 use crate::html::history_step_application::{
     restore_the_history_object_state, update_document_for_history_step_application,
 };
-use crate::html::navigation::{TrackerRef, tracker_from_abi};
+use crate::html::navigation::{
+    TrackerRef, navigation_of_node, set_focus_changed_during_ongoing_navigation_of_node, tracker_from_abi,
+};
 use crate::html::navigation_type::NavigationType;
 use crate::webdriver::bidi::navigation_event;
 use crate::xhr::form_data::FormData;
 
 unsafe extern "C" {
-    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state
-    fn web_html_local_navigable_save_persisted_state(navigable: *mut c_void);
     #[expect(improper_ctypes, reason = "C++ reads the entries through its own declaration")]
     fn web_html_local_navigable_finalize_a_same_document_navigation(
         navigable: *mut c_void,
@@ -219,11 +220,13 @@ pub(crate) unsafe extern "C" fn append_navigable(navigables: *mut c_void, naviga
 
 /// What the bindings do for the navigables of libweb_rust.
 pub(crate) const HOOKS: NavigationHooks = NavigationHooks {
-    create_a_new_browsing_context_and_document: create_the_browsing_context_and_document_of_a_container,
-    inform_the_navigation_api_about_aborting_navigation: |navigable| {
+    create_a_new_browsing_context_and_document: ScriptHook::new(
+        create_the_browsing_context_and_document_of_a_container,
+    ),
+    inform_the_navigation_api_about_aborting_navigation: ScriptHook::new(|navigable| {
         CppNavigable::from(navigable).inform_the_navigation_api_about_aborting_navigation(Vm::of_this_thread());
-    },
-    perform_url_and_history_update_steps_of_creation: |document, url| {
+    }),
+    perform_url_and_history_update_steps_of_creation: ScriptHook::new(|document, url| {
         let vm = Vm::of_this_thread();
         perform_url_and_history_update_steps(
             vm,
@@ -233,10 +236,36 @@ pub(crate) const HOOKS: NavigationHooks = NavigationHooks {
             HistoryHandlingBehavior::Replace,
             SameDocumentNavigationKind::UrlAndHistoryUpdateOfCreation,
         );
+    }),
+    fire_a_traverse_navigate_event: ScriptHook::new(|document, target_entry, user_involvement, check_id| {
+        let vm = Vm::of_this_thread();
+        let window = (document_of(vm, document).window()).expect("the active document of a navigable has a window");
+        window.state().navigation(vm).fire_a_traverse_navigate_event(
+            vm,
+            target_entry,
+            user_involvement,
+            Some((check_id.namespace_id, check_id.local_id)),
+        )
+    }),
+    fire_a_download_request_navigate_event: ScriptHook::new(
+        |source_element, destination_url, user_involvement, filename| {
+            let vm = Vm::of_this_thread();
+            navigation_of_node(vm, source_element).fire_a_download_request_navigate_event(
+                vm,
+                destination_url.clone(),
+                user_involvement,
+                // SAFETY: The element is live.
+                Some(unsafe { CppCell::from_raw(NonNull::from(source_element).as_ptr().cast()) }),
+                filename,
+            )
+        },
+    ),
+    set_focus_changed_during_ongoing_navigation: |node, value| {
+        set_focus_changed_during_ongoing_navigation_of_node(node, value);
     },
-    reload: |navigable| {
+    reload: ScriptHook::new(|navigable| {
         CppNavigable::from(navigable).reload(Vm::of_this_thread(), None, UserNavigationInvolvement::None, None);
-    },
+    }),
 };
 
 impl From<LocalNavigableRef> for CppNavigable {
@@ -538,10 +567,16 @@ impl CppNavigable {
             return;
         };
 
-        with_temporary_execution_context(active_window.realm(), || {
-            // 2. Let navigation be navigable's active window's navigation API.
-            let navigation = active_window.state().navigation(vm);
+        // 2. Let navigation be navigable's active window's navigation API.
+        let navigation = active_window.state().navigation(vm);
 
+        // NB: The end of the execution context below performs a microtask checkpoint if no script runs. Without a
+        //     navigate event to abort, these steps run no script, so they must not perform one either.
+        if !navigation.has_ongoing_navigate_event() {
+            return;
+        }
+
+        with_temporary_execution_context(active_window.realm(), || {
             // 3. While navigation's ongoing navigate event is not null:
             // NOTE: This is a loop, since abort the ongoing navigation can run JavaScript (e.g., via the navigateerror
             //       event), which might start a new navigation. Since such a newly-started navigation will be superseded
@@ -578,8 +613,7 @@ impl CppNavigable {
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state
     // NB: The navigable must be local.
     fn save_persisted_state(&self) {
-        // SAFETY: The navigable is live.
-        unsafe { web_html_local_navigable_save_persisted_state(self.0.as_ptr()) };
+        self.as_local_navigable_ref().save_persisted_state();
     }
 
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-same-document-navigation

@@ -964,7 +964,28 @@ impl PrimitiveString {
             .expect("a resolved string has its UTF-16 string")
     }
 
+    /// Compare with a known named property. Equal inline strings and
+    /// strings backed by the same fly string need no interning.
+    #[inline]
+    pub(crate) fn matches_property_name(&self, vm: &Vm, name: &PropertyKey) -> bool {
+        debug_assert!(!name.is_number());
+        if let Some(string) = self.resolved_utf16_string() {
+            if string.raw_identity() == name.raw_bits() {
+                return true;
+            }
+            if ak::has_short_storage(string.raw_identity()) {
+                return false;
+            }
+        }
+        self.property_key(vm) == *name
+    }
+
     pub fn property_key(&self, vm: &Vm) -> PropertyKey {
+        if let Some(string) = self.resolved_utf16_string()
+            && let Some(key) = PropertyKey::from_short_name(string)
+        {
+            return key;
+        }
         PropertyKey::from(self.fly_string(vm))
     }
 

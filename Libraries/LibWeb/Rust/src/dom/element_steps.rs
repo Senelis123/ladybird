@@ -12,6 +12,7 @@
 //! has the step, which Rust then calls into C++ for, or has none, for which Rust does nothing. A class takes the steps
 //! of the class it derives from, but for those that it lists here itself.
 
+use super::tree::shadow_including_inclusive_descendants;
 use crate::css::declaration_block::DeclaredProperty;
 
 use smallvec::SmallVec;
@@ -40,6 +41,7 @@ use super::node_class::NodeClassId;
 use super::node_ref::NodeRef;
 use super::qualified_name::QualifiedNameImpl;
 use super::rooted_nodes::RootedNodes;
+use super::rooted_nodes::with_rooted_nodes;
 use super::slots;
 use super::strings::BorrowedString;
 use super::strings::StringField;
@@ -57,6 +59,7 @@ use crate::html::details;
 use crate::html::dialog;
 use crate::html::embed;
 use crate::html::field_set;
+use crate::html::focus::FocusChange;
 use crate::html::form;
 use crate::html::form_controls;
 use crate::html::form_owner::is_form_associated_element;
@@ -103,6 +106,8 @@ use crate::html::template;
 use crate::html::title;
 use crate::mathml::presentational_hints as mathml;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::TreeChange;
 use crate::svg;
 use crate::svg::conditional_processing::conditional_processing_attributes_evaluate_to_true;
 
@@ -118,29 +123,29 @@ pub(crate) type PresentationalHintsStep = fn(Element<'_>, &mut PresentationalHin
 /// had no such attribute, which changes its value where the flag says so.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
 pub(crate) type AttributeChangeStep =
-    fn(&mut MainThread<'_>, NodeRef, &QualifiedNameImpl, Option<BorrowedString>, bool);
+    fn(&mut MayRunScript<'_>, NodeRef, &QualifiedNameImpl, Option<BorrowedString>, bool);
 
 /// The insertion steps of a class, which run after those of every node, every element and every HTML element, with the
 /// inserted node.
 /// https://dom.spec.whatwg.org/#concept-node-insert-ext
-pub(crate) type InsertionStep = fn(&mut MainThread<'_>, NodeRef);
+pub(crate) type InsertionStep = fn(&mut MayRunScript<'_>, NodeRef);
 
 /// The removing steps of a class, which run after those of every node, every element and every HTML element, with the
 /// removed node, isSubtreeRoot, oldAncestor, the parent that the removed subtree left, and the root of oldAncestor.
 /// https://dom.spec.whatwg.org/#concept-node-remove-ext
-pub(crate) type RemovingStep = fn(&mut MainThread<'_>, NodeRef, IsSubtreeRoot, NodeRef, NodeRef);
+pub(crate) type RemovingStep = fn(&mut TreeChange<'_, '_>, NodeRef, IsSubtreeRoot, NodeRef, NodeRef);
 
 /// The moving steps of a class, which run after those of every node, every element and every HTML element, with the
 /// moved node, isSubtreeRoot, and oldAncestor, the parent that the moved subtree left.
 /// https://dom.spec.whatwg.org/#concept-node-move-ext
-pub(crate) type MovingStep = fn(&mut MainThread<'_>, NodeRef, IsSubtreeRoot, NodeRef);
+pub(crate) type MovingStep = fn(&mut TreeChange<'_, '_>, NodeRef, IsSubtreeRoot, NodeRef);
 
 /// The children changed steps of a class, which run after those of every node and every element, with the node whose
 /// children changed, the kind of the change, and the child that was removed and its old previous sibling where the change
 /// removed one child.
 /// https://dom.spec.whatwg.org/#concept-node-children-changed-ext
 pub(crate) type ChildrenChangedStep =
-    fn(&mut MainThread<'_>, NodeRef, ChildrenChangeKind, Option<NodeRef>, Option<NodeRef>);
+    fn(&mut MayRunScript<'_>, NodeRef, ChildrenChangeKind, Option<NodeRef>, Option<NodeRef>);
 
 /// The kind of a change to the children of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,13 +173,13 @@ pub(crate) struct ActivationEventTarget {
 /// The activation behavior of a class, with the element, the event, and what is known of its target. Every element of
 /// a class that has activation behavior has it, unless the class says which have it, see HasActivationBehaviorStep.
 /// https://dom.spec.whatwg.org/#eventtarget-activation-behavior
-pub(crate) type ActivationBehaviorStep = fn(&mut MainThread<'_>, NodeRef, EventRef, ActivationEventTarget);
+pub(crate) type ActivationBehaviorStep = fn(&mut MayRunScript<'_>, NodeRef, EventRef, ActivationEventTarget);
 /// Whether an element of a class with activation behavior has it.
 pub(crate) type HasActivationBehaviorStep = fn(&MainThread<'_>, NodeRef) -> bool;
 /// The legacy-pre-activation behavior or the legacy-canceled-activation behavior of a class with activation behavior,
 /// with the element.
 /// https://dom.spec.whatwg.org/#eventtarget-legacy-pre-activation-behavior
-pub(crate) type LegacyActivationStep = fn(&mut MainThread<'_>, NodeRef);
+pub(crate) type LegacyActivationStep = fn(&mut MayRunScript<'_>, NodeRef);
 
 /// The creation steps of a class, which run for a new element of the class once Rust made it, before anything else can
 /// reach it.
@@ -184,30 +189,29 @@ pub(crate) type CreationStep = fn(&mut MainThread<'_>, NodeRef);
 /// clone they are part of, and the list of nodes the clone roots, which they leave as they found it unless they fail.
 /// https://dom.spec.whatwg.org/#concept-node-clone-ext
 pub(crate) type CloningStep =
-    fn(&mut MainThread<'_>, &mut Cloning<'_>, NodeRef, NodeRef, bool, &mut RootedNodes<'_>) -> Result<(), CloneError>;
+    fn(&mut MayRunScript<'_>, &mut Cloning<'_>, NodeRef, NodeRef, bool, &mut RootedNodes<'_>) -> Result<(), CloneError>;
 
 /// The adopting steps of a class, which run after those of every node, every element and every HTML element, with the
 /// adopted node and its old document.
 /// https://dom.spec.whatwg.org/#concept-node-adopt-ext
-pub(crate) type AdoptingStep = fn(&mut MainThread<'_>, NodeRef, NodeRef);
+pub(crate) type AdoptingStep = fn(&mut TreeChange<'_, '_>, NodeRef, NodeRef);
 
 /// What an element of a class does once the collector found it dead, before anything is destroyed.
 pub(crate) type Finalizer = fn(NodeRef);
 
 /// The reset algorithm of a class of resettable elements, with the element.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
-pub(crate) type ResetStep = fn(&mut MainThread<'_>, NodeRef);
+pub(crate) type ResetStep = fn(&mut MayRunScript<'_>, NodeRef);
 
 /// The value of an element of a class whose value Rust works out, where it has one, which is also its optional value,
 /// or none, where its value is the empty string and its optional value null.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
-pub(crate) type FormValueStep = fn(&mut MainThread<'_>, NodeRef) -> Option<ak::Utf16String>;
+pub(crate) type FormValueStep = fn(&mut MayRunScript<'_>, NodeRef) -> Option<ak::Utf16String>;
 
-/// The bool is whether the element receives the focus.
-pub(crate) type FocusChangeStep = fn(&mut MainThread<'_>, NodeRef, bool);
+pub(crate) type FocusChangeStep = fn(&mut MayRunScript<'_>, NodeRef, FocusChange);
 /// Runs once the computed properties of the element changed.
-pub(crate) type ComputedPropertiesChangeStep = fn(&mut MainThread<'_>, NodeRef);
+pub(crate) type ComputedPropertiesChangeStep = fn(&mut MayRunScript<'_>, NodeRef);
 
 /// Which principal box an element of a class asks for, before its computed style has a say.
 #[derive(Clone, Copy)]
@@ -219,6 +223,9 @@ pub(crate) enum BoxKindStep {
 }
 
 /// The steps that Rust runs for a class of elements.
+///
+/// Those without a token run no script, and update no style or layout.
+/// Only a ScriptHook can run script, or update style or layout.
 #[derive(Clone, Copy)]
 pub(crate) struct ElementSteps {
     pub(crate) is_presentational_hint: Option<IsPresentationalHintStep>,
@@ -809,8 +816,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(source::attribute_change_steps)
             .with_insertion_steps(source::insertion_steps)
             .with_removing_steps(source::removing_steps)
-            .with_moving_steps(source::moving_steps)
-            .with_adopting_steps(source::adopting_steps),
+            .with_moving_steps(source::moving_steps),
     ),
     (
         NodeClassId::HTMLStyleElement,
@@ -1109,7 +1115,8 @@ const SVG_ANIMATION_ELEMENT: ElementSteps = svg_element(BoxKindStep::Is(ElementB
     .with_insertion_steps(svg::animation::animation_insertion_steps)
     .with_removing_steps(svg::animation::animation_removing_steps)
     .with_moving_steps(svg::animation::animation_moving_steps)
-    .with_attribute_change_steps(svg::animation::animation_attribute_change_steps);
+    .with_attribute_change_steps(svg::animation::animation_attribute_change_steps)
+    .with_finalizer(svg::animation::finalize);
 
 static ELEMENT_STEPS: [ElementSteps; NODE_CLASS_ID_COUNT] = ELEMENT_STEPS_BY_CLASS;
 
@@ -1271,7 +1278,7 @@ pub(crate) fn activation_behavior_of(main_thread: &MainThread<'_>, element: Node
 /// Runs the attribute change steps that Rust has for the class of `element` where they run before the attribute
 /// change steps of every element, see attribute_change_steps_precede_base.
 pub(super) fn run_attribute_change_steps_before_base(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     old_value: Option<BorrowedString>,
@@ -1289,7 +1296,7 @@ pub(super) fn run_attribute_change_steps_before_base(
 }
 
 pub(super) fn run_attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     old_value: Option<BorrowedString>,
@@ -1316,7 +1323,7 @@ pub(super) fn run_attribute_change_steps(
 }
 
 /// Runs the steps that Rust has for the class of `element`, if any, once the computed properties of `element` changed.
-pub(crate) fn run_class_computed_properties_change_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn run_class_computed_properties_change_steps(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     if let Some(computed_properties_change_steps) = element_steps(element.class_id()).computed_properties_change_steps {
         computed_properties_change_steps(main_thread, element);
     }
@@ -1326,7 +1333,17 @@ pub(crate) fn run_class_computed_properties_change_steps(main_thread: &mut MainT
 ///
 /// Can run script, allocate and change the tree.
 pub(super) fn run_insertion_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
+    node: NodeRef,
+    subtree_insertion_root: Option<NodeRef>,
+) {
+    run_common_insertion_steps(main_thread, node, subtree_insertion_root);
+    run_class_insertion_steps(main_thread, node);
+}
+
+/// Runs the insertion steps with `node`, except for those of its class.
+pub(super) fn run_common_insertion_steps(
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     subtree_insertion_root: Option<NodeRef>,
 ) {
@@ -1338,55 +1355,110 @@ pub(super) fn run_insertion_steps(
     if node.class_id().is_a(NodeClassId::SVGElement) {
         svg::svg_element::insertion_steps(main_thread, node);
     }
+}
+
+/// Runs the insertion steps of the class of `node`, if it has any.
+///
+/// Can run script, allocate and change the tree.
+pub(super) fn run_class_insertion_steps(main_thread: &mut MayRunScript<'_>, node: NodeRef) {
     if let Some(insertion_steps) = element_steps(node.class_id()).insertion_steps {
         insertion_steps(main_thread, node);
     }
 }
 
-/// Runs the removing steps with `node`: those of every node, those of every element, and those of its class.
-///
-/// Can run script, allocate and change the tree.
+/// Runs the removing steps with `node`: those of every node, those of every element, and those of its class. They owe what
+/// can run script.
 pub(super) fn run_removing_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     node: NodeRef,
     is_subtree_root: IsSubtreeRoot,
     old_ancestor: NodeRef,
     old_root: NodeRef,
 ) {
-    node::removing_steps(main_thread, node, old_ancestor, old_root);
+    node::removing_steps(tree, node, old_ancestor, old_root);
     if !node.is_element() {
         return;
     }
-    element::removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
+    element::removing_steps(tree, node, is_subtree_root, old_ancestor, old_root);
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
+        svg::svg_element::removing_steps(tree, node, is_subtree_root, old_ancestor, old_root);
     }
     if let Some(removing_steps) = element_steps(node.class_id()).removing_steps {
-        removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
+        removing_steps(tree, node, is_subtree_root, old_ancestor, old_root);
     }
 }
 
-/// Runs the moving steps with `node`: those of every node, those of every element, and those of its class.
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
+/// Runs the moving steps with `node`: those of every node, those of every element, and those of its class. They owe what
+/// can run script.
 pub(super) fn run_moving_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     node: NodeRef,
     is_subtree_root: IsSubtreeRoot,
     old_ancestor: NodeRef,
     subtree_root: NodeRef,
 ) {
-    node::moving_steps(main_thread, node);
+    node::moving_steps(tree, node);
     content_blocker::queue_removals_if_observed(node);
     if !node.is_element() {
         return;
     }
-    element::moving_steps(main_thread, node, is_subtree_root, old_ancestor, subtree_root);
+    element::moving_steps(tree, node, is_subtree_root, old_ancestor, subtree_root);
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::moving_steps(main_thread, node, is_subtree_root, old_ancestor);
+        svg::svg_element::moving_steps(tree, node, is_subtree_root, old_ancestor);
     }
     if let Some(moving_steps) = element_steps(node.class_id()).moving_steps {
-        moving_steps(main_thread, node, is_subtree_root, old_ancestor);
+        moving_steps(tree, node, is_subtree_root, old_ancestor);
+    }
+}
+
+/// The options that a walk over a subtree came across as it ran the insertion steps. The steps of their class
+/// can take the clone of an option out of a selectedcontent element, which can run script.
+///
+/// AD-HOC: The spec runs them in tree order with all others. Here, they wait until the walk is over, since script can
+///         change the tree, and the walk would go on from wherever the option is by then.
+#[derive(Default)]
+pub(super) struct WaitingOptions {
+    first: Option<NodeRef>,
+    has_more: bool,
+}
+
+impl WaitingOptions {
+    /// Takes note of `node`, and answers true, if the steps of its class have to wait.
+    #[inline(always)]
+    pub(super) fn add(&mut self, node: NodeRef) -> bool {
+        if node.class_id() != NodeClassId::HTMLOptionElement {
+            return false;
+        }
+        self.has_more = self.first.is_some();
+        self.first.get_or_insert(node);
+        true
+    }
+
+    // NB: The steps of an option go by where it is as they run, and do nothing if they ran for that place already.
+    #[inline(always)]
+    pub(super) fn run(
+        self,
+        main_thread: &mut MayRunScript<'_>,
+        subtree_root: NodeRef,
+        steps: impl Fn(&mut MayRunScript<'_>, NodeRef),
+    ) {
+        let Some(first) = self.first else {
+            return;
+        };
+        // OPTIMIZATION: A single option, such as each one that a parser inserts, needs no list.
+        if !self.has_more {
+            return steps(main_thread, first);
+        }
+        with_rooted_nodes(main_thread, |main_thread, options| {
+            for node in shadow_including_inclusive_descendants(subtree_root) {
+                if node.class_id() == NodeClassId::HTMLOptionElement {
+                    options.push(node);
+                }
+            }
+            for &option in options.as_slice() {
+                steps(main_thread, option);
+            }
+        });
     }
 }
 
@@ -1394,7 +1466,7 @@ pub(super) fn run_moving_steps(
 /// https://dom.spec.whatwg.org/#concept-node-post-connection-ext
 ///
 /// Can run script, allocate and change the tree.
-pub(super) fn run_post_connection_steps(main_thread: &mut MainThread<'_>, node: NodeRef) {
+pub(super) fn run_post_connection_steps(main_thread: &mut MayRunScript<'_>, node: NodeRef) {
     if let Some(post_connection_steps) = element_steps(node.class_id()).post_connection_steps {
         post_connection_steps(main_thread, node);
     }
@@ -1405,7 +1477,7 @@ pub(super) fn run_post_connection_steps(main_thread: &mut MainThread<'_>, node: 
 ///
 /// Can run script, allocate and change the tree.
 pub(super) fn run_children_changed_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     kind: ChildrenChangeKind,
     removed_child: Option<NodeRef>,
@@ -1426,12 +1498,12 @@ pub(super) fn run_children_changed_steps(
 
 /// Runs the adopting steps of the class of `node`, with `old_document`.
 /// https://dom.spec.whatwg.org/#concept-node-adopt-ext
-pub(super) fn run_adopting_steps(main_thread: &mut MainThread<'_>, node: NodeRef, old_document: NodeRef) {
+pub(super) fn run_adopting_steps(tree: &mut TreeChange<'_, '_>, node: NodeRef, old_document: NodeRef) {
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::adopting_steps(main_thread, node, old_document);
+        svg::svg_element::adopting_steps(tree, node, old_document);
     }
     if let Some(adopting_steps) = element_steps(node.class_id()).adopting_steps {
-        adopting_steps(main_thread, node, old_document);
+        adopting_steps(tree, node, old_document);
     }
 }
 

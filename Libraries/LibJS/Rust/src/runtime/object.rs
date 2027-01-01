@@ -12,6 +12,7 @@ use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
 pub use libjs_abi::PropertyKind;
 use libjs_abi::{Builtin, PutKind};
+use smallvec::SmallVec;
 
 use crate::bytecode::executable::PropertyLookupCache;
 use crate::bytecode::property_access::{
@@ -33,8 +34,8 @@ use crate::layout::shape::MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    call, call_function_object, function_object_as_object, get_prototype_from_constructor,
-    validate_and_apply_property_descriptor,
+    add_property_from_descriptor, call, call_function_object, function_object_as_object,
+    get_prototype_from_constructor, validate_and_apply_property_descriptor,
 };
 use crate::runtime::accessor::{Accessor, AccessorPart, NativeAccessor, NativeAccessorFunctions};
 use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array};
@@ -47,12 +48,12 @@ use crate::runtime::error_data::ErrorData;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::indexed_properties::{IndexedDictionary, ValueAndAttributes};
 use crate::runtime::iterator::BuiltinIteratorNext;
-use crate::runtime::native_function::{NativeFunction, NativeFunctionMethods, RawNativeFunction};
+use crate::runtime::native_function::{NativeFunctionMethods, RawNativeFunction};
 use crate::runtime::object_prototype::ObjectPrototype;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::private_environment::PrivateName;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
-use crate::runtime::property_descriptor::{PropertyDescriptor, to_property_descriptor};
+use crate::runtime::property_descriptor::{DescriptorFieldCache, PropertyDescriptor, to_property_descriptor};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
@@ -60,6 +61,7 @@ use crate::runtime::shape::{CopyFacts, CopyMove, CopyPlan, Shape};
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::static_properties::{StaticPropertyTable, StaticPropertyValue};
 use crate::runtime::symbol::Symbol;
+use crate::runtime::typed_array::{TYPED_ARRAY_BASE_METHODS, TypedArrayBase};
 use crate::runtime::value::{PreferredType, same_value};
 use crate::runtime::value_storage;
 use crate::utf16::{Utf16View, to_utf16_fly_string};
@@ -181,6 +183,51 @@ impl From<bool> for SetResult {
 pub enum IntegrityLevel {
     Sealed,
     Frozen,
+}
+
+impl IntegrityLevel {
+    /// Accessor properties have the writable bit clear (see attributes_for()).
+    pub(super) fn allows(self, attributes: PropertyAttributes) -> bool {
+        !attributes.is_configurable() && (self == Self::Sealed || !attributes.is_writable())
+    }
+
+    pub(super) fn apply_to(self, attributes: &mut PropertyAttributes) {
+        attributes.set_configurable(false);
+        if self == Self::Frozen {
+            attributes.set_writable(false);
+        }
+    }
+}
+
+impl IndexedStorageKind {
+    pub(crate) fn is_packed(self) -> bool {
+        matches!(self, Self::Packed | Self::Shared | Self::Sealed | Self::Frozen)
+    }
+
+    fn has_dense_storage(self) -> bool {
+        !matches!(self, Self::None | Self::Dictionary)
+    }
+
+    pub(crate) fn has_default_attributes(self) -> bool {
+        matches!(self, Self::None | Self::Packed | Self::Shared | Self::Holey)
+    }
+
+    fn with_holes(self) -> Self {
+        match self {
+            Self::None | Self::Packed | Self::Shared => Self::Holey,
+            Self::Sealed => Self::HoleySealed,
+            Self::Frozen => Self::HoleyFrozen,
+            _ => self,
+        }
+    }
+
+    pub(crate) fn dense_attributes(self) -> PropertyAttributes {
+        match self {
+            Self::Sealed | Self::HoleySealed => PropertyAttributes::new(Attribute::ENUMERABLE | Attribute::WRITABLE),
+            Self::Frozen | Self::HoleyFrozen => PropertyAttributes::new(Attribute::ENUMERABLE),
+            _ => DEFAULT_ATTRIBUTES,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,22 +495,19 @@ unsafe impl Trace for Object {
 
         match self.indexed_storage_kind() {
             IndexedStorageKind::None => {}
-            IndexedStorageKind::Packed => self.visit_indexed_elements(self.indexed_packed_element_count(), visitor),
-            IndexedStorageKind::Holey => self.visit_indexed_elements(
-                self.indexed_array_like_size().min(self.indexed_elements_capacity()),
-                visitor,
-            ),
             IndexedStorageKind::Dictionary => visitor.visit(self.indexed_dictionary()),
-        }
-        let indexed_elements = self.indexed_elements.get();
-        if matches!(
-            self.indexed_storage_kind(),
-            IndexedStorageKind::Packed | IndexedStorageKind::Holey
-        ) && !indexed_elements.is_null()
-        {
-            // SAFETY: Packed and holey indexed storage is storage value_storage::allocate() returned.
-            let storage = unsafe { value_storage::cell(indexed_elements) };
-            visitor.visit_interior_pointer(&self.indexed_elements, storage);
+            _ => {
+                // Shared buffers visit their own values once, even if several arrays use them.
+                if self.indexed_storage_kind() != IndexedStorageKind::Shared {
+                    self.visit_indexed_elements(self.indexed_packed_element_count(), visitor);
+                }
+                let indexed_elements = self.indexed_elements.get();
+                if !indexed_elements.is_null() {
+                    // SAFETY: Dense indexed storage is storage value_storage::allocate() returned.
+                    let storage = unsafe { value_storage::cell(indexed_elements) };
+                    visitor.visit_interior_pointer(&self.indexed_elements, storage);
+                }
+            }
         }
     }
 
@@ -611,6 +655,7 @@ const PLAIN_OBJECT_SIZE_CLASS_CELL_SIZES: [u32; PLAIN_OBJECT_INLINE_CAPACITIES.l
 /// The smallest size class that fits the named values. A larger shape
 /// needs separate storage even at creation, so the smallest object cell
 /// suffices. Reservations for later additions are limited to inline storage.
+#[inline]
 fn plain_object_size_class(property_count: u32) -> usize {
     PLAIN_OBJECT_INLINE_CAPACITIES
         .iter()
@@ -621,6 +666,55 @@ fn plain_object_size_class(property_count: u32) -> usize {
 /// The allocators of the plain object size classes, for JIT code that allocates plain objects itself.
 pub fn plain_object_size_classes(heap: &Heap) -> &[SizeClassAllocator<Object>] {
     heap.size_classes(&PLAIN_OBJECT_SIZE_CLASS_CELL_SIZES)
+}
+
+/// Allocate plain objects of one small shape. The size class and copy
+/// size are constants. Keep collection deferred until every object's
+/// named storage points to its initialized values.
+pub(crate) struct InlineObjectAllocator<'vm, const N: usize> {
+    heap: &'vm Heap,
+    shape: Gc<Shape>,
+    allocator: SizeClassAllocator<Object>,
+    defer_gc: DeferGc<'vm>,
+}
+
+impl<'vm, const N: usize> InlineObjectAllocator<'vm, N> {
+    #[inline(always)]
+    pub(crate) fn new(vm: &'vm Vm, shape: Gc<Shape>) -> Self {
+        const { assert!(N > 0 && N <= MAX_PLAIN_OBJECT_INLINE_CAPACITY as usize) };
+        assert_eq!(shape.property_count(), N as u32);
+        debug_assert!(!shape.is_dictionary() && !shape.is_prototype_shape());
+        let index = plain_object_size_class(N as u32);
+        let heap = vm.heap();
+        let allocator = plain_object_size_classes(heap)[index];
+        assert_eq!(allocator.cell_size(), PLAIN_OBJECT_SIZE_CLASS_CELL_SIZES[index]);
+        Self {
+            heap,
+            shape,
+            allocator,
+            defer_gc: DeferGc::new(vm),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn create(&self, values: [Value; N]) -> Gc<Object> {
+        let object = Object::new_with_shape(Object::CLASS, self.shape, MayInterfereWithIndexedPropertyAccess::No);
+        let index = plain_object_size_class(N as u32);
+        object.inline_named_capacity.set(PLAIN_OBJECT_INLINE_CAPACITIES[index]);
+        // The first slot of a plain object occupies the indexed elements word.
+        object
+            .indexed_elements
+            .set(core::ptr::without_provenance_mut(values[0].to_raw() as usize));
+        let cell = self.heap.allocate_with_initial_values(
+            &self.defer_gc,
+            self.allocator,
+            object,
+            &values[1..],
+            Value::UNDEFINED,
+        );
+        cell.named_properties.set(cell.indexed_elements.as_ptr().cast());
+        cell
+    }
 }
 
 const SPARSE_ARRAY_HOLE_THRESHOLD: u32 = 200;
@@ -663,7 +757,21 @@ pub unsafe fn allocate_object_in_allocator_of_subclass<T: GcCell + Extends<Objec
     set_up_named_storage(unsafe { vm.heap().allocate_in_allocator_of_subclass(allocator, build) })
 }
 
-/// The elements of an object that is being built, in storage that no object keeps yet: collections must stay deferred
+/// Check eight named slots at a time. Function placeholders also have the accessor tag.
+fn contains_accessor(mut values: &[Value]) -> bool {
+    use wide::u64x8;
+
+    while let Some((chunk, rest)) = values.split_first_chunk::<8>() {
+        let tags = u64x8::from_array(chunk.map(Value::tag));
+        if tags.simd_eq(libjs_abi::value::ACCESSOR_TAG).any() {
+            return true;
+        }
+        values = rest;
+    }
+    values.iter().any(|value| value.is_accessor())
+}
+
+/// The elements of an object that is being built, in fresh or shared storage. Collections must stay deferred
 /// until the object is in the heap.
 pub(crate) struct NewElements {
     values: *mut Value,
@@ -672,42 +780,90 @@ pub(crate) struct NewElements {
 }
 
 impl NewElements {
+    pub(super) const EMPTY: Self = Self {
+        values: core::ptr::null_mut(),
+        count: 0,
+        kind: IndexedStorageKind::None,
+    };
+
+    pub(super) fn shared(_defer_gc: &DeferGc<'_>, keys: &value_storage::SharedValues) -> Self {
+        let values = keys.values();
+        if values.is_empty() {
+            return Self::EMPTY;
+        }
+        Self {
+            values: values.as_ptr().cast_mut(),
+            count: values.len() as u32,
+            kind: IndexedStorageKind::Shared,
+        }
+    }
+
+    /// The values of `parts`, one part after the other, none of which is a hole.
+    #[inline(always)]
+    pub(crate) fn packed(vm: &Vm, defer_gc: &DeferGc<'_>, parts: &[&[Value]]) -> Self {
+        if let [values] = parts
+            && !values.is_empty()
+        {
+            debug_assert!(!values.contains(&Value::EMPTY));
+            let count = u32::try_from(values.len()).expect("an array-like size fits in u32");
+            return Self {
+                values: value_storage::allocate_with_values(vm.heap(), count, values, Value::EMPTY),
+                count,
+                kind: IndexedStorageKind::Packed,
+            };
+        }
+        Self::packed_with_prefix(vm, defer_gc, 0, parts)
+    }
+
+    /// Like packed(), with room before the parts for the caller to fill before publishing the array.
+    #[inline(always)]
+    pub(crate) fn packed_with_prefix(vm: &Vm, defer_gc: &DeferGc<'_>, prefix: usize, parts: &[&[Value]]) -> Self {
+        debug_assert!(parts.iter().all(|part| !part.contains(&Value::EMPTY)));
+        let elements = Self::allocate(
+            vm,
+            defer_gc,
+            prefix + parts.iter().map(|part| part.len()).sum::<usize>(),
+        );
+        if elements.count == 0 {
+            return elements;
+        }
+        let mut end = elements.values.wrapping_add(prefix);
+        for part in parts {
+            // SAFETY: The new storage has room for all parts and is separate from them.
+            unsafe {
+                core::ptr::copy_nonoverlapping(part.as_ptr(), end, part.len());
+                end = end.add(part.len());
+            }
+        }
+        elements
+    }
+
+    /// For new, unshared storage before set_elements_before_allocation() takes it.
+    #[inline]
+    pub(crate) fn values_mut<'a>(&'a mut self, _defer_gc: &'a DeferGc<'_>) -> &'a mut [Value] {
+        assert!(self.kind != IndexedStorageKind::Shared);
+        // SAFETY: The storage is initialized to empty values and remains live while collection is deferred.
+        unsafe { ak::slice_from_raw_parts_mut(self.values, self.count as usize) }
+    }
+
     /// Fill the storage of a new array and report whether it contains any holes.
     #[inline]
     pub(crate) fn dense_with(
         vm: &Vm,
-        _defer_gc: &DeferGc<'_>,
+        defer_gc: &DeferGc<'_>,
         count: usize,
         fill: impl FnOnce(&mut [Value]) -> IndexedStorageKind,
     ) -> Self {
-        let count = u32::try_from(count).expect("an array-like size fits in u32");
+        let mut elements = Self::allocate(vm, defer_gc, count);
         if count == 0 {
-            return Self {
-                values: core::ptr::null_mut(),
-                count,
-                kind: IndexedStorageKind::None,
-            };
+            return elements;
         }
-        let values = value_storage::allocate(vm.heap(), count, Value::EMPTY);
-        // SAFETY: The new storage has room for count values, all initialized to the empty value.
-        let slots = unsafe { ak::slice_from_raw_parts_mut(values, count as usize) };
+        let slots = elements.values_mut(defer_gc);
         let kind = fill(slots);
         assert!(matches!(kind, IndexedStorageKind::Packed | IndexedStorageKind::Holey));
         debug_assert!(kind == IndexedStorageKind::Holey || !slots.contains(&Value::EMPTY));
-        Self { values, count, kind }
-    }
-
-    /// The values of `parts`, one part after the other, none of which is a hole.
-    #[inline]
-    pub(crate) fn packed(vm: &Vm, defer_gc: &DeferGc<'_>, parts: &[&[Value]]) -> Self {
-        Self::dense_with(vm, defer_gc, parts.iter().map(|part| part.len()).sum(), |mut values| {
-            for part in parts {
-                let (destination, rest) = values.split_at_mut(part.len());
-                destination.copy_from_slice(part);
-                values = rest;
-            }
-            IndexedStorageKind::Packed
-        })
+        elements.kind = kind;
+        elements
     }
 
     /// One string per code unit. The caller has either requested code units
@@ -747,6 +903,19 @@ impl NewElements {
             }
             kind
         })
+    }
+
+    /// Allocate space for a packed array. Fill all slots before publishing it.
+    pub(super) fn allocate(vm: &Vm, _defer_gc: &DeferGc<'_>, count: usize) -> Self {
+        let count = u32::try_from(count).expect("an array-like size fits in u32");
+        if count == 0 {
+            return Self::EMPTY;
+        }
+        Self {
+            values: value_storage::allocate(vm.heap(), count, Value::EMPTY),
+            count,
+            kind: IndexedStorageKind::Packed,
+        }
     }
 }
 
@@ -862,29 +1031,14 @@ impl Object {
 
     // 10.1.12 OrdinaryObjectCreate ( proto [ , additionalInternalSlotsList ] ), https://tc39.es/ecma262/#sec-ordinaryobjectcreate
     pub fn create(vm: &Vm, realm: Gc<Realm>, prototype: Option<Gc<Object>>) -> Gc<Object> {
-        let Some(prototype) = prototype else {
-            let object = Self::new_with_shape(
-                Self::CLASS,
-                realm.empty_object_shape(),
-                MayInterfereWithIndexedPropertyAccess::No,
-            );
-            return Self::allocate_plain_object(vm, object, 0);
+        let shape = match prototype {
+            None => realm.empty_object_shape(),
+            Some(prototype) if prototype == realm.object_prototype() => realm.new_object_shape(),
+            Some(prototype) => realm
+                .empty_object_shape()
+                .create_prototype_transition(vm, Some(prototype)),
         };
-        if prototype == realm.object_prototype() {
-            let object = Self::new_with_shape(
-                Self::CLASS,
-                realm.new_object_shape(),
-                MayInterfereWithIndexedPropertyAccess::No,
-            );
-            return Self::allocate_plain_object(vm, object, 0);
-        }
-        let object = Self::new_with_prototype(
-            vm,
-            Self::CLASS,
-            realm,
-            Some(prototype),
-            MayInterfereWithIndexedPropertyAccess::No,
-        );
+        let object = Self::new_with_shape(Self::CLASS, shape, MayInterfereWithIndexedPropertyAccess::No);
         Self::allocate_plain_object(vm, object, 0)
     }
 
@@ -904,6 +1058,33 @@ impl Object {
             return Self::allocate_plain_object(vm, object, 0);
         }
         Self::create_in_size_class(vm, shape, property_count)
+    }
+
+    /// Fill a fresh object's named properties in slot order with a single
+    /// write barrier. Keep the new storage private and stationary throughout.
+    #[inline(always)]
+    pub(super) fn create_with_named_values(
+        vm: &Vm,
+        _defer_gc: &DeferGc<'_>,
+        shape: Gc<Shape>,
+        mut make_value: impl FnMut(usize) -> Option<Value>,
+    ) -> Option<Gc<Self>> {
+        let object = Self::create_with_premade_shape(vm, shape);
+        let count = shape.property_count();
+        if count != 0 {
+            assert!(count <= object.named_storage_capacity());
+            debug_assert!((0..count).all(|offset| !shape.is_slot_watched(offset)));
+            let storage = object.named_properties.get();
+            // SAFETY: The object just acquired these slots. No other code can
+            // access them during initialization and collection is deferred.
+            let slots = unsafe { ak::slice_from_raw_parts_mut(storage, count as usize) };
+            for (offset, slot) in slots.iter_mut().enumerate() {
+                *slot = make_value(offset)?;
+            }
+            // SAFETY: These are the slots initialized above.
+            unsafe { value_storage::remember_range(storage, count as usize) };
+        }
+        Some(object)
     }
 
     /// OrdinaryObjectCreate(prototype) for the `this` of a construction of the function with `shared_data`, with
@@ -1143,49 +1324,24 @@ impl Object {
     /// Whether [[HasProperty]], [[Get]], [[GetPrototypeOf]] and [[GetOwnProperty]] of this object are the ordinary ones
     /// for `property_key`, so that its storage tells whether it has the property and what reading it gives, as
     /// get_if_present_in_storage() tests before it reads the storage.
-    fn has_ordinary_lookups_for(&self, property_key: &PropertyKey) -> bool {
+    #[inline(always)]
+    pub(crate) fn has_ordinary_lookups_for(&self, property_key: &PropertyKey) -> bool {
         let methods = self.methods();
+        if core::ptr::eq(methods, &raw const ORDINARY_OBJECT_METHODS) {
+            return !self.has_unimplemented_properties();
+        }
         methods.internal_has_property.is_none()
             && methods.internal_get.is_none()
             && self.has_ordinary_get_prototype_of()
             && self.has_ordinary_get_own_property_for(property_key)
     }
 
-    /// The objects whose properties get_if_present() of `property_key` finds in their shapes and their storage: this
-    /// object and its prototypes, at most `N` of them, each with the ordinary lookups for `property_key` (see
-    /// has_ordinary_lookups_for()). None where there are more, or some object needs more. Reading their properties with
-    /// own_data_property() then gives what get_if_present() gives, or tells that it may run code.
-    pub fn prototype_chain_with_ordinary_lookups<const N: usize>(
-        &self,
-        property_key: &PropertyKey,
-    ) -> Option<[Option<Gc<Object>>; N]> {
-        let mut chain = [None; N];
-        let mut next = Some(self.as_gc());
-        for slot in &mut chain {
-            let Some(object) = next else {
-                break;
-            };
-            if !object.has_ordinary_lookups_for(property_key) {
-                return None;
-            }
-            *slot = Some(object);
-            next = object.prototype();
-        }
-        next.is_none().then_some(chain)
-    }
-
-    /// The own property of an object for a property key that is no array index, from its shape and its storage:
-    /// Some(Some(value)) for a data property, Some(None) where it has none, None for an accessor, and for a property
-    /// that may wait for its value.
+    /// The value in a named slot if reading it needs no getter or lazy initialization.
     #[inline]
-    pub fn own_data_property(&self, property_key: &PropertyKey) -> Option<Option<Value>> {
-        debug_assert!(!property_key.is_number());
-        let Some(metadata) = self.shape().lookup(property_key) else {
-            return Some(None);
-        };
-        let value = self.get_direct(metadata.offset);
+    pub(crate) fn own_data_property_at(&self, offset: u32) -> Option<Value> {
+        let value = self.get_direct(offset);
         // NB: The slot of a property that waits for its value holds a placeholder, which is an accessor.
-        (!value.is_accessor()).then_some(Some(value))
+        (!value.is_accessor()).then_some(value)
     }
 
     // 7.3.2 Get ( O, P ), https://tc39.es/ecma262/#sec-get-o-p
@@ -1448,7 +1604,10 @@ impl Object {
 
     /// Whether own keys and their descriptors can be read from indexed storage and the shape.
     fn has_ordinary_own_properties(&self) -> bool {
-        let methods = self.methods();
+        self.own_properties_are_in_storage(self.methods())
+    }
+
+    fn own_properties_are_in_storage(&self, methods: &ObjectMethods) -> bool {
         !self.has_unimplemented_properties()
             && methods.internal_own_property_keys.is_none()
             && methods.internal_get_own_property.is_none()
@@ -1459,32 +1618,79 @@ impl Object {
         self.indexed_storage_kind() == IndexedStorageKind::None && self.has_ordinary_own_properties()
     }
 
+    /// Typed arrays have a dense range of own indices and ordinary named keys. Leave shared buffers
+    /// to the builtin since the helper's reads must not observe another thread growing the buffer.
+    pub(crate) fn typed_array_for_enumeration(&self) -> Option<&TypedArrayBase> {
+        if !self.is_typed_array()
+            || !core::ptr::eq(self.methods(), &raw const TYPED_ARRAY_BASE_METHODS)
+            || self.has_unimplemented_properties()
+        {
+            return None;
+        }
+        let view: &TypedArrayBase = cast_ref(self);
+        (!view.viewed_array_buffer().is_shared_array_buffer()).then_some(view)
+    }
+
     /// Whether storage lists all enumerable keys with their attributes.
     pub(crate) fn enumerable_own_properties_are_in_storage(&self) -> bool {
         // NB: The only additional own key of an array is "length", which is not enumerable.
-        self.has_ordinary_own_properties() || core::ptr::eq(self.methods(), &raw const ARRAY_OBJECT_METHODS)
-    }
-
-    /// Reading an enumerable property must not run a getter or create a lazy property.
-    pub(crate) fn can_read_enumerable_own_properties_directly(&self) -> bool {
-        self.enumerable_own_properties_are_in_storage()
-            && (self.indexed_storage_kind() != IndexedStorageKind::Dictionary
-                || self.indexed_dictionary().all_have_default_attributes())
-            && self.can_read_named_values_directly()
+        let methods = self.methods();
+        self.own_properties_are_in_storage(methods) || core::ptr::eq(methods, &raw const ARRAY_OBJECT_METHODS)
     }
 
     fn can_read_named_values_directly(&self) -> bool {
-        if self.methods().internal_get.is_some() || self.has_static_placeholders() {
+        self.methods().internal_get.is_none() && self.has_only_data_slots()
+    }
+
+    /// The typed array [[Get]] reads non-index keys as an ordinary object does.
+    pub(crate) fn typed_array_for_value_enumeration(&self) -> Option<&TypedArrayBase> {
+        let view = self.typed_array_for_enumeration()?;
+        self.has_only_data_slots().then_some(view)
+    }
+
+    fn has_only_data_slots(&self) -> bool {
+        if self.has_static_placeholders() {
             return false;
         }
-        let count = self.shape().property_count();
-        if count == 0 {
+        // A writable property holds data (see attributes_for()). The check
+        // above rules out static placeholders as well.
+        if self.shape().has_default_string_properties_in_order() {
             return true;
         }
+        // SAFETY: The tag check cannot modify the object or trigger collection.
+        !contains_accessor(unsafe { self.named_property_values() })
+    }
+
+    /// # Safety
+    /// The caller must not let the object or its storage move or be written to while reading the slice.
+    #[inline]
+    pub(crate) unsafe fn named_property_values(&self) -> &[Value] {
+        let count = self.shape().property_count();
+        if count == 0 {
+            return &[];
+        }
         assert!(count <= self.named_storage_capacity());
-        // SAFETY: The named storage holds at least `count` values, and nothing writes it meanwhile.
-        let values = unsafe { ak::slice_from_raw_parts(self.named_properties.get(), count as usize) };
-        values.iter().all(|value| !value.is_accessor())
+        // SAFETY: The named storage holds at least `count` values and the caller keeps it unchanged.
+        unsafe { ak::slice_from_raw_parts(self.named_properties.get(), count as usize) }
+    }
+
+    /// Copy the packed elements and named values of an object with directly
+    /// readable data properties in enumeration order.
+    #[inline]
+    pub(crate) fn packed_property_values(&self, vm: &Vm, defer_gc: &DeferGc<'_>) -> NewElements {
+        // SAFETY: Collection is deferred, and only the new storage is written to.
+        unsafe {
+            let named = self.named_property_values();
+            self.with_dense_elements(|elements| {
+                if named.is_empty() {
+                    NewElements::packed(vm, defer_gc, &[elements])
+                } else if elements.is_empty() {
+                    NewElements::packed(vm, defer_gc, &[named])
+                } else {
+                    NewElements::packed(vm, defer_gc, &[elements, named])
+                }
+            })
+        }
     }
 
     /// Whether [[IsExtensible]] of this object is the ordinary one and the object is currently extensible.
@@ -1504,8 +1710,7 @@ impl Object {
     /// What this object's storage says `self.[[GetOwnProperty]](property_key)` gives, for the objects whose storage
     /// decides that and whose [[GetOwnProperty]] has no side effects.
     pub fn known_own_property(&self, property_key: &PropertyKey) -> KnownOwnProperty {
-        // NB: Only dictionary storage holds indexed properties that are not configurable.
-        if self.has_unimplemented_properties() || self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
+        if self.has_unimplemented_properties() || !self.indexed_storage_kind().has_default_attributes() {
             return KnownOwnProperty::Unknown;
         }
         // NB: Arrays are the objects with a magical length.
@@ -1533,6 +1738,19 @@ impl Object {
         }
     }
 
+    /// The one own property of an ordinary array not represented by a slot.
+    pub(crate) fn array_length_property(&self) -> Option<ValueAndAttributes> {
+        if !core::ptr::eq(self.methods(), &raw const ARRAY_OBJECT_METHODS) || self.has_unimplemented_properties() {
+            return None;
+        }
+        let mut attributes = PropertyAttributes::default();
+        attributes.set_writable(self.has_writable_array_length());
+        Some(ValueAndAttributes::new(
+            Value::from_f64(f64::from(self.indexed_array_like_size())),
+            attributes,
+        ))
+    }
+
     /// Whether [[GetOwnProperty]] of this object is OrdinaryGetOwnProperty for `property_key`, so that the object's
     /// storage alone decides what it returns.
     pub fn has_ordinary_get_own_property_for(&self, property_key: &PropertyKey) -> bool {
@@ -1550,6 +1768,36 @@ impl Object {
         //     themselves, until they created them.
         self.is_ecmascript_function_object()
             && !cast_ref::<Object, EcmascriptFunctionObject>(self).has_lazy_property(property_key)
+    }
+
+    /// The enumerable bit is part of the shape or the indexed storage. Reading
+    /// it does not require the value or the getter and setter of an accessor.
+    pub(crate) fn own_property_is_enumerable(&self, key: &PropertyKey) -> Option<bool> {
+        // Array length is absent from storage and is not enumerable.
+        if !self.has_magical_length_property() && !self.has_ordinary_get_own_property_for(key) {
+            if key.is_number()
+                && let Some(view) = self.typed_array_for_enumeration()
+            {
+                return Some((key.as_number() as usize) < view.length_or_zero());
+            }
+            return None;
+        }
+        if key.is_number() {
+            let index = key.as_number();
+            if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
+                return Some(
+                    self.indexed_dictionary()
+                        .get(index)
+                        .is_some_and(|entry| entry.attributes.is_enumerable()),
+                );
+            }
+            return Some(self.indexed_has(index));
+        }
+        Some(
+            self.shape()
+                .lookup(key)
+                .is_some_and(|metadata| metadata.attributes.is_enumerable()),
+        )
     }
 
     // 7.3.13 HasOwnProperty ( O, P ), https://tc39.es/ecma262/#sec-hasownproperty
@@ -1595,132 +1843,83 @@ impl Object {
         // 3. Let keys be ? O.[[OwnPropertyKeys]]().
         let keys = self.internal_own_property_keys(vm)?;
 
-        // 4. If level is sealed, then
-        if level == IntegrityLevel::Sealed {
-            // a. For each element k of keys, do
-            for index in 0..keys.len() {
-                let key = keys.get(index).expect("the index is in bounds");
-                let property_key = PropertyKey::from_value(vm, key).must();
+        // 4.a, 5.b. For each element k of keys, do
+        for index in 0..keys.len() {
+            let key = keys.get(index).expect("the index is in bounds");
+            let property_key = PropertyKey::from_value(vm, key).must();
+            let mut descriptor = PropertyDescriptor {
+                configurable: Some(false),
+                ..Default::default()
+            };
 
-                // i. Perform ? DefinePropertyOrThrow(O, k, PropertyDescriptor { [[Configurable]]: false }).
-                let mut descriptor = PropertyDescriptor {
-                    configurable: Some(false),
-                    ..Default::default()
-                };
-                self.define_property_or_throw(vm, &property_key, &mut descriptor)?;
-            }
-        }
-        // 5. Else,
-        else {
-            // a. Assert: level is frozen.
-
-            // b. For each element k of keys, do
-            for index in 0..keys.len() {
-                let key = keys.get(index).expect("the index is in bounds");
-                let property_key = PropertyKey::from_value(vm, key).must();
-
-                // i. Let currentDesc be ? O.[[GetOwnProperty]](k).
-                let current_descriptor = self.internal_get_own_property(vm, &property_key)?;
-
-                // ii. If currentDesc is not undefined, then
-                let Some(current_descriptor) = current_descriptor else {
+            // 5.b.i-ii. Only freezing needs [[GetOwnProperty]]. A proxy
+            // can observe the difference or remove a property during the loop.
+            if level == IntegrityLevel::Frozen {
+                let Some(current) = self.internal_get_own_property(vm, &property_key)? else {
                     continue;
                 };
-
-                // 1. If IsAccessorDescriptor(currentDesc) is true, then
-                let mut descriptor = if current_descriptor.is_accessor_descriptor() {
-                    // a. Let desc be the PropertyDescriptor { [[Configurable]]: false }.
-                    PropertyDescriptor {
-                        configurable: Some(false),
-                        ..Default::default()
-                    }
+                if current.is_data_descriptor() {
+                    descriptor.writable = Some(false);
                 }
-                // 2. Else,
-                else {
-                    // a. Let desc be the PropertyDescriptor { [[Configurable]]: false, [[Writable]]: false }.
-                    PropertyDescriptor {
-                        writable: Some(false),
-                        configurable: Some(false),
-                        ..Default::default()
-                    }
-                };
-
-                // 3. Perform ? DefinePropertyOrThrow(O, k, desc).
-                self.define_property_or_throw(vm, &property_key, &mut descriptor)?;
             }
+
+            // 4.a.i, 5.b.ii.3. Perform ? DefinePropertyOrThrow(O, k, desc).
+            self.define_property_or_throw(vm, &property_key, &mut descriptor)?;
         }
 
         // 6. Return true.
         Ok(true)
     }
 
-    /// OPTIMIZATION: SetIntegrityLevel of an ordinary object whose own properties are those of its shape, none of them
-    ///               an accessor, makes it non-extensible and gives each property the attributes the level asks for,
-    ///               which are configure transitions of its shape. The shape those transitions end at is kept on the
-    ///               shape they start from. Returns whether the object was sealed or frozen this way.
-    fn set_integrity_level_by_shape(&self, vm: &Vm, level: IntegrityLevel) -> bool {
+    /// Update named and indexed attributes in bulk when preventing extensions and defining
+    /// the properties cannot run code. An array has a separate length to make read-only.
+    pub(crate) fn set_integrity_level_by_shape(&self, vm: &Vm, level: IntegrityLevel) -> bool {
         let shape = self.shape();
         let methods = self.methods();
-        if shape.is_dictionary()
-            || shape.is_prototype_shape()
+        let is_array = core::ptr::eq(methods, &raw const ARRAY_OBJECT_METHODS);
+        if shape.is_prototype_shape()
             || self.has_static_placeholders()
-            || !self.own_property_keys_are_those_of_its_shape()
-            || !methods.internal_prevent_extensions.is_none()
-            || !methods.internal_define_own_property.is_none()
+            || (!is_array
+                && (!self.own_properties_are_in_storage(methods)
+                    || methods.internal_prevent_extensions.is_some()
+                    || methods.internal_define_own_property.is_some()))
         {
             return false;
         }
 
-        #[cfg_attr(
-            ladybird_gc_lints,
-            expect(
-                gc_container_on_stack,
-                reason = "the keys are those of `shape`, which keeps their symbols alive"
-            )
-        )]
-        let mut properties = Vec::with_capacity(shape.property_count() as usize);
-        let mut has_accessors = false;
-        shape.for_each_property_in_insertion_order(|property_key, metadata| {
-            // NB: Private elements are not properties, and integrity levels leave them as they are.
-            if property_key.is_private() {
-                return ControlFlow::Continue(());
-            }
-            if self.get_direct(metadata.offset).is_accessor() {
-                has_accessors = true;
-                return ControlFlow::Break(());
-            }
-            properties.push((property_key.clone(), metadata.attributes));
-            ControlFlow::Continue(())
-        });
-        if has_accessors {
-            return false;
+        if shape.is_dictionary() {
+            self.dictionary_shape_to_change_in_place(vm)
+                .set_integrity_level_without_transition(vm, level);
+        } else {
+            self.shape.set(shape.integrity_level_transition(vm, level));
         }
-
-        let target_shape = match shape.cached_integrity_level_shape(level) {
-            Some(target_shape) => target_shape,
-            None => {
-                let mut target_shape = shape;
-                for (property_key, attributes) in &properties {
-                    let mut new_attributes = *attributes;
-                    new_attributes.set_configurable(false);
-                    if level == IntegrityLevel::Frozen {
-                        new_attributes.set_writable(false);
-                    }
-                    if new_attributes != *attributes {
-                        target_shape = target_shape.create_configure_transition(vm, property_key, new_attributes);
-                    }
-                }
-                if !target_shape.is_non_extensible() {
-                    target_shape = target_shape.create_non_extensible_transition(vm);
-                }
-                shape.set_cached_integrity_level_shape(vm, level, target_shape);
-                target_shape
-            }
-        };
-
-        self.shape.set(target_shape);
-        self.set_non_extensible(vm);
+        // The shape already records that the object is no longer extensible.
+        debug_assert!(self.shape().is_non_extensible());
+        self.clear_flag(object_flag::IS_EXTENSIBLE);
+        if self.indexed_storage_kind() != IndexedStorageKind::None {
+            self.set_indexed_integrity_level(level);
+        }
+        if is_array && level == IntegrityLevel::Frozen {
+            cast_ref::<_, Array>(self).make_length_read_only();
+        }
         true
+    }
+
+    fn set_indexed_integrity_level(&self, level: IntegrityLevel) {
+        use IndexedStorageKind as Kind;
+        let kind = self.indexed_storage_kind();
+        match kind {
+            Kind::None | Kind::Frozen | Kind::HoleyFrozen => return,
+            Kind::Dictionary => return self.indexed_dictionary().set_integrity_level(level),
+            Kind::Shared => self.copy_shared_elements(0),
+            Kind::Packed | Kind::Holey | Kind::Sealed | Kind::HoleySealed => {}
+        }
+        let packed = match level {
+            IntegrityLevel::Sealed => Kind::Sealed,
+            IntegrityLevel::Frozen => Kind::Frozen,
+        };
+        self.indexed_storage_kind
+            .set(if kind.is_packed() { packed } else { packed.with_holes() });
     }
 
     // 7.3.17 TestIntegrityLevel ( O, level ), https://tc39.es/ecma262/#sec-testintegritylevel
@@ -1747,29 +1946,12 @@ impl Object {
             let property_key = PropertyKey::from_value(vm, key).must();
 
             // a. Let currentDesc be ? O.[[GetOwnProperty]](k).
-            let current_descriptor = self.internal_get_own_property(vm, &property_key)?;
-
-            // b. If currentDesc is not undefined, then
-            let Some(current_descriptor) = current_descriptor else {
-                continue;
-            };
-            // i. If currentDesc.[[Configurable]] is true, return false.
-            if current_descriptor
-                .configurable
-                .expect("a property descriptor of an own property is complete")
+            // b. A complete accessor descriptor has no [[Writable]] field.
+            //    The same test applies to its attributes as in storage.
+            if let Some(current) = self.internal_get_own_property(vm, &property_key)?
+                && !level.allows(current.attributes())
             {
                 return Ok(false);
-            }
-
-            // ii. If level is frozen and IsDataDescriptor(currentDesc) is true, then
-            if level == IntegrityLevel::Frozen && current_descriptor.is_data_descriptor() {
-                // 1. If currentDesc.[[Writable]] is true, return false.
-                if current_descriptor
-                    .writable
-                    .expect("a data descriptor of an own property is complete")
-                {
-                    return Ok(false);
-                }
             }
         }
 
@@ -1777,41 +1959,39 @@ impl Object {
         Ok(true)
     }
 
-    /// TestIntegrityLevel(O, level) of an object whose [[IsExtensible]] is the ordinary one, if it is extensible or
-    /// its own properties are those of its shape, or `None`.
-    // OPTIMIZATION: The steps then run no code: they read the extensibility of the object, and the attributes of the
-    //               properties of its shape and whether their values are accessors.
+    /// TestIntegrityLevel without running code where extensibility and the attributes
+    /// in storage determine the result. Arrays have an additional non-configurable length.
     pub fn test_integrity_level_without_running_code(&self, level: IntegrityLevel) -> Option<bool> {
-        // NB: The elements of a non-extensible object are no properties of its shape. They are cheaper to test for
-        //     than its internal methods.
-        if !self.extensible() && self.indexed_storage_kind() != IndexedStorageKind::None {
+        let methods = self.methods();
+        if methods.internal_is_extensible.is_some() {
             return None;
         }
-        if self.ordinary_extensibility()? {
+        if self.extensible() {
             return Some(false);
         }
-        if !self.own_property_keys_are_those_of_its_shape() || self.has_static_placeholders() {
+        let is_array = core::ptr::eq(methods, &raw const ARRAY_OBJECT_METHODS);
+        if (!is_array && !self.own_properties_are_in_storage(methods)) || self.has_static_placeholders() {
             return None;
         }
-        let mut result = true;
-        self.shape()
-            .for_each_property_in_insertion_order(|property_key, metadata| {
-                // NB: Private elements are not properties.
-                if property_key.is_private() {
-                    return ControlFlow::Continue(());
-                }
-                let attributes = metadata.attributes;
-                if attributes.is_configurable()
-                    || (level == IntegrityLevel::Frozen
-                        && attributes.is_writable()
-                        && !self.get_direct(metadata.offset).is_accessor())
-                {
-                    result = false;
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            });
-        Some(result)
+        if level == IntegrityLevel::Frozen && is_array && self.has_writable_array_length() {
+            return Some(false);
+        }
+        if self.indexed_array_like_size() != 0 && !self.indices_have_integrity_level(level) {
+            return Some(false);
+        }
+        let shape = self.shape();
+        if shape.has_integrity_level(level) {
+            return Some(true);
+        }
+        Some(shape.all_properties(|key, metadata| key.is_private() || level.allows(metadata.attributes)))
+    }
+
+    fn indices_have_integrity_level(&self, level: IntegrityLevel) -> bool {
+        let kind = self.indexed_storage_kind();
+        if kind == IndexedStorageKind::Dictionary {
+            return self.indexed_dictionary().has_integrity_level(level);
+        }
+        level.allows(kind.dense_attributes()) || self.indexed_real_size() == 0
     }
 
     // 7.3.24 EnumerableOwnPropertyNames ( O, kind ), https://tc39.es/ecma262/#sec-enumerableownpropertynames
@@ -1876,7 +2056,7 @@ impl Object {
             let realm = vm
                 .current_realm()
                 .expect("there is a current realm to create the entry in");
-            let entry = Array::create_from(vm, realm, &[property_key.to_value(vm), value]);
+            let entry = Array::create_pair(vm, realm, property_key.to_value(vm), value);
 
             // iii. Append entry to properties.
             properties.push(Value::from_object(entry));
@@ -1894,12 +2074,12 @@ impl Object {
     pub fn set_of_properties_of_creates_them(&self, vm: &Vm, from: &Object) -> bool {
         let from_shape = from.shape();
         // OPTIMIZATION: The shape of `from` remembers which destination prototype chains allow creating
-        //               its properties. A dictionary shape changes in place, so it keeps nothing.
+        //               its properties, for as long as it keeps the same dictionary generation.
         let validity = self
             .shape()
             .prototype()
             .and_then(|prototype| prototype.shape().prototype_chain_validity())
-            .filter(|validity| validity.is_valid() && !from_shape.is_dictionary());
+            .filter(|validity| validity.is_valid());
         if validity.is_some_and(|validity| from_shape.set_of_properties_was_found_to_create_them(validity)) {
             return true;
         }
@@ -1913,17 +2093,11 @@ impl Object {
                 return false;
             }
             let current_shape = current.shape();
-            let mut creates_them = true;
-            from_shape.for_each_property_in_insertion_order(|property_key, _| {
-                if let Some(metadata) = current_shape.lookup(property_key)
-                    && (!metadata.attributes.is_writable() || current.get_direct(metadata.offset).is_accessor())
-                {
-                    creates_them = false;
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            });
-            if !creates_them {
+            if !from_shape.all_properties(|key, _| {
+                current_shape.lookup(key).is_none_or(|metadata| {
+                    metadata.attributes.is_writable() && !current.get_direct(metadata.offset).is_accessor()
+                })
+            }) {
                 return false;
             }
             prototype = current_shape.prototype();
@@ -1934,18 +2108,23 @@ impl Object {
         true
     }
 
-    /// Whether [[GetOwnProperty]], [[DefineOwnProperty]] and [[IsExtensible]] of this object are the ordinary ones for
-    /// `property_key`, with no property that waits for its value. They never throw then, and run no code where the
-    /// object has no static placeholders either. The internal methods of an object never change.
-    pub fn has_ordinary_own_property_methods_for(&self, property_key: &PropertyKey) -> bool {
+    /// Whether defining this property has the ordinary behavior, including the
+    /// extensibility check, and looking up the current value needs no initialization.
+    #[inline]
+    pub(crate) fn can_define_own_property_in_storage(&self, property_key: &PropertyKey) -> bool {
         let methods = self.methods();
-        if methods.internal_is_extensible.is_some() {
+        if self.has_static_placeholders() || methods.internal_is_extensible.is_some() {
             return false;
         }
-        // NB: Arrays answer "length" and array indices themselves, and other keys like ordinary objects. Arrays of a
-        //     host class with hooks have a method table of their own.
+        // NB: Indexed storage updates the length of an array. This also implements
+        //     Array's [[DefineOwnProperty]] once we have checked it can grow.
+        //     Arrays of host classes with hooks have a method table of their own.
         if core::ptr::eq(methods, &raw const ARRAY_OBJECT_METHODS) {
-            return !property_key.is_number() && *property_key != NAMES.length && !self.has_unimplemented_properties();
+            return !self.has_unimplemented_properties()
+                && *property_key != NAMES.length
+                && (!property_key.is_number()
+                    || property_key.as_number() < self.indexed_array_like_size()
+                    || self.has_writable_array_length());
         }
         methods.internal_define_own_property.is_none() && self.has_ordinary_get_own_property_for(property_key)
     }
@@ -1982,6 +2161,9 @@ impl Object {
     ///               does not have are created when nothing on the prototype chain takes them. Returns whether the
     ///               properties were copied this way.
     pub fn copy_properties_in_one_go(&self, vm: &Vm, from: &Object, copy_with: CopyPropertiesWith) -> bool {
+        if from.indexed_storage_kind() != IndexedStorageKind::None {
+            return copy_with == CopyPropertiesWith::Set && self.try_assign_indexed_properties(from);
+        }
         let target_shape = self.shape();
         let from_shape = from.shape();
         // NB: A dictionary shape changes in place, so it neither keeps plans nor is the target shape of one. Objects of
@@ -1992,7 +2174,7 @@ impl Object {
             || self.has_unimplemented_properties()
             || self.has_static_placeholders()
             || self.has_global_object_flag()
-            || !from.own_property_keys_are_those_of_its_shape()
+            || !from.has_ordinary_own_properties()
             || !from.can_read_named_values_directly()
         {
             return false;
@@ -2006,12 +2188,12 @@ impl Object {
             if target_shape.property_count() != 0
                 || target_shape.is_non_extensible()
                 || !from_shape.has_only_default_properties()
-                || !self.can_add_copied_properties(vm, from, copy_with)
+                || !self.can_add_copied_properties(vm, from, copy_with == CopyPropertiesWith::Set)
             {
                 return false;
             }
-            self.unsafe_set_shape(target_shape.create_dictionary_transition_with_properties_of(vm, &from_shape));
-            self.initialize_direct_from(from, from_shape.property_count());
+            let result_shape = target_shape.create_dictionary_transition_with_properties_of(vm, &from_shape);
+            self.clone_named_properties(result_shape, from);
             return true;
         }
         // Copy plans do not transition to a dictionary.
@@ -2024,9 +2206,88 @@ impl Object {
         self.copy_properties_in_one_go_with_plan(vm, from, copy_with, target_shape, from_shape)
     }
 
-    fn can_add_copied_properties(&self, vm: &Vm, from: &Object, copy_with: CopyPropertiesWith) -> bool {
+    fn can_assign_indices(&self) -> bool {
+        self.indexed_storage_kind() != IndexedStorageKind::Dictionary
+            && self.extensible()
+            && !self.shape().is_prototype_shape()
+            && !self.has_global_object_flag()
+            && !self.has_unimplemented_properties()
+            && !self.requires_slow_add_own_property()
+            && self.has_no_inherited_indices()
+            && (!self.has_magical_length_property() || self.has_writable_array_length())
+    }
+
+    /// Assign a string's or typed array's indices if they cover the target's entire indexed
+    /// storage. Build all values before installing the new buffer.
+    pub(crate) fn try_assign_all_indices(
+        &self,
+        vm: &Vm,
+        count: usize,
+        fill: impl FnOnce(&DeferGc<'_>, &mut [Value]),
+    ) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if count > value_storage::MAX_CAPACITY as usize
+            || count < self.indexed_array_like_size() as usize
+            || !self.can_assign_indices()
+        {
+            return false;
+        }
+        self.replace_indices(vm, count, IndexedStorageKind::Packed, fill);
+        true
+    }
+
+    /// Build new dense storage in one go. The caller has either checked that
+    /// writing the indices is unobservable or is initializing a fresh object.
+    pub(crate) fn replace_indices(
+        &self,
+        vm: &Vm,
+        count: usize,
+        kind: IndexedStorageKind,
+        fill: impl FnOnce(&DeferGc<'_>, &mut [Value]),
+    ) {
+        assert!(matches!(kind, IndexedStorageKind::Packed | IndexedStorageKind::Holey));
+        let defer_gc = DeferGc::new(vm);
+        let mut elements = NewElements::allocate(vm, &defer_gc, count);
+        fill(&defer_gc, elements.values_mut(&defer_gc));
+        self.free_indexed_elements();
+        self.adopt_indexed_elements(elements.values);
+        self.indexed_storage_kind.set(kind);
+        self.set_indexed_array_like_size_field(elements.count);
+    }
+
+    /// Handle an indexed source in one go only when all Sets are ordinary data property writes.
+    /// In particular, assigning an array neither copies its length nor visits its holes.
+    fn try_assign_indexed_properties(&self, from: &Object) -> bool {
+        if from.shape().property_count() != 0
+            || from.indexed_storage_kind() == IndexedStorageKind::Dictionary
+            || !from.enumerable_own_properties_are_in_storage()
+            || !from.can_read_named_values_directly()
+            || !self.can_assign_indices()
+        {
+            return false;
+        }
+        if core::ptr::eq(self, from) {
+            return true;
+        }
+        if from.indexed_storage_kind().is_packed()
+            && matches!(
+                self.indexed_storage_kind(),
+                IndexedStorageKind::None | IndexedStorageKind::Packed
+            )
+        {
+            // SAFETY: The objects are distinct and updating the target cannot run user code or collect.
+            unsafe { from.with_dense_elements(|values| self.assign_packed_elements(values)) };
+        } else {
+            from.for_each_indexed_property(|index, element| self.indexed_put(index, element.value, DEFAULT_ATTRIBUTES));
+        }
+        true
+    }
+
+    fn can_add_copied_properties(&self, vm: &Vm, from: &Object, needs_prototype_check: bool) -> bool {
         !self.requires_slow_add_own_property()
-            && (copy_with != CopyPropertiesWith::Set || self.set_of_properties_of_creates_them(vm, from))
+            && (!needs_prototype_check || self.set_of_properties_of_creates_them(vm, from))
     }
 
     /// The copy of the own enumerable properties of `from` onto this object, which has the same shape, like `from`
@@ -2034,21 +2295,26 @@ impl Object {
     /// changes no shape, and only values where the object takes them all without running code. Needs no plan.
     fn copy_values_onto_object_of_same_shape(&self, vm: &Vm, from: &Object, copy_with: CopyPropertiesWith) -> bool {
         let shape = self.shape();
+        if shape.has_default_string_properties_in_order() {
+            if core::ptr::eq(self, from) {
+                return true;
+            }
+            // NB: The target is neither a prototype nor the global object. Still check its slots,
+            //     as a slot can hold a lazy function or accessor.
+            if !self.has_only_data_slots() {
+                return false;
+            }
+            self.copy_direct_from(from, shape.property_count());
+            return true;
+        }
         let takes = |attributes: PropertyAttributes| match copy_with {
             CopyPropertiesWith::Set => attributes.is_writable(),
             CopyPropertiesWith::CreateDataProperty => attributes == DEFAULT_ATTRIBUTES,
         };
-        let mut takes_them = true;
-        shape.for_each_property_in_insertion_order(|_, metadata| {
-            if metadata.attributes.is_enumerable()
-                && (!takes(metadata.attributes) || self.get_direct(metadata.offset).is_accessor())
-            {
-                takes_them = false;
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        });
-        if !takes_them {
+        if !shape.all_properties(|_, metadata| {
+            !metadata.attributes.is_enumerable()
+                || (takes(metadata.attributes) && !self.get_direct(metadata.offset).is_accessor())
+        }) {
             return false;
         }
         // NB: An object copied onto itself keeps its values.
@@ -2072,27 +2338,27 @@ impl Object {
         target_shape: Gc<Shape>,
         from_shape: Gc<Shape>,
     ) -> bool {
-        let property_count = from_shape.property_count();
-        let (plan_index, result_shape, facts) = match from_shape.find_copy_plan(target_shape) {
-            Some(found) => found,
-            None => {
-                let onto_new_object_shape = vm
-                    .current_realm()
-                    .is_some_and(|realm| realm.new_object_shape() == target_shape);
-                let Some(index) = from_shape.place_for_copy_plan(onto_new_object_shape) else {
-                    return false;
-                };
-                let (plan, result_shape) = Self::make_copy_plan(vm, target_shape, &from_shape);
-                let facts = plan.facts;
-                from_shape.keep_copy_plan(vm, index, plan);
-                (index, result_shape, facts)
-            }
-        };
+        let (plan_index, result_shape, facts, needs_prototype_check) =
+            match from_shape.find_copy_plan(target_shape, copy_with) {
+                Some(found) => found,
+                None => {
+                    let onto_new_object_shape = vm
+                        .current_realm()
+                        .is_some_and(|realm| realm.new_object_shape() == target_shape);
+                    let Some(index) = from_shape.place_for_copy_plan(onto_new_object_shape) else {
+                        return false;
+                    };
+                    let (plan, result_shape) = Self::make_copy_plan(vm, target_shape, &from_shape);
+                    let facts = plan.facts;
+                    from_shape.keep_copy_plan(vm, index, plan);
+                    (index, result_shape, facts, copy_with == CopyPropertiesWith::Set)
+                }
+            };
         if !facts.takes_existing(copy_with) {
             return false;
         }
         let adds = result_shape != target_shape;
-        if adds && !self.can_add_copied_properties(vm, from, copy_with) {
+        if adds && !self.can_add_copied_properties(vm, from, needs_prototype_check) {
             return false;
         }
 
@@ -2100,8 +2366,7 @@ impl Object {
         //     leaves it without a transition away from it.
         debug_assert!(!adds || !target_shape.is_stable());
         if facts.keeps_slots {
-            self.unsafe_set_shape(result_shape);
-            self.initialize_direct_from(from, property_count);
+            self.clone_named_properties(result_shape, from);
             return true;
         }
         let existing_count = target_shape.property_count();
@@ -2706,6 +2971,10 @@ impl Object {
         }
     }
 
+    pub fn has_ordinary_set_prototype_of(&self) -> bool {
+        self.methods().internal_set_prototype_of.is_none()
+    }
+
     pub fn internal_set_prototype_of(&self, vm: &Vm, prototype: Option<Gc<Object>>) -> ThrowCompletionOr<bool> {
         (self
             .methods()
@@ -2966,6 +3235,7 @@ impl Object {
     }
 
     // 10.1.2 [[SetPrototypeOf]] ( V ), https://tc39.es/ecma262/#sec-ordinary-object-internal-methods-and-internal-slots-setprototypeof-v
+    #[inline]
     pub fn ordinary_set_prototype_of(&self, vm: &Vm, new_prototype: Option<Gc<Object>>) -> ThrowCompletionOr<bool> {
         // 1. Let current be O.[[Prototype]].
         // 2. If SameValue(V, current) is true, return true.
@@ -2988,16 +3258,18 @@ impl Object {
             // a. If p is null, set done to true.
 
             // b. Else if SameValue(p, O) is true, return false.
-            if current == self.as_gc() {
+            if core::ptr::eq(current.as_ptr(), self) {
                 return Ok(false);
             }
-            // c. Else,
+            // OPTIMIZATION: Every object installed as a prototype has a prototype shape.
+            //               Otherwise O cannot occur further up the ordinary chain.
+            if !self.shape().is_prototype_shape() {
+                break;
+            }
 
+            // c. Else,
             // i. If p.[[GetPrototypeOf]] is not the ordinary object internal method defined in 10.1.1, set done to true.
-            // NOTE: This is a best-effort implementation; we don't have a good way of detecting whether certain virtual
-            // Object methods have been overridden by a given object, but as ProxyObject is the only one doing that for
-            // [[SetPrototypeOf]], this check does the trick.
-            if current.is_proxy_object() {
+            if !current.has_ordinary_get_prototype_of() {
                 break;
             }
 
@@ -3071,32 +3343,6 @@ impl Object {
         Some(self.descriptor_of_own_property(vm, storage_entry, parts))
     }
 
-    /// The ordinary [[GetOwnProperty]] of `property_key` where it makes nothing: None where the property may wait for its
-    /// value, or is an accessor some of whose functions were not made yet (see NativeAccessor), having done nothing.
-    #[cfg(feature = "jit")]
-    pub(crate) fn ordinary_get_own_property_making_nothing(
-        &self,
-        vm: &Vm,
-        property_key: &PropertyKey,
-    ) -> Option<Option<PropertyDescriptor>> {
-        debug_assert!(!self.has_unimplemented_properties());
-        if self.property_may_wait_for_value(property_key) {
-            return None;
-        }
-        let Some(storage_entry) = self.storage_get(vm, property_key) else {
-            return Some(None);
-        };
-        if storage_entry.value.is_accessor() && storage_entry.value.as_accessor().has_unmade_functions() {
-            return None;
-        }
-        // NB: An accessor whose functions were all made gives them without making anything.
-        Some(Some(self.descriptor_of_own_property(
-            vm,
-            storage_entry,
-            WantedAccessorParts::Neither,
-        )))
-    }
-
     /// Steps 2 to 8 of OrdinaryGetOwnProperty for the own property in `storage_entry`.
     fn descriptor_of_own_property(
         &self,
@@ -3159,6 +3405,67 @@ impl Object {
         descriptor
     }
 
+    /// OrdinaryDefineOwnProperty after can_define_own_property_in_storage().
+    /// None if we would need to make an accessor function. A false result
+    /// leaves the object unchanged.
+    #[inline]
+    pub(crate) fn try_define_own_property_in_storage(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        descriptor: &mut PropertyDescriptor,
+    ) -> Option<bool> {
+        debug_assert!(self.can_define_own_property_in_storage(property_key));
+        let Some(current) = self.stored_property(property_key) else {
+            // ValidateAndApplyPropertyDescriptor, step 2.
+            if !self.extensible() {
+                return Some(false);
+            }
+            add_property_from_descriptor(vm, self, property_key, descriptor);
+            return Some(true);
+        };
+
+        // A data property keeps its kind and attributes. A frozen value
+        // must stay the same (step 5.e.ii), otherwise we can write directly.
+        if let Some(value) = descriptor.value
+            && !value.is_accessor()
+            && !current.value.is_accessor()
+            && descriptor
+                .writable
+                .is_none_or(|writable| writable == current.attributes.is_writable())
+            && descriptor
+                .enumerable
+                .is_none_or(|enumerable| enumerable == current.attributes.is_enumerable())
+            && descriptor
+                .configurable
+                .is_none_or(|configurable| configurable == current.attributes.is_configurable())
+        {
+            if !current.attributes.is_writable() && !current.attributes.is_configurable() {
+                if !same_value(value, current.value) {
+                    return Some(false);
+                }
+            } else if let Some(offset) = current.property_offset {
+                self.replace_direct(vm, offset, value);
+            } else {
+                self.indexed_put(property_key.as_number(), value, current.attributes);
+            }
+            descriptor.property_offset = current.property_offset;
+            return Some(true);
+        }
+        if current.value.is_accessor() && current.value.as_accessor().has_unmade_functions() {
+            return None;
+        }
+        let current = self.descriptor_of_own_property(vm, current, WantedAccessorParts::Neither);
+        Some(validate_and_apply_property_descriptor(
+            vm,
+            Some(self),
+            property_key,
+            self.extensible(),
+            descriptor,
+            &Some(current),
+        ))
+    }
+
     // 10.1.6 [[DefineOwnProperty]] ( P, Desc ), https://tc39.es/ecma262/#sec-ordinary-object-internal-methods-and-internal-slots-defineownproperty-p-desc
     // 10.1.6.1 OrdinaryDefineOwnProperty ( O, P, Desc ), https://tc39.es/ecma262/#sec-ordinarydefineownproperty
     pub fn ordinary_define_own_property(
@@ -3168,6 +3475,13 @@ impl Object {
         property_descriptor: &mut PropertyDescriptor,
         precomputed_get_own_property: Option<&Option<PropertyDescriptor>>,
     ) -> ThrowCompletionOr<bool> {
+        if precomputed_get_own_property.is_none()
+            && self.can_define_own_property_in_storage(property_key)
+            && let Some(result) = self.try_define_own_property_in_storage(vm, property_key, property_descriptor)
+        {
+            return Ok(result);
+        }
+
         // 1. Let current be ? O.[[GetOwnProperty]](P).
         let current = match precomputed_get_own_property {
             Some(precomputed_get_own_property) => *precomputed_get_own_property,
@@ -3792,7 +4106,19 @@ impl Object {
 
     // Implementation-specific storage abstractions
 
+    /// The slot as stored, without initializing static properties.
+    #[inline(always)]
+    pub(crate) fn stored_property(&self, property_key: &PropertyKey) -> Option<ValueAndAttributes> {
+        self.read_property_slot(property_key, None)
+    }
+
     pub fn storage_get(&self, vm: &Vm, property_key: &PropertyKey) -> Option<ValueAndAttributes> {
+        self.read_property_slot(property_key, Some(vm))
+    }
+
+    /// Passing a VM permits initialization of a lazy named slot.
+    #[inline(always)]
+    fn read_property_slot(&self, property_key: &PropertyKey, vm: Option<&Vm>) -> Option<ValueAndAttributes> {
         if property_key.is_number() {
             return self.indexed_get(property_key.as_number());
         }
@@ -3800,7 +4126,10 @@ impl Object {
         let metadata = self.shape().lookup(property_key)?;
 
         let mut value = self.get_direct(metadata.offset);
-        if self.has_static_placeholders() && is_static_placeholder(value) {
+        if let Some(vm) = vm
+            && self.has_static_placeholders()
+            && is_static_placeholder(value)
+        {
             value = self.make_static_property(vm, property_key, metadata.offset);
         }
 
@@ -3915,12 +4244,7 @@ impl Object {
     /// storage_get() for a symbol key of a private name, which is never in a static property table.
     fn storage_get_symbol(&self, property_key: &PropertyKey) -> Option<ValueAndAttributes> {
         assert!(property_key.is_private());
-        let metadata = self.shape().lookup(property_key)?;
-        Some(ValueAndAttributes {
-            value: self.get_direct(metadata.offset),
-            attributes: metadata.attributes,
-            property_offset: Some(metadata.offset),
-        })
+        self.stored_property(property_key)
     }
 
     #[inline]
@@ -4171,35 +4495,6 @@ impl Object {
         self.define_direct_property(vm, property_key, Value::from_object(function), attribute);
     }
 
-    /// define_native_function() with a native function whose behaviour captures state, see NativeFunction::create().
-    #[allow(clippy::too_many_arguments)]
-    pub fn define_capturing_native_function<C, F>(
-        &self,
-        vm: &Vm,
-        realm: Gc<Realm>,
-        property_key: &PropertyKey,
-        captures: C,
-        native_function: F,
-        length: i32,
-        attribute: PropertyAttributes,
-        builtin: Option<Builtin>,
-    ) where
-        C: Trace + 'static,
-        F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-    {
-        let function = NativeFunction::create(
-            vm,
-            captures,
-            native_function,
-            length,
-            property_key,
-            Some(realm),
-            None,
-            builtin,
-        );
-        self.define_direct_property(vm, property_key, Value::from_object(function), attribute);
-    }
-
     pub fn define_direct_property(
         &self,
         vm: &Vm,
@@ -4434,50 +4729,228 @@ impl Object {
             .is_some_and(|properties| properties.contains(property_key.as_string()))
     }
 
+    /// Steps 2 to 4 of ObjectDefineProperties for descriptor maps that
+    /// require no user code. Indices precede strings, and symbols come last.
+    /// On failure the caller can discard everything collected so far.
+    fn collect_stored_descriptors(
+        &self,
+        fields: &DescriptorFieldCache,
+        mut append: impl FnMut(PropertyKey, PropertyDescriptor),
+    ) -> bool {
+        // A stored descriptor must itself be an object. Accessors and
+        // placeholders fail that check and take the ordinary path.
+        if !self.enumerable_own_properties_are_in_storage()
+            || self.methods().internal_get.is_some()
+            || self.has_static_placeholders()
+        {
+            return false;
+        }
+        let mut collect = |key: PropertyKey, value: Value| {
+            if !value.is_object() {
+                return false;
+            }
+            let Some(descriptor) = fields.read_descriptor(&value.as_object()) else {
+                return false;
+            };
+            append(key, descriptor);
+            true
+        };
+        let mut valid = true;
+        if self.indexed_storage_kind() != IndexedStorageKind::None {
+            self.for_each_indexed_property(|index, entry| {
+                if valid && entry.attributes.is_enumerable() {
+                    valid = collect(PropertyKey::from(index), entry.value);
+                }
+            });
+            if !valid {
+                return false;
+            }
+        }
+        let shape = self.shape();
+        let mut has_symbols = false;
+        for symbols in [false, true] {
+            shape.for_each_property_in_insertion_order(|key, metadata| {
+                if !metadata.attributes.is_enumerable() || key.is_private() {
+                    return ControlFlow::Continue(());
+                }
+                has_symbols |= key.is_symbol();
+                if key.is_symbol() != symbols {
+                    return ControlFlow::Continue(());
+                }
+                if !collect(key.clone(), self.get_direct(metadata.offset)) {
+                    valid = false;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+            if !valid || !has_symbols {
+                break;
+            }
+        }
+        valid
+    }
+
+    /// On an extensible, empty ordinary object all keys are new and
+    /// defining them cannot fail or run user code.
+    #[inline]
+    pub(crate) fn can_add_all_properties(&self) -> bool {
+        let shape = self.shape();
+        shape.property_count() == 0
+            && self.indexed_storage_kind() == IndexedStorageKind::None
+            && self.extensible()
+            && !shape.is_prototype_shape()
+            && !shape.is_dictionary()
+            && core::ptr::eq(self.class(), Self::CLASS)
+            && !self.has_unimplemented_properties()
+            && !self.has_static_placeholders()
+            && !self.has_global_object_flag()
+    }
+
+    /// A map with default properties provides one definition per slot.
+    /// No code can observe the order in which we read data descriptors,
+    /// and the result shape preserves the map's key order, even after
+    /// dictionary deletions or when strings and symbols are interleaved.
+    fn try_add_named_properties(&self, vm: &Vm, defer_gc: &DeferGc<'_>, props: &Object) -> bool {
+        let shape = props.shape();
+        // SAFETY: Collection is deferred, and the conversion below does
+        // not call user code or change any of the input slots.
+        let input = unsafe { props.named_property_values() };
+        if input.is_empty() {
+            return true;
+        }
+        const INLINE_CAPACITY: usize = 16;
+        let mut values = defer_gc.cover(SmallVec::<[Value; INLINE_CAPACITY]>::new());
+        let mut attributes = SmallVec::<[PropertyAttributes; INLINE_CAPACITY]>::new();
+        if input.len() > INLINE_CAPACITY {
+            values.reserve_exact(input.len());
+            attributes.reserve_exact(input.len());
+        }
+        let fields = vm.descriptor_field_cache();
+        for &value in input {
+            if !value.is_object() {
+                return false;
+            }
+            let Some((value, attrs)) = fields.read_new_property(vm, &value.as_object()) else {
+                return false;
+            };
+            values.push(value);
+            attributes.push(attrs);
+        }
+        let result = shape.shape_after_definitions(vm, self.shape(), &attributes);
+        self.ensure_named_storage_capacity(result.property_count());
+        self.initialize_direct_values(&values);
+        self.shape.set(result);
+        true
+    }
+
+    fn definition_capacity(&self) -> usize {
+        let shape = self.shape();
+        if shape.has_default_string_properties_in_order() {
+            shape.property_count() as usize
+        } else {
+            0
+        }
+    }
+
+    /// The JIT can fall back to the builtin if the target is still
+    /// unchanged and none of the descriptor reads have run user code.
+    #[cfg(feature = "jit")]
+    pub(crate) fn try_define_properties_in_storage(&self, vm: &Vm, properties: Value) -> bool {
+        properties.is_object()
+            && self.can_add_all_properties()
+            && self.try_add_all_properties(vm, &properties.as_object())
+    }
+
+    fn try_add_all_properties(&self, vm: &Vm, props: &Object) -> bool {
+        debug_assert!(self.can_add_all_properties());
+        DeferGc::scope(vm, |defer_gc| {
+            if props.own_property_keys_are_those_of_its_shape()
+                && props.shape().has_only_default_properties()
+                && props.methods().internal_get.is_none()
+                && !props.has_static_placeholders()
+            {
+                return self.try_add_named_properties(vm, defer_gc, props);
+            }
+            let capacity = props.definition_capacity();
+            let mut list = defer_gc.cover(SmallVec::<[(PropertyKey, PropertyDescriptor); 8]>::with_capacity(
+                capacity,
+            ));
+            if !props.collect_stored_descriptors(vm.descriptor_field_cache(), |key, descriptor| {
+                list.push((key, descriptor));
+            }) {
+                return false;
+            }
+            // All descriptors, even those that refer to the target, must
+            // have been read before adding the first property.
+            self.ensure_named_storage_capacity(capacity as u32);
+            for (key, descriptor) in list.iter_mut() {
+                add_property_from_descriptor(vm, self, key, descriptor);
+            }
+            true
+        })
+    }
+
     // 20.1.2.3.1 ObjectDefineProperties ( O, Properties ), https://tc39.es/ecma262/#sec-objectdefineproperties
     pub fn define_properties(&self, vm: &Vm, properties: Value) -> ThrowCompletionOr<Gc<Object>> {
         // 1. Let props be ? ToObject(Properties).
         let props = properties.to_object(vm)?;
 
-        // 2. Let keys be ? props.[[OwnPropertyKeys]]().
-        let keys = props.internal_own_property_keys(vm)?;
-
+        let shape = props.shape();
+        if shape.property_count() == 0 && props.own_property_keys_are_those_of_its_shape() {
+            return Ok(self.as_gc());
+        }
         // 3. Let descriptors be a new empty List.
-        let descriptors: MarkedVec<(PropertyKey, PropertyDescriptor)> = MarkedVec::new(vm);
+        let add_all = self.can_add_all_properties();
+        let descriptors = MarkedVec::with_capacity(vm, if add_all { 0 } else { props.definition_capacity() });
+        let collected = if add_all {
+            self.try_add_all_properties(vm, &props)
+        } else {
+            // Keep collection deferred while appending to the list under the
+            // source shape's borrow. Definitions below can run user code.
+            DeferGc::scope(vm, |_| {
+                props.collect_stored_descriptors(vm.descriptor_field_cache(), |key, descriptor| {
+                    descriptors.push((key, descriptor));
+                })
+            })
+        };
+        if !collected {
+            descriptors.clear();
+            // 2. Let keys be ? props.[[OwnPropertyKeys]]().
+            let keys = props.internal_own_property_keys(vm)?;
 
-        // 4. For each element nextKey of keys, do
-        for index in 0..keys.len() {
-            let next_key = keys.get(index).expect("the index is in bounds");
-            let property_key = PropertyKey::from_value(vm, next_key).must();
+            // 4. For each element nextKey of keys, do
+            for index in 0..keys.len() {
+                let next_key = keys.get(index).expect("the index is in bounds");
+                let property_key = PropertyKey::from_value(vm, next_key).must();
 
-            // a. Let propDesc be ? props.[[GetOwnProperty]](nextKey).
-            let property_descriptor = props.internal_get_own_property(vm, &property_key)?;
+                // a. Let propDesc be ? props.[[GetOwnProperty]](nextKey).
+                let property_descriptor = props.internal_get_own_property(vm, &property_key)?;
 
-            // b. If propDesc is not undefined and propDesc.[[Enumerable]] is true, then
-            if let Some(property_descriptor) = property_descriptor
-                && property_descriptor
-                    .enumerable
-                    .expect("a property descriptor of an own property is complete")
-            {
-                // i. Let descObj be ? Get(props, nextKey).
-                let descriptor_object = props.get(vm, &property_key)?;
+                // b. If propDesc is not undefined and propDesc.[[Enumerable]] is true, then
+                if let Some(property_descriptor) = property_descriptor
+                    && property_descriptor
+                        .enumerable
+                        .expect("a property descriptor of an own property is complete")
+                {
+                    // i. Let descObj be ? Get(props, nextKey).
+                    let descriptor_object = props.get(vm, &property_key)?;
 
-                // ii. Let desc be ? ToPropertyDescriptor(descObj).
-                let descriptor = to_property_descriptor(vm, descriptor_object)?;
+                    // ii. Let desc be ? ToPropertyDescriptor(descObj).
+                    let descriptor = to_property_descriptor(vm, descriptor_object)?;
 
-                // iii. Append the pair (a two element List) consisting of nextKey and desc to the end of descriptors.
-                descriptors.push((property_key, descriptor));
+                    // iii. Append the pair (a two element List) consisting of nextKey and desc to the end of descriptors.
+                    descriptors.push((property_key, descriptor));
+                }
             }
         }
 
         // 5. For each element pair of descriptors, do
-        for index in 0..descriptors.len() {
+        for (name, descriptor) in descriptors.values().iter() {
             // a. Let P be the first element of pair.
             // b. Let desc be the second element of pair.
-            let (name, mut descriptor) = descriptors.get(index).expect("the index is in bounds");
-
+            let mut descriptor = *descriptor;
             // c. Perform ? DefinePropertyOrThrow(O, P, desc).
-            self.define_property_or_throw(vm, &name, &mut descriptor)?;
+            self.define_property_or_throw(vm, name, &mut descriptor)?;
         }
 
         // 6. Return O.
@@ -4563,10 +5036,11 @@ impl Object {
                 if ObjectPrototype::is_value_of_function(vm, method.as_function()) {
                     continue;
                 }
-                if ObjectPrototype::is_to_string_function(vm, method.as_function())
-                    && let Some(string) = special_property_cache::object_to_string(self)
-                {
-                    return Ok(Value::from_string(string));
+                if ObjectPrototype::is_to_string_function(vm, method.as_function()) {
+                    let result = special_property_cache::object_to_string(vm, self);
+                    if !result.is_empty() {
+                        return Ok(result);
+                    }
                 }
 
                 // i. Let result be ? Call(method, O).
@@ -4598,6 +5072,20 @@ impl Object {
 
     pub fn extensible(&self) -> bool {
         self.has_flag(object_flag::IS_EXTENSIBLE)
+    }
+
+    /// Avoid the native frame where preventing extensions has the ordinary behavior and
+    /// does not reify lazy function properties or invalidate a prototype chain.
+    #[cfg(feature = "jit")]
+    pub(crate) fn try_prevent_extensions(&self, vm: &Vm) -> bool {
+        if self.methods().internal_prevent_extensions.is_some()
+            || self.is_ecmascript_function_object()
+            || self.shape().is_prototype_shape()
+        {
+            return false;
+        }
+        self.set_non_extensible(vm);
+        true
     }
 
     pub fn set_non_extensible(&self, vm: &Vm) {
@@ -4824,9 +5312,26 @@ impl Object {
         }
     }
 
-    /// Gives the first `count` slots of this object, which just got its shape, the values `from` has in them. Nothing
-    /// can have read them yet.
-    fn initialize_direct_from(&self, from: &Object, count: u32) {
+    /// Give an object with no named properties a copy of all the named slots of `from`.
+    #[inline(always)]
+    fn clone_named_properties(&self, shape: Gc<Shape>, from: &Object) {
+        debug_assert_eq!(self.shape().property_count(), 0);
+        let count = shape.property_count();
+        debug_assert_eq!(count, from.shape().property_count());
+        let capacity = self.named_storage_capacity();
+        if count <= capacity {
+            self.copy_direct_from(from, count);
+        } else {
+            self.move_named_storage_out_of_line(capacity, count, Some(from));
+        }
+        self.shape.set(shape);
+    }
+
+    /// Copy the first `count` slots into freshly initialized storage, or overwrite slots whose
+    /// replacement cannot be observed by a watchpoint or a dependency on the global object.
+    #[inline]
+    fn copy_direct_from(&self, from: &Object, count: u32) {
+        debug_assert!(!self.shape().has_watched_slots() && !self.has_global_object_flag());
         assert!(!core::ptr::eq(self, from));
         assert!(count <= self.named_storage_capacity() && count <= from.named_storage_capacity());
         // SAFETY: The named storage of each object holds at least `count` values, and the two are not the same storage,
@@ -4966,13 +5471,13 @@ impl Object {
         // Start with four values. Objects without inline slots would
         // otherwise allocate three times for their first three properties.
         let new_capacity = needed.max(old_capacity.saturating_mul(2).clamp(4, value_storage::MAX_CAPACITY));
-        self.move_named_storage_out_of_line(old_capacity, new_capacity);
+        self.move_named_storage_out_of_line(old_capacity, new_capacity, None);
     }
 
     /// NB: The capacity of the storage never shrinks, which JIT code that added properties to an object it allocated
     ///     relies on.
     #[inline(never)]
-    fn move_named_storage_out_of_line(&self, old_capacity: u32, new_capacity: u32) {
+    fn move_named_storage_out_of_line(&self, old_capacity: u32, new_capacity: u32, clone_from: Option<&Object>) {
         let overlapped_indexed_elements = self.named_storage_overlaps_indexed_elements();
 
         // NB: Callers may have given the object a shape with more properties than its storage has room for already, so
@@ -4981,18 +5486,21 @@ impl Object {
         let heap = self.vm().heap();
         let old_storage = self.named_properties.get();
         let large = old_capacity > value_storage::MAX_CELL_CAPACITY;
-        if large {
-            // SAFETY: Named storage above this size is a separate large cell owned exclusively by the object.
-            //         No borrower of its slots can grow the storage.
-            if unsafe { value_storage::try_resize(heap, old_storage, new_capacity, Value::UNDEFINED) } {
-                return;
+        let values = if let Some(from) = clone_from {
+            // SAFETY: Allocation cannot collect and the new storage does not alias the source.
+            unsafe { from.named_property_values() }
+        } else {
+            if large {
+                // SAFETY: Named storage above this size is a separate large cell owned exclusively by the object.
+                //         No borrower of its slots can grow the storage.
+                if unsafe { value_storage::try_resize(heap, old_storage, new_capacity, Value::UNDEFINED) } {
+                    return;
+                }
             }
-        }
-        let new_storage = value_storage::allocate(heap, new_capacity, Value::UNDEFINED);
-        // SAFETY: Both storages hold at least old_capacity values, and they do not overlap.
-        unsafe {
-            core::ptr::copy_nonoverlapping(old_storage, new_storage, old_capacity as usize);
-        }
+            // SAFETY: The object owns the old storage and storage allocation cannot collect.
+            unsafe { ak::slice_from_raw_parts(old_storage, old_capacity as usize) }
+        };
+        let new_storage = value_storage::allocate_with_values(heap, new_capacity, values, Value::UNDEFINED);
         value_storage::install(&self.named_properties, new_storage);
         if large {
             // SAFETY: The object was the only owner of the previous large storage and has replaced it.
@@ -5014,7 +5522,7 @@ impl Object {
     #[cold]
     fn move_overlapping_named_storage_out_of_line(&self) {
         let capacity = self.named_storage_capacity();
-        self.move_named_storage_out_of_line(capacity, capacity);
+        self.move_named_storage_out_of_line(capacity, capacity, None);
     }
 
     // Indexed property storage
@@ -5093,10 +5601,7 @@ impl Object {
     }
 
     fn indexed_elements_capacity(&self) -> u32 {
-        if !matches!(
-            self.indexed_storage_kind(),
-            IndexedStorageKind::Packed | IndexedStorageKind::Holey
-        ) {
+        if !self.indexed_storage_kind().has_dense_storage() {
             return 0;
         }
         let elements = self.indexed_elements.get();
@@ -5107,6 +5612,7 @@ impl Object {
         unsafe { value_storage::capacity(elements) }
     }
 
+    #[inline(always)]
     fn indexed_element(&self, index: u32) -> Value {
         assert!(index < self.indexed_elements_capacity());
         // SAFETY: The index is within the elements buffer.
@@ -5114,6 +5620,7 @@ impl Object {
     }
 
     fn set_indexed_element(&self, index: u32, value: Value) {
+        debug_assert_ne!(self.indexed_storage_kind(), IndexedStorageKind::Shared);
         assert!(index < self.indexed_elements_capacity());
         // SAFETY: The index is within the elements buffer.
         unsafe { value_storage::store(self.indexed_elements.get().add(index as usize), value) };
@@ -5156,6 +5663,9 @@ impl Object {
 
     fn drop_indexed_storage(&self) {
         let elements = self.indexed_elements.replace(core::ptr::null_mut());
+        if self.indexed_storage_kind() == IndexedStorageKind::Shared {
+            return;
+        }
         // SAFETY: Only the object keeps the buffer, and it cannot be replaced while borrowed.
         unsafe { value_storage::release(self.vm().heap(), elements) };
     }
@@ -5171,9 +5681,29 @@ impl Object {
         }
     }
 
+    /// Turn immutable packed storage into a private, writable buffer. An append
+    /// that would have to grow the private copy can make room in the same step.
+    #[inline(never)]
+    fn copy_shared_elements(&self, needed_capacity: u32) {
+        debug_assert_eq!(self.indexed_storage_kind(), IndexedStorageKind::Shared);
+        // SAFETY: Shared elements point into a value storage cell of the shape or an array.
+        #[cfg(feature = "jit")]
+        unsafe { value_storage::cell(self.indexed_elements.get()) }.note_copy();
+        // SAFETY: The old values are immutable and allocating the copy does not collect.
+        let values = unsafe { self.dense_indexed_values() };
+        let capacity = needed_capacity.max(self.indexed_array_like_size());
+        let elements = value_storage::allocate_with_values(self.vm().heap(), capacity, values, Value::EMPTY);
+        value_storage::install(&self.indexed_elements, elements);
+        self.indexed_storage_kind.set(IndexedStorageKind::Packed);
+    }
+
     fn ensure_indexed_elements(&self, needed_capacity: u32) {
         assert!(!self.is_ecmascript_function_object());
         self.make_room_for_indexed_storage();
+        if self.indexed_storage_kind() == IndexedStorageKind::Shared {
+            self.copy_shared_elements(needed_capacity);
+            return;
+        }
         if !self.indexed_elements.get().is_null() && self.indexed_elements_capacity() >= needed_capacity {
             return;
         }
@@ -5181,6 +5711,7 @@ impl Object {
     }
 
     fn resize_indexed_elements(&self, needed_capacity: u32) {
+        debug_assert_ne!(self.indexed_storage_kind(), IndexedStorageKind::Shared);
         let heap = self.vm().heap();
         let old_capacity = self.indexed_elements_capacity();
         let old_elements = self.indexed_elements.get();
@@ -5213,19 +5744,21 @@ impl Object {
             }
         }
 
-        let new_elements = value_storage::allocate(heap, new_capacity, Value::EMPTY);
-        if !old_elements.is_null() {
-            let copy_count = old_capacity.min(new_capacity);
-            // SAFETY: Both buffers hold at least copy_count elements, and they do not overlap.
-            unsafe { core::ptr::copy_nonoverlapping(old_elements, new_elements, copy_count as usize) };
-        }
-
+        let initial = if old_capacity == 0 {
+            &[][..]
+        } else {
+            // SAFETY: The old storage has old_capacity initialized slots. Allocating
+            // the new storage does not collect or change any of them.
+            unsafe { ak::slice_from_raw_parts(old_elements, old_capacity.min(new_capacity) as usize) }
+        };
+        let new_elements = value_storage::allocate_with_values(heap, new_capacity, initial, Value::EMPTY);
         value_storage::install(&self.indexed_elements, new_elements);
         // SAFETY: The object was the only owner of the previous elements. Borrowers cannot grow the storage.
         unsafe { value_storage::release(heap, old_elements) };
     }
 
     fn transition_to_dictionary(&self, index: u32) {
+        debug_assert!(self.indexed_storage_kind() != IndexedStorageKind::Dictionary);
         DeferGc::scope(self.vm(), |_| {
             let size = self.indexed_real_size() + usize::from(!self.indexed_has(index));
             let dictionary = IndexedDictionary::create(self.vm(), size);
@@ -5288,6 +5821,20 @@ impl Object {
             && realm_watchpoints::default_array_prototype_chain_has_no_indexed_properties(realm)
     }
 
+    /// The two Gets in AddEntriesFromIterable, when both are own data properties.
+    #[inline]
+    pub(crate) fn packed_entry(&self) -> Option<(Value, Value)> {
+        if self.may_interfere_with_indexed_property_access() || !self.indexed_storage_kind().is_packed() {
+            return None;
+        }
+        // SAFETY: No allocation or mutation can occur between reading the
+        // storage and copying out both values.
+        let &[key, value, ..] = (unsafe { self.dense_indexed_values() }) else {
+            return None;
+        };
+        Some((key, value))
+    }
+
     /// Read an indexed data property directly. Accessors and exotic objects still need [[Get]].
     #[inline(always)]
     pub(crate) fn try_get_indexed_property(&self, index: u32) -> Option<Value> {
@@ -5331,14 +5878,14 @@ impl Object {
         }
         match self.indexed_storage_kind() {
             IndexedStorageKind::None => None,
-            IndexedStorageKind::Packed | IndexedStorageKind::Holey => {
+            IndexedStorageKind::Dictionary => self.indexed_dictionary().get(index),
+            kind => {
                 if index >= self.indexed_elements_capacity() {
                     return None;
                 }
                 let value = self.indexed_element(index);
-                (!value.is_empty()).then_some(ValueAndAttributes::new(value, DEFAULT_ATTRIBUTES))
+                (!value.is_empty()).then_some(ValueAndAttributes::new(value, kind.dense_attributes()))
             }
-            IndexedStorageKind::Dictionary => self.indexed_dictionary().get(index),
         }
     }
 
@@ -5391,9 +5938,9 @@ impl Object {
             return;
         }
 
-        // Non-default attributes require a dictionary, and functions have nowhere else to keep their elements.
+        // A single sealed element can become read-only independently of its neighbors.
         let needs_storage = index >= self.indexed_elements_capacity();
-        if attributes != DEFAULT_ATTRIBUTES
+        if attributes != kind.dense_attributes()
             || self.is_ecmascript_function_object()
             || (needs_storage && self.should_grow_as_dictionary(index))
         {
@@ -5404,7 +5951,7 @@ impl Object {
 
         let length = self.indexed_array_like_size();
         let end = index.checked_add(1).expect("an array index is below u32::MAX");
-        if needs_storage {
+        if needs_storage || kind == IndexedStorageKind::Shared {
             // OPTIMIZATION: An array that got its length first, like Array(n), mostly gets all its elements next.
             //               Make room for them at once, up to the largest size class.
             self.ensure_indexed_elements(end.max(length.min(value_storage::MAX_CELL_CAPACITY)));
@@ -5413,7 +5960,7 @@ impl Object {
         // Filling the last slot of Array(n) can make it packed. Appending cannot fill an existing
         // hole, and counting the elements on every append would make growing a holey array quadratic.
         if value.is_empty() || index > length {
-            self.indexed_storage_kind.set(IndexedStorageKind::Holey);
+            self.indexed_storage_kind.set(kind.with_holes());
         } else if kind == IndexedStorageKind::None
             || (kind == IndexedStorageKind::Holey
                 && end == length
@@ -5431,45 +5978,58 @@ impl Object {
     pub fn indexed_has(&self, index: u32) -> bool {
         match self.indexed_storage_kind() {
             IndexedStorageKind::None => false,
-            IndexedStorageKind::Packed => index < self.indexed_packed_element_count(),
-            IndexedStorageKind::Holey => {
-                index < self.indexed_packed_element_count() && !self.indexed_element(index).is_empty()
-            }
             IndexedStorageKind::Dictionary => self.indexed_dictionary().has_index(index),
+            kind => {
+                index < self.indexed_packed_element_count()
+                    && (kind.is_packed() || !self.indexed_element(index).is_empty())
+            }
         }
     }
 
     pub fn indexed_delete(&self, index: u32) {
         match self.indexed_storage_kind() {
             IndexedStorageKind::None => {}
-            IndexedStorageKind::Packed | IndexedStorageKind::Holey => {
+            IndexedStorageKind::Dictionary => self.indexed_dictionary().remove(index),
+            kind => {
                 assert!(index < self.indexed_array_like_size());
                 if index < self.indexed_elements_capacity() {
+                    if kind == IndexedStorageKind::Shared {
+                        self.copy_shared_elements(0);
+                    }
                     self.set_indexed_element(index, Value::EMPTY);
-                    self.indexed_storage_kind.set(IndexedStorageKind::Holey);
+                    self.indexed_storage_kind.set(kind.with_holes());
                 }
             }
-            IndexedStorageKind::Dictionary => self.indexed_dictionary().remove(index),
         }
     }
 
     pub fn set_indexed_array_like_size(&self, new_size: usize) -> bool {
         let old_size = self.indexed_array_like_size();
         let new_size = u32::try_from(new_size).expect("an array-like size fits in u32");
+        let kind = self.indexed_storage_kind();
         if new_size > old_size {
-            if self.indexed_storage_kind() == IndexedStorageKind::None {
+            if kind == IndexedStorageKind::None {
                 assert!(!self.is_ecmascript_function_object());
                 self.make_room_for_indexed_storage();
+            } else if kind == IndexedStorageKind::Shared {
+                self.copy_shared_elements(0);
             }
-            if self.indexed_storage_kind() != IndexedStorageKind::Dictionary {
-                self.indexed_storage_kind.set(IndexedStorageKind::Holey);
-            }
+            self.indexed_storage_kind.set(kind.with_holes());
             self.set_indexed_array_like_size_field(new_size);
         } else if new_size < old_size {
-            if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
+            if kind == IndexedStorageKind::Dictionary {
                 let length = self.indexed_dictionary().truncate(old_size, new_size);
                 self.set_indexed_array_like_size_field(length);
                 return length == new_size;
+            }
+            // Sealed arrays with writable length can shrink only past trailing holes.
+            if !kind.has_default_attributes()
+                && let Some(last) = (new_size..self.indexed_packed_element_count())
+                    .rev()
+                    .find(|&index| !self.indexed_element(index).is_empty())
+            {
+                self.set_indexed_array_like_size_field(last + 1);
+                return false;
             }
             self.truncate_indexed_elements(new_size);
         }
@@ -5477,6 +6037,15 @@ impl Object {
     }
 
     fn truncate_indexed_elements(&self, new_size: u32) {
+        if self.indexed_storage_kind() == IndexedStorageKind::Shared {
+            // A later write will copy only the prefix still in use.
+            if new_size == 0 {
+                self.free_indexed_elements();
+            } else {
+                self.set_indexed_array_like_size_field(new_size);
+            }
+            return;
+        }
         // Return outgrown blocks after a substantial truncation. Leave room for ordinary fluctuations
         // in length without resizing on every push and pop.
         let capacity = self.indexed_elements_capacity();
@@ -5513,12 +6082,47 @@ impl Object {
                 self.make_room_for_indexed_storage();
                 self.indexed_storage_kind.set(IndexedStorageKind::Packed);
             }
-            // OPTIMIZATION: Most arrays that start by appending one element get more than two of them.
-            const FIRST_CAPACITY: u32 = 4;
-            self.resize_indexed_elements(if index == 0 { FIRST_CAPACITY } else { new_size });
+            // Start growing an empty array or a one-element literal with room
+            // for four values. No storage this small needs an explicit release.
+            if index <= 1 {
+                let heap = self.vm().heap();
+                let elements = if index == 0 {
+                    value_storage::allocate_with_values(heap, 4, &[value], Value::EMPTY)
+                } else {
+                    value_storage::allocate_with_values(heap, 4, &[self.indexed_element(0), value], Value::EMPTY)
+                };
+                value_storage::install(&self.indexed_elements, elements);
+                self.set_indexed_array_like_size_field(new_size);
+                return;
+            }
+            self.resize_indexed_elements(new_size);
         }
         self.set_indexed_element(index, value);
         self.set_indexed_array_like_size_field(new_size);
+    }
+
+    /// Object.assign overwrites the corresponding indices and leaves any remaining elements alone.
+    fn assign_packed_elements(&self, values: &[Value]) {
+        if values.is_empty() {
+            return;
+        }
+        let count = u32::try_from(values.len()).expect("source elements fit in u32");
+        if self.indexed_storage_kind() == IndexedStorageKind::None {
+            let elements = value_storage::allocate_with_values(self.vm().heap(), count, values, Value::EMPTY);
+            self.adopt_indexed_elements(elements);
+            self.indexed_storage_kind.set(IndexedStorageKind::Packed);
+            self.set_indexed_array_like_size_field(count);
+            return;
+        }
+        let size = self.indexed_array_like_size().max(count);
+        self.ensure_indexed_elements(size);
+        let elements = self.indexed_elements.get();
+        // SAFETY: The target has room and the source is a distinct object.
+        unsafe {
+            core::ptr::copy_nonoverlapping(values.as_ptr(), elements, values.len());
+            value_storage::remember_range(elements, values.len());
+        }
+        self.set_indexed_array_like_size_field(size);
     }
 
     /// Replace the elements of a distinct result object with a slice of dense storage.
@@ -5531,8 +6135,9 @@ impl Object {
                 let tail = &values[(start as usize).min(values.len())..];
                 let slice = &tail[..(count as usize).min(tail.len())];
                 self.copy_indexed_property_elements(slice);
-                if !slice.is_empty() {
-                    self.indexed_storage_kind.set(source.indexed_storage_kind());
+                // Copy the holes even when the source has sealed or frozen elements.
+                if !slice.is_empty() && !source.indexed_storage_kind().is_packed() {
+                    self.indexed_storage_kind.set(IndexedStorageKind::Holey);
                 }
             });
         }
@@ -5594,8 +6199,10 @@ impl Object {
             copy(ak::slice_from_raw_parts_mut(start, count as usize));
             value_storage::remember_range(start, count as usize);
         }
-        if self.indexed_storage_kind() != IndexedStorageKind::Holey {
-            self.indexed_storage_kind.set(kind);
+        if !kind.is_packed() || self.indexed_storage_kind() == IndexedStorageKind::Holey {
+            self.indexed_storage_kind.set(IndexedStorageKind::Holey);
+        } else {
+            self.indexed_storage_kind.set(IndexedStorageKind::Packed);
         }
         self.set_indexed_array_like_size_field(new_size);
     }
@@ -5605,6 +6212,9 @@ impl Object {
     pub(crate) fn copy_indexed_elements_within(&self, range: Range<u32>, to: u32) {
         if range.is_empty() {
             return;
+        }
+        if self.indexed_storage_kind() == IndexedStorageKind::Shared {
+            self.copy_shared_elements(0);
         }
         let count = self.indexed_packed_element_count();
         let to = to as usize;
@@ -5631,6 +6241,9 @@ impl Object {
             return ValueAndAttributes::default();
         }
 
+        if self.indexed_storage_kind() == IndexedStorageKind::Shared {
+            self.copy_shared_elements(0);
+        }
         let available_elements = self.indexed_packed_element_count();
         let first = if available_elements > 0 {
             self.indexed_element(0)
@@ -5647,7 +6260,7 @@ impl Object {
         }
         self.truncate_indexed_elements(new_size);
 
-        ValueAndAttributes::new(first, DEFAULT_ATTRIBUTES)
+        ValueAndAttributes::new(first, self.indexed_storage_kind().dense_attributes())
     }
 
     pub fn indexed_take_last(&self) -> ValueAndAttributes {
@@ -5666,28 +6279,88 @@ impl Object {
     pub fn indexed_real_size(&self) -> usize {
         match self.indexed_storage_kind() {
             IndexedStorageKind::None => 0,
-            IndexedStorageKind::Packed => self.indexed_packed_element_count() as usize,
-            IndexedStorageKind::Holey => (0..self.indexed_packed_element_count())
-                .filter(|index| !self.indexed_element(*index).is_empty())
-                .count(),
+            IndexedStorageKind::Packed
+            | IndexedStorageKind::Shared
+            | IndexedStorageKind::Sealed
+            | IndexedStorageKind::Frozen => self.indexed_packed_element_count() as usize,
+            IndexedStorageKind::Holey | IndexedStorageKind::HoleySealed | IndexedStorageKind::HoleyFrozen => {
+                self.count_non_empty_elements()
+            }
             IndexedStorageKind::Dictionary => self.indexed_dictionary().size(),
         }
+    }
+
+    // Keep the vectorized loop out of the common packed and empty cases.
+    #[inline(never)]
+    fn count_non_empty_elements(&self) -> usize {
+        // Count holes so the vectorized loop can accumulate comparison masks directly.
+        let count = self.indexed_packed_element_count();
+        count as usize
+            - (0..count)
+                .filter(|&index| self.indexed_element(index).is_empty())
+                .count()
+    }
+
+    /// Count enumerable indices and check that listing the requested properties
+    /// cannot run user code. A typed array supplies its current view instead of
+    /// indexed storage. Inspect each dictionary entry only once.
+    #[inline(always)]
+    pub(crate) fn enumerable_indices<const READ_VALUES: bool>(&self) -> Option<(usize, Option<&TypedArrayBase>)> {
+        if !self.enumerable_own_properties_are_in_storage() {
+            let view = if READ_VALUES {
+                self.typed_array_for_value_enumeration()?
+            } else {
+                self.typed_array_for_enumeration()?
+            };
+            return Some((view.length_or_zero(), Some(view)));
+        }
+        if READ_VALUES && !self.can_read_named_values_directly() {
+            return None;
+        }
+        let count = if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
+            self.indexed_dictionary().enumerable_count::<READ_VALUES>()?
+        } else {
+            self.indexed_real_size()
+        };
+        Some((count, None))
+    }
+
+    /// If there are as many enumerable indices as the array-like size, each index is exactly
+    /// its slot in the output, even for dictionaries.
+    pub(crate) fn copy_dense_indexed_values(&self, values: &mut [Value]) -> bool {
+        if values.len() != self.indexed_array_like_size() as usize {
+            return false;
+        }
+        match self.indexed_storage_kind() {
+            kind if kind.is_packed() => {
+                // SAFETY: Only the new storage is written to and the copy cannot run code.
+                unsafe { self.with_dense_elements(|source| values.copy_from_slice(source)) };
+            }
+            IndexedStorageKind::Dictionary => {
+                self.indexed_dictionary().for_each(|index, entry| {
+                    debug_assert!(entry.attributes.is_enumerable() && !entry.value.is_accessor());
+                    values[index as usize] = entry.value;
+                });
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Visit own indices in ascending order without running user code. Only dictionaries need sorting.
     pub(crate) fn for_each_indexed_property(&self, mut visit: impl FnMut(u32, ValueAndAttributes)) {
         if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
-            let dictionary = self.indexed_dictionary();
-            for index in self.indexed_indices() {
-                visit(index, dictionary.get(index).expect("only present indices are listed"));
+            for (index, entry) in self.indexed_dictionary().entries_in_order(false) {
+                visit(index, entry);
             }
             return;
         }
 
+        let attributes = self.indexed_storage_kind().dense_attributes();
         for index in 0..self.indexed_packed_element_count() {
             let value = self.indexed_element(index);
             if !value.is_empty() {
-                visit(index, ValueAndAttributes::new(value, DEFAULT_ATTRIBUTES));
+                visit(index, ValueAndAttributes::new(value, attributes));
             }
         }
     }
@@ -5695,16 +6368,16 @@ impl Object {
     pub fn indexed_indices(&self) -> Vec<u32> {
         match self.indexed_storage_kind() {
             IndexedStorageKind::None => Vec::new(),
-            IndexedStorageKind::Packed => (0..self.indexed_packed_element_count()).collect(),
-            IndexedStorageKind::Holey => (0..self.indexed_packed_element_count())
-                .filter(|index| !self.indexed_element(*index).is_empty())
-                .collect(),
+            kind if kind.is_packed() => (0..self.indexed_packed_element_count()).collect(),
             IndexedStorageKind::Dictionary => {
                 let mut indices = Vec::with_capacity(self.indexed_dictionary().size());
                 self.indexed_dictionary().for_each(|index, _| indices.push(index));
                 indices.sort_unstable();
                 indices
             }
+            _ => (0..self.indexed_packed_element_count())
+                .filter(|&index| !self.indexed_element(index).is_empty())
+                .collect(),
         }
     }
 
@@ -5777,7 +6450,8 @@ impl Object {
         let length = self.indexed_array_like_size();
         let whole_array = range == (0..length);
         assert!(range.end <= length && !range.is_empty() && !value.is_empty());
-        let needs_storage = self.indexed_elements_capacity() < range.end;
+        let needs_storage =
+            self.indexed_storage_kind() == IndexedStorageKind::Shared || self.indexed_elements_capacity() < range.end;
         let elements = if needs_storage {
             // NB: A holey array can have billions of elements without any backing storage. Limit
             //     the amount we allocate up front for it to 128 MiB of values.
@@ -5835,8 +6509,22 @@ impl Object {
 
     /// The number of elements in the span of packed storage, which only packed storage has.
     pub fn indexed_packed_elements_span_size(&self) -> u32 {
-        assert!(self.indexed_storage_kind() == IndexedStorageKind::Packed);
+        assert!(self.indexed_storage_kind().is_packed());
         self.indexed_packed_element_count()
+    }
+
+    /// All allocated dense elements up to the array-like size, including holes.
+    ///
+    /// # Safety
+    /// The caller must not let the object or its storage move or be written to while reading the slice.
+    #[inline]
+    pub(crate) unsafe fn dense_indexed_values(&self) -> &[Value] {
+        let count = self.indexed_packed_element_count();
+        if count == 0 {
+            return &[];
+        }
+        // SAFETY: The count fits the storage and the caller keeps it live and unchanged.
+        unsafe { ak::slice_from_raw_parts(self.indexed_elements.get(), count as usize) }
     }
 
     /// Visit the allocated part of dense storage. Empty values represent holes.
@@ -5846,13 +6534,8 @@ impl Object {
     #[inline]
     pub(crate) unsafe fn with_dense_elements<R>(&self, visit: impl FnOnce(&[Value]) -> R) -> R {
         assert_ne!(self.indexed_storage_kind(), IndexedStorageKind::Dictionary);
-        let count = self.indexed_packed_element_count();
-        if count == 0 {
-            return visit(&[]);
-        }
-        // SAFETY: The count is within the buffer, which the caller does not write.
-        let elements = unsafe { ak::slice_from_raw_parts(self.indexed_elements.get(), count as usize) };
-        visit(elements)
+        // SAFETY: The caller keeps the elements unchanged throughout the visit.
+        visit(unsafe { self.dense_indexed_values() })
     }
 
     /// Calls `change` with the allocated elements of dense storage to change in place, and remembers them all for the
@@ -5862,6 +6545,9 @@ impl Object {
     /// `change` must not run code that could read or write the indexed storage of the object, and must not collect
     /// garbage.
     pub(crate) unsafe fn change_indexed_dense_elements<R>(&self, change: impl FnOnce(&mut [Value]) -> R) -> R {
+        if self.indexed_storage_kind() == IndexedStorageKind::Shared {
+            self.copy_shared_elements(0);
+        }
         let count = self.indexed_packed_element_count();
         if count == 0 {
             return change(&mut []);
@@ -5891,6 +6577,9 @@ impl Object {
 
     /// Writes one element of packed storage in place.
     pub fn set_packed_indexed_element(&self, index: u32, value: Value) {
+        if self.indexed_storage_kind() == IndexedStorageKind::Shared {
+            self.copy_shared_elements(0);
+        }
         assert!(self.indexed_storage_kind() == IndexedStorageKind::Packed);
         assert!(index < self.indexed_packed_element_count());
         self.set_indexed_element(index, value);
@@ -5921,8 +6610,8 @@ impl Object {
         let item_count = items.len();
         let new_size = u32::try_from(u64::from(old_size - delete_count) + item_count as u64)
             .expect("the caller checked the new array length");
-        if new_size > capacity {
-            self.resize_indexed_elements(new_size);
+        if new_size > capacity || self.indexed_storage_kind() == IndexedStorageKind::Shared {
+            self.ensure_indexed_elements(new_size);
         }
         let elements = self.indexed_elements.get();
         // SAFETY: The storage is initialized to capacity. The items come from the caller,

@@ -11,7 +11,6 @@
 #include <LibGfx/GradientInterpolation.h>
 #include <LibGfx/Matrix4x4.h>
 #include <LibWeb/Animations/RustFFI.h>
-#include <LibWeb/CSS/Enums.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/NavigablePresenter.h>
 #include <LibWeb/DOM/Document.h>
@@ -24,7 +23,6 @@
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/ChromeMetrics.h>
-#include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 
@@ -174,7 +172,6 @@ void commit_unrecorded_frame(Layout::BegunRead const& read, DOM::Document& docum
 static Layout::RustFFI::FfiRecordingInputs recording_inputs(Layout::BegunRead const& read, DOM::Document& document, Optional<Gfx::Color> surface_clear_color, PaintCommandCacheMode cache_mode, HTML::PaintConfig const& config)
 {
     auto navigable = document.navigable();
-    auto has_root_blocking_wheel_event_listener = Painting::has_root_blocking_wheel_event_listener(document);
     Layout::RustFFI::FfiRecordingInputs inputs {};
     auto find_in_page_dim = document.page().find_in_page_dim(document);
     inputs.find_in_page_dim_opacity = find_in_page_dim.opacity;
@@ -194,7 +191,7 @@ static Layout::RustFFI::FfiRecordingInputs recording_inputs(Layout::BegunRead co
     inputs.records_in_finest_runs = config.records_in_finest_runs;
     inputs.records_whole_document = config.records_whole_document;
     inputs.notes_record_origins = config.notes_record_origins;
-    inputs.has_blocking_wheel_event_region_covering_viewport = has_root_blocking_wheel_event_listener;
+    inputs.has_blocking_wheel_event_region_covering_viewport = DOM::RustFFI::rust_dom_document_has_root_blocking_wheel_event_listener(&document);
     inputs.wheel_event_listener_state_generation = document.page().wheel_event_listener_state_generation();
     inputs.chrome_metrics = document.page().chrome_metrics();
     inputs.paint_viewport_scrollbars = s_paint_viewport_scrollbars;
@@ -204,7 +201,7 @@ static Layout::RustFFI::FfiRecordingInputs recording_inputs(Layout::BegunRead co
     }
     inputs.publishes_recording = cache_mode == PaintCommandCacheMode::ReadWrite;
     {
-        inputs.window_is_focused = navigable->is_focused();
+        inputs.window_is_focused = DOM::RustFFI::rust_html_local_navigable_has_system_focus(navigable.ptr());
         auto palette = document.page().palette();
         inputs.palette_is_dark = palette.is_dark();
         inputs.tooltip_color = palette.color(Gfx::ColorRole::Tooltip);

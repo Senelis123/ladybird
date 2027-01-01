@@ -17,6 +17,7 @@ use super::node_ref::NodeRef;
 use super::node_ref::RawNullableNodeRef;
 use crate::dom::entry_node::EntryNode;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// The nodes among the parent's children that the checks leave out, as the spec's childrenToExclude list names them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +200,36 @@ pub(crate) fn ensure_pre_insert_validity_of(
     }
 }
 
+/// Whether `node`, which was valid to insert into `parent` before `child`, can still go there.
+///
+/// AD-HOC: The steps between the validity checks and the insertion can run script, such as when they remove an iframe,
+///         and that script can change the tree. The spec inserts the node all the same.
+pub(super) fn can_still_insert(
+    main_thread: &MainThread<'_>,
+    node: NodeRef,
+    parent: NodeRef,
+    child: Option<NodeRef>,
+) -> bool {
+    if node.parent().is_some() || child.is_some_and(|child| child.parent() != Some(parent)) {
+        return false;
+    }
+    // NB: A document takes one document element and one doctype, in that order, so script can have used up the place.
+    if parent.node_type() == NodeType::DOCUMENT_NODE
+        && ensure_pre_insert_validity_of(main_thread, node, parent, child, ChildrenToExclude::Nothing)
+            != PreInsertValidity::Valid
+    {
+        return false;
+    }
+    // OPTIMIZATION: Without a parent, node is the root of its tree. Only a tree whose root can have a host is in another
+    //               one.
+    let root = parent.root();
+    root != node
+        && (root.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE
+            || !node
+                .read(main_thread)
+                .is_host_including_inclusive_ancestor_of(parent.read(main_thread)))
+}
+
 /// https://dom.spec.whatwg.org/#concept-node-pre-insert
 ///
 /// `nodes` are the nodes of step 1 of inserting, which the caller collects with with_nodes_to_insert(). Answers which
@@ -206,7 +237,7 @@ pub(crate) fn ensure_pre_insert_validity_of(
 // NB: appendChild() and insertBefore() call this through rust_dom_pre_insert(), which it is inlined into.
 #[inline(always)]
 pub(crate) fn pre_insert(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     parent: NodeRef,
     child: Option<NodeRef>,
@@ -237,7 +268,7 @@ pub(crate) fn pre_insert(
 
 /// Appends `node`, which may go there, to `parent`.
 /// https://dom.spec.whatwg.org/#concept-node-append
-pub(crate) fn append(main_thread: &mut MainThread<'_>, parent: NodeRef, node: NodeRef) {
+pub(crate) fn append(main_thread: &mut MayRunScript<'_>, parent: NodeRef, node: NodeRef) {
     let validity = with_nodes_to_insert(main_thread, node, None, |main_thread, nodes| {
         pre_insert(main_thread, node, parent, None, nodes)
     });
@@ -274,7 +305,7 @@ pub extern "C" fn rust_dom_pre_insert(
     node: &NodeCell,
     child: RawNullableNodeRef,
 ) -> PreInsertValidity {
-    let (mut main_thread, parent) = parent.enter();
+    let (mut main_thread, parent) = parent.enter_to_run_script();
     let node = NodeRef::from_cell(node, &main_thread);
     // NB: The validity checks run no script, so the nodes are the same before and after them.
     with_nodes_to_insert(&mut main_thread, node, None, |main_thread, nodes| {

@@ -146,6 +146,11 @@ void PageHost::page_did_post_broadcast_channel_message(Web::HTML::PostedBroadcas
     m_client.async_did_post_broadcast_channel_message(message);
 }
 
+void PageHost::page_did_issue_web_lock_command(Web::WebLocks::LockCommand const& command)
+{
+    m_client.async_did_issue_web_lock_command(command);
+}
+
 void PageHost::page_did_close_shared_worker()
 {
     (void)m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidCloseSharedWorker>();
@@ -221,6 +226,11 @@ RefPtr<Web::HTML::DedicatedWorkerThreadLink> PageHost::start_dedicated_worker(We
     return move(started_thread.value().link);
 }
 
+void PageHost::did_terminate_dedicated_worker(Web::HTML::WorkerAgentOwnerToken owner_token)
+{
+    m_client.async_did_terminate_dedicated_worker(owner_token);
+}
+
 bool PageHost::wait_for_display_tick()
 {
     auto* link = m_client.dedicated_worker_thread_link();
@@ -236,12 +246,12 @@ void PageHost::ensure_compositor_host()
 
 void PageHost::compositor_process_lost()
 {
-    page().notify_all_webgl_contexts_lost();
+    page().lose_canvases();
 }
 
 void PageHost::compositor_process_reconnected()
 {
-    page().notify_all_canvas_elements_of_lost_backing_storage();
+    page().restore_lost_canvases();
 }
 
 void PageHost::did_set_execution_ready_flag(Optional<URL::URL> creation_url)

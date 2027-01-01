@@ -252,6 +252,7 @@ public:
 
     // Brings the layout of the document with the focus up to date.
     InputMethodState input_method_state();
+    void update_focused_navigable(GC::Ptr<HTML::Navigable>);
     void focused_navigable_changed_in_another_page(HTML::CrossProcessId);
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
 
@@ -350,14 +351,7 @@ public:
     void set_offers_to_trust_invalid_certificates(bool b) { m_offers_to_trust_invalid_certificates = b; }
 
     u64 wheel_event_listener_state_generation() const { return m_wheel_event_listener_state_generation; }
-    u64 keyboard_scroll_state_generation() const { return m_keyboard_scroll_state_generation; }
     void invalidate_compositor_wheel_event_listener_state(DOM::Document&);
-    void invalidate_compositor_keyboard_scroll_state();
-    void invalidate_compositor_keyboard_scroll_state_for_document(DOM::Document const&);
-    void keyboard_scroll_event_path_changed(DOM::EventTarget const&);
-    void keyboard_scroll_dom_tree_changed(DOM::Node const&);
-    void keyboard_scroll_editability_changed(DOM::Document&);
-    Compositing::KeyboardScrollState take_keyboard_scroll_state_for_compositor();
     bool needs_beforeunload_check() const { return m_needs_beforeunload_check; }
     void update_needs_beforeunload_check();
     bool had_user_edits() const { return m_had_user_edits; }
@@ -396,7 +390,7 @@ public:
     DevicePixelSize window_size() const { return m_window_size; }
     void set_window_size(DevicePixelSize size) { m_window_size = size; }
 
-    void did_receive_network_activity(Fetch::Engine::Event::TransportActivity const&);
+    void did_receive_network_activity(u64 devtools_request_id, Fetch::Engine::Event::TransportActivity const&);
 
     void did_request_alert(HTML::CrossProcessId document_id, Utf16String const& message);
 
@@ -413,9 +407,6 @@ public:
     Optional<Utf16String> pending_dialog_text() const { return shown_dialog().message.is_empty() ? Optional<Utf16String> {} : shown_dialog().message; }
     void dismiss_dialog(GC::Ref<GC::Function<void()>> on_dialog_closed);
     void accept_dialog(GC::Ref<GC::Function<void()>> on_dialog_closed);
-
-    void add_unloading_canceled_check(Badge<HTML::CheckUnloadingCanceledState>, GC::Ref<HTML::CheckUnloadingCanceledState>);
-    void remove_unloading_canceled_check(Badge<HTML::CheckUnloadingCanceledState>, GC::Ref<HTML::CheckUnloadingCanceledState>);
 
     void color_picker_update(u64 request_id, Optional<Color> picked_color, HTML::ColorPickerUpdateState state);
 
@@ -464,9 +455,8 @@ public:
     void enqueue_offscreen_canvas_placeholder_commit(HTML::OffscreenCanvas&);
 
     void prepare_canvas_contexts_for_compositing();
-    void restore_lost_webgl_contexts();
-    void notify_all_canvas_elements_of_lost_backing_storage();
-    void notify_all_webgl_contexts_lost();
+    void lose_canvases();
+    void restore_lost_canvases();
 
     bool is_compositor_lost() const { return m_compositor_lost; }
     void did_lose_compositor();
@@ -594,8 +584,6 @@ private:
     virtual void visit_edges(Visitor&) override;
     virtual void finalize() override;
 
-    void update_focused_navigable(GC::Ptr<HTML::Navigable>);
-
     template<typename Callback>
     void for_each_canvas_element(Callback&& callback);
 
@@ -664,12 +652,6 @@ private:
     bool m_offers_to_trust_self_signed_certificates { false };
     bool m_offers_to_trust_invalid_certificates { false };
     u64 m_wheel_event_listener_state_generation { 0 };
-    u64 m_keyboard_scroll_state_generation { 0 };
-    bool m_keyboard_scroll_state_is_current { false };
-    bool m_keyboard_scroll_state_is_scrollable { false };
-    bool m_keyboard_scroll_focus_is_editable { false };
-    Vector<GC::Weak<DOM::EventTarget>> m_keyboard_scroll_event_path;
-    GC::Weak<DOM::Node> m_keyboard_scroll_dom_target;
     bool m_needs_beforeunload_check { true };
     bool m_had_user_edits { false };
 
@@ -694,10 +676,6 @@ private:
     bool m_dialog_accepted { false };
     Optional<Utf16String> m_prompt_response;
     GC::Ptr<GC::Function<void()>> m_on_pending_dialog_closed;
-
-    // The checks if unloading is canceled that are still running. They wait on tasks and dialogs that may never come
-    // back, so this page keeps them alive until they finish, if need be by timing out.
-    HashTable<GC::Ref<HTML::CheckUnloadingCanceledState>> m_unloading_canceled_checks;
 
     Vector<UniqueNodeID> m_canvas_elements;
     Vector<GC::Ref<HTML::OffscreenCanvas>> m_offscreen_canvases_pending_placeholder_commit;
@@ -1043,6 +1021,7 @@ public:
     // A navigation whose source another process hosts violated the policy at policy_index in the source's CSP list.
     virtual void page_did_register_javascript_source([[maybe_unused]] DOM::Document&, [[maybe_unused]] HTML::ScriptRegistry::Description const&) { }
     virtual void page_did_post_broadcast_channel_message([[maybe_unused]] HTML::PostedBroadcastChannelMessage const& message) { }
+    virtual void page_did_issue_web_lock_command([[maybe_unused]] WebLocks::LockCommand const& command) { }
     virtual void page_did_close_shared_worker() { }
     virtual void page_did_schedule_service_worker_job([[maybe_unused]] ServiceWorker::ServiceWorkerJobRequest const& request, Function<void(IPC::ReplyOr<ServiceWorker::ServiceWorkerJobResult>)>) { }
     virtual void page_did_request_service_worker_registration([[maybe_unused]] HTML::EnvironmentId const& environment_id, [[maybe_unused]] URL::URL const& client_url, Function<void(IPC::ReplyOr<Vector<ServiceWorker::ServiceWorkerRegistrationSnapshot>>)>) { }
@@ -1074,6 +1053,7 @@ public:
     virtual StartedWorkerAgent start_worker_agent([[maybe_unused]] HTML::WorkerAgentStartRequest&& request) { return {}; }
     virtual RefPtr<HTML::DedicatedWorkerThreadLink> start_dedicated_worker([[maybe_unused]] HTML::WorkerAgentStartRequest&& request, [[maybe_unused]] Optional<CompositorContextId> display_tick_context_id) { return {}; }
     virtual void close_worker_agent([[maybe_unused]] HTML::WorkerAgentId agent_id, [[maybe_unused]] HTML::WorkerAgentOwnerToken owner_token) { }
+    virtual void did_terminate_dedicated_worker([[maybe_unused]] HTML::WorkerAgentOwnerToken owner_token) { }
 
     virtual void page_did_mutate_dom([[maybe_unused]] DOM::Node const& target, [[maybe_unused]] WebView::Mutation::Type) { }
     virtual void flush_pending_dom_mutations() { }

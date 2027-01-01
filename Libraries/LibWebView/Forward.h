@@ -105,6 +105,7 @@ class ViewImplementation;
 class WebContentClient;
 class WebContentTestClient;
 class WebDriverBrowserConnection;
+class WebLockRegistry;
 class WebWorkerClient;
 class WebUI;
 
@@ -113,6 +114,7 @@ struct NavigationFrame;
 struct NavigationParams;
 struct NavigationPopulationResult;
 struct NavigationToRetry;
+struct PageOptions;
 struct ChangingNavigable;
 struct CookieStorageKey;
 struct DisplayCaptureChoice;

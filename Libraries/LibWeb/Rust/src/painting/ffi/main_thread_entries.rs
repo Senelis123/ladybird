@@ -10,7 +10,10 @@
 
 use super::*;
 use crate::css::css_pixels::CssPixelPoint;
-use crate::dom::entry_node::EntryHost;
+use crate::css::style::sheet_input::host_of;
+use crate::dom::entry_node::{EntryHost, EntryNode};
+use crate::html::hyperlink::publish_image_map_areas_if_needed;
+use crate::layout::AdoptedHitTestItems;
 use crate::painting::host::FfiCaretAt;
 use crate::painting::host::FfiVisualContextTreeInputs;
 use crate::painting::paint_passes::{PassEffect, run as run_paint_pass};
@@ -561,7 +564,7 @@ pub extern "C" fn render_state_publish_recording(
     host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
 ) {
-    let (mut main_thread, host) = host.enter();
+    let (mut main_thread, host) = host.enter_to_run_script();
     let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     let mut recording = host.recording();
     if let Some(publication) = recording.take_publication() {
@@ -772,7 +775,7 @@ fn area_to_capture(bounds: libgfx_rust::FloatRect, viewport: libgfx_rust::FloatR
 /// As for [`render_state_record_display_list`].
 #[allow(clippy::too_many_arguments)]
 unsafe fn record_isolated(
-    main_thread: &mut crate::stage::MainThread<'_>,
+    main_thread: &mut crate::stage::MayRunScript<'_>,
     host: &crate::render_state::DocumentHost,
     document: crate::dom::node_ref::NodeRef,
     read: &crate::render_state::BegunRead,
@@ -894,7 +897,7 @@ pub unsafe extern "C" fn render_state_snapshot_element(
     out_size: &mut crate::layout::used_values::FfiCssPixelSize,
     out_point: &mut crate::layout::used_values::FfiCssPixelPoint,
 ) -> u64 {
-    let (mut main_thread, host) = host.enter();
+    let (mut main_thread, host) = host.enter_to_run_script();
     let element = crate::dom::node_ref::NodeRef::from_cell(element, &main_thread);
     let Some(subtree) = row_of_element(host, read, element) else {
         return 0;
@@ -1043,7 +1046,7 @@ pub unsafe extern "C" fn render_state_capture_view_transition_image(
     use crate::painting::view_transition_image::{
         CapturedRecording, CapturedStillImages, ViewTransitionCapture, ViewTransitionImage,
     };
-    let (mut main_thread, host) = host.enter();
+    let (mut main_thread, host) = host.enter_to_run_script();
     let element = crate::dom::node_ref::NodeRef::from_cell(element, &main_thread);
     let Some(subtree) = row_of_element(host, read, element) else {
         return;
@@ -1172,7 +1175,7 @@ pub unsafe extern "C" fn render_state_capture_view_transition_image(
 /// As for [`render_state_record_display_list`].
 #[allow(clippy::too_many_arguments)]
 unsafe fn record_document_element(
-    main_thread: &mut crate::stage::MainThread<'_>,
+    main_thread: &mut crate::stage::MayRunScript<'_>,
     host: &crate::render_state::DocumentHost,
     document: crate::dom::node_ref::NodeRef,
     read: &crate::render_state::BegunRead,
@@ -1323,7 +1326,7 @@ pub extern "C" fn render_state_render_vector_images(
     host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
 ) {
-    let (mut main_thread, host) = host.enter();
+    let (mut main_thread, host) = host.enter_to_run_script();
     let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     let (frame, recorder) = host
         .recording()
@@ -1446,9 +1449,58 @@ fn landed_recording_stands(host: &crate::render_state::DocumentHost, version: cr
     })
 }
 
+/// Whether the frame on screen still has the hit-test items `adopted`.
+fn are_on_screen(host: &crate::render_state::DocumentHost, adopted: AdoptedHitTestItems) -> bool {
+    adopted.generation != 0 && host.recording().hit_test_items_generation() == adopted.generation
+}
+
+/// Has the document of `host` take note of the hit-test items of the frame on screen, which a recording made against
+/// the visual context tree of the structural epoch, and answers whether they are the ones it had. `items_stand` tells
+/// whether they still stand for the document's boxes: not where the recording landed after the host wrote the
+/// document's rows.
 #[unsafe(no_mangle)]
-pub extern "C" fn layout_hit_test_items_on_screen_generation(host: &crate::render_state::DocumentHost) -> u64 {
-    host.recording().hit_test_items_generation()
+pub extern "C" fn document_host_adopt_hit_test_items(
+    host: &crate::render_state::DocumentHost,
+    items_stand: bool,
+    visual_context_tree_structural_epoch: u64,
+) -> bool {
+    let adopted = &host.host_tables().adopted_hit_test_items;
+    if !items_stand {
+        adopted.set(None);
+        return false;
+    }
+    if adopted.get().is_some_and(|adopted| are_on_screen(host, adopted)) {
+        return true;
+    }
+    adopted.set(Some(AdoptedHitTestItems {
+        generation: host.recording().hit_test_items_generation(),
+        visual_context_tree_structural_epoch,
+    }));
+    false
+}
+
+/// Whether the frame `document` adopted last still places what can be hit as the document's rows do.
+///
+/// # Safety
+///
+/// `read` must be a read of the live document host of `document`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_document_hit_test_items_are_current(
+    document: EntryNode<'_>,
+    read: &crate::render_state::BegunRead,
+) -> bool {
+    let (main_thread, document) = document.enter();
+    if !document.cpp_flags().is_rendered() {
+        return false;
+    }
+    let host = host_of(document);
+    publish_image_map_areas_if_needed(&main_thread, document, host, read);
+    // Reading the epoch prepares the paint properties, which can change what the rows say can be hit.
+    // SAFETY: Guaranteed by the caller.
+    let structural_epoch = unsafe { render_state_visual_context_tree_structural_epoch(host, read) };
+    host.host_tables().adopted_hit_test_items.get().is_some_and(|adopted| {
+        adopted.visual_context_tree_structural_epoch == structural_epoch && are_on_screen(host, adopted)
+    })
 }
 
 /// The DOM node a hit on the paintable dispatches events to.

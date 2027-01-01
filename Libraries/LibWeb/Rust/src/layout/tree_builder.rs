@@ -715,7 +715,7 @@ pub(crate) fn detach_remaining_rows_for_removal(
         return;
     }
     arena.note_boxes_removed_ahead_of_layout();
-    arena.pin_style_record_for_detachment(row);
+    arena.keep_style_of_detached_row(row);
     arena.clear_committed_box(row);
     let top_layer_placement = topmost_layout_node_of_top_layer_placement(arena, row);
     if !top_layer_placement.is_invalid() {
@@ -1137,6 +1137,7 @@ pub struct CodePointCategoryFacts {
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     pub(crate) safe fn unicode_layout_general_category(code_point: u32) -> u8;
 }
 

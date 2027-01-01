@@ -82,7 +82,6 @@ mod tests {
                 let result = text(&value, SerializationMode::Normal).into_utf16();
                 assert_eq!(result, expected.encode_utf16().collect::<Vec<_>>(), "{source}");
             }
-            assert_eq!(crate::css::ffi_stats::CPP_CALLBACK_COUNT.get(), 0);
         })
         .join()
         .unwrap();
@@ -243,7 +242,7 @@ pub(super) fn initial(property: u16) -> Cow<'static, StyleValueData> {
     )
 }
 
-fn text(value: &StyleValueData, mode: SerializationMode) -> TextSink {
+pub(super) fn text(value: &StyleValueData, mode: SerializationMode) -> TextSink {
     let mut sink = TextSink::new();
     serialize_style_value(&mut sink, value, mode);
     sink

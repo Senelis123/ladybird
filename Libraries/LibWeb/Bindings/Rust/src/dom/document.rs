@@ -110,6 +110,7 @@ use crate::html::navigable::{
     CppBrowsingContext, CppNavigable, SameDocumentNavigationKind, marked_navigables,
     perform_url_and_history_update_steps,
 };
+use crate::html::navigation::navigation_of_node;
 use crate::html::navigation_params::CppNavigationParams;
 use crate::html::navigator::maximum_touch_points;
 use crate::html::policy_container::CppPolicyContainer;
@@ -153,14 +154,11 @@ unsafe extern "C" {
         original_host: *const FfiUrlHost,
     ) -> bool;
     fn web_bindings_document_page(document: *mut c_void) -> *mut c_void;
-    fn web_bindings_document_set_print_when_loaded(document: *mut c_void);
     fn web_html_document_allow_focus(document: *mut c_void) -> bool;
-    fn web_bindings_document_window(document: *mut c_void) -> *mut c_void;
     fn web_bindings_document_is_allowed_to_use_feature(document: *mut c_void, feature: u8) -> bool;
     fn web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(
         document: *mut c_void,
     ) -> bool;
-    fn web_bindings_document_has_been_destroyed(document: *mut c_void) -> bool;
     fn web_bindings_document_policy_container(document: *mut c_void) -> *mut c_void;
     /// A new Document whose relevant global object is `window`.
     fn web_dom_document_create_in_window(window: *mut c_void, is_html_document: bool) -> *mut c_void;
@@ -241,6 +239,11 @@ impl CppDocument {
         unsafe { &*self.0.as_ptr().cast::<NodeCell>() }
     }
 
+    /// Has the event loop update the rendering of the document again.
+    pub(crate) fn request_rendering_update(&self, vm: &Vm) {
+        libweb_rust::dom::document::request_rendering_update_of(on_main_thread(vm), self.cell());
+    }
+
     /// A new document of the class `class_id`, whose URL is `url`, with the page and the relevant global object of
     /// `associated_document`.
     pub(crate) fn create(associated_document: &CppDocument, class_id: NodeClassId, url: &Url) -> Self {
@@ -271,10 +274,10 @@ impl CppDocument {
 
     /// The Window of the document, if it has one.
     pub(crate) fn window(&self) -> Option<CppWindow> {
-        // SAFETY: The document is live, and LibWeb returns its live Window, or null.
-        let window = unsafe { web_bindings_document_window(self.0.as_ptr()) };
+        // SAFETY: A Document is only used on the main thread.
+        let window = dom_bindings::document_window(unsafe { OnMainThreadByContract::new() }, self.cell());
         // SAFETY: The window is live.
-        NonNull::new(window).map(|window| unsafe { CppWindow::from_raw(window.as_ptr()) })
+        window.map(|window| unsafe { CppWindow::from_raw(window.as_ptr().cast()) })
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#fully-active
@@ -364,8 +367,8 @@ impl CppDocument {
 
     /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
     pub(crate) fn has_been_destroyed(&self) -> bool {
-        // SAFETY: The Document is live.
-        unsafe { web_bindings_document_has_been_destroyed(self.0.as_ptr()) }
+        // SAFETY: A Document is only used on the main thread.
+        dom_bindings::document_has_been_destroyed(unsafe { OnMainThreadByContract::new() }, self.cell())
     }
 
     pub(crate) fn page(&self) -> CppPage {
@@ -491,8 +494,12 @@ impl CppDocument {
 
     /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#print-when-loaded
     pub(crate) fn set_print_when_loaded(&self) {
-        // SAFETY: The Document is live.
-        unsafe { web_bindings_document_set_print_when_loaded(self.0.as_ptr()) };
+        dom_bindings::document_set_loading_flag(
+            on_main_thread(Vm::of_this_thread()),
+            self.cell(),
+            DocumentLoadingFlag::PrintWhenLoaded,
+            true,
+        );
     }
 
     /// https://html.spec.whatwg.org/multipage/interaction.html#allow-focus-steps
@@ -1113,10 +1120,6 @@ unsafe extern "C" {
     fn web_dom_document_font_computer(document: *mut c_void) -> *mut c_void;
     fn web_dom_document_default_view(document: *mut c_void) -> *mut c_void;
     fn web_dom_document_entry_document() -> *mut c_void;
-    fn web_dom_document_erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated(
-        document: *mut c_void,
-    );
-    fn web_dom_document_set_was_initial_about_blank_opened(document: *mut c_void);
     fn web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(document: *mut c_void);
 }
 
@@ -1814,21 +1817,14 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
 
     // 9. For each shadow-including inclusive descendant node of document, erase all event listeners and handlers
     //    given node.
-    dom_bindings::erase_all_event_listeners_and_handlers_of_shadow_including_inclusive_descendants(cx, document.cell());
-
     // 10. If document is the associated Document of document's relevant global object, then erase all event
     //     listeners and handlers given document's relevant global object.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    unsafe {
-        web_dom_document_erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated(
-            document_pointer,
-        );
-    }
+    dom_bindings::erase_all_event_listeners_and_handlers_for_document_open(cx, document.cell());
 
     // 11. If document has an active parser, then abort that parser.
     // SAFETY: The stack keeps the parser.
     if let Some(active_parser) = unsafe { dom_bindings::document_active_parser(cx, document.cell()) } {
-        active_parser.abort();
+        active_parser.abort(cx);
     } else {
         // AD-HOC: The parser of a document that a navigation loads is created once there's input for it, rather than
         //         along with the document, so it may not exist yet. Abort it before it exists: Drop its pending start,
@@ -1869,8 +1865,7 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     // AD-HOC: Record that this document was an initial about:blank before document.open() cleared the flag, so the
     //         Navigation API can keep entries and events disabled.
     if dom_bindings::document_is_initial_about_blank(cx, document.cell()) {
-        // SAFETY: The node is a live document, and the bindings run on the main thread.
-        unsafe { web_dom_document_set_was_initial_about_blank_opened(document_pointer) };
+        navigation_of_node(cx.vm(), document.cell()).set_was_initial_about_blank_opened();
     }
 
     // 14. Set document's is initial about:blank to false.
@@ -1998,7 +1993,7 @@ pub(crate) fn close(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult
 
     // 6. Run the tokenizer, processing resulting tokens as they are emitted, and stopping when the tokenizer reaches
     //    the explicit "EOF" character or spins the event loop.
-    parser.run(false);
+    parser.run(cx, false);
 
     // INTEROP: Running the tokenizer can invoke author code which calls document.open(), replacing the parser.
     //          Blink, WebKit, and Gecko detach or terminate the old parser in this case, so do not attach its
@@ -2009,14 +2004,13 @@ pub(crate) fn close(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult
     }
 
     // NB: Running the tokenizer may have paused on a blocking script, from document.write() in an inline script for
-    //     example. An SVG script that the parser is executing keeps the parser paused, so it tokenized nothing; the
-    //     outermost invocation of the parser reaches the explicit "EOF" character once that script is done.
+    //     example.
     if dom_bindings::document_has_pending_parsing_blocking_script(cx, this.cell()) || parser.is_paused() {
         parser.run_the_end_when_parsing_stops();
         return Ok(());
     }
 
-    parser.run_the_end();
+    parser.run_the_end(cx);
     Ok(())
 }
 
@@ -2136,7 +2130,7 @@ fn run_the_document_write_steps_from_step_9(
     //     the insertion point or when the processing of the tokenizer is aborted by the tree construction stage (this
     //     can happen if a script end tag token is emitted by the tokenizer).
     if !dom_bindings::document_has_pending_parsing_blocking_script(cx, document.cell()) {
-        parser.run(true);
+        parser.run(cx, true);
     }
     Ok(())
 }

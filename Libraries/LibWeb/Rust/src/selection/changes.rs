@@ -11,6 +11,7 @@ use core::ptr::NonNull;
 use crate::dom::document_highlights::selection_changed as repaint_selection;
 use crate::dom::editability::editing_host;
 use crate::dom::element_visibility::update_relevance_to_the_user_of_selection;
+use crate::dom::node_core::DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{RangeCell, range_boundary_points, set_is_associated_with_selection};
 use crate::dom::selectionchange_event_dispatching::schedule_a_selectionchange_event;
@@ -20,6 +21,7 @@ use crate::html::focus::{focused_area, run_focusing_steps_for};
 use crate::html::key_input::editing_follows_caret;
 use crate::page;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// Has the selection of `document` be painted as it is now, and tells the editing state that follows it of the change.
 fn note_selection_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
@@ -29,7 +31,7 @@ fn note_selection_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
     }
 }
 
-fn selected_range_changed_steps(main_thread: &mut MainThread<'_>, document: NodeRef) {
+fn selected_range_changed_steps(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     note_selection_changed(main_thread, document);
     cursor_moved_and_blinks_anew(main_thread, document);
 
@@ -46,9 +48,23 @@ fn selected_range_changed_steps(main_thread: &mut MainThread<'_>, document: Node
 
 /// Tells `document` that the boundary points of the range of its selection changed.
 ///
-/// Allocates. Runs no script, and leaves the tree as it is.
-pub(crate) fn selected_range_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
+/// Allocates. Can update style and layout, and leaves the tree as it is.
+pub(crate) fn selected_range_changed(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     selected_range_changed_steps(main_thread, document);
+    update_relevance_to_the_user_of_selection(main_thread, document, None);
+}
+
+/// Tells `document` that its selection left a shadow tree of the user agent for where script saw it all along, which is
+/// why no selectionchange event is due.
+///
+/// Allocates. Can update style and layout, and leaves the tree as it is.
+pub(crate) fn selection_left_user_agent_shadow_tree(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
+    document
+        .document_core()
+        .add_highlight_flags(DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE);
+    note_selection_changed(main_thread, document);
+    cursor_moved_and_blinks_anew(main_thread, document);
+    history::selection_changed(main_thread, document);
     update_relevance_to_the_user_of_selection(main_thread, document, None);
 }
 
@@ -63,7 +79,7 @@ pub(crate) fn selected_range_changed(main_thread: &mut MainThread<'_>, document:
 ///
 /// The ranges must be live ones, which the caller keeps alive for the call.
 pub(super) unsafe fn selection_range_changed(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     old_range: Option<NonNull<RangeCell>>,
     new_range: Option<NonNull<RangeCell>>,
@@ -90,7 +106,7 @@ pub(super) unsafe fn selection_range_changed(
         schedule_a_selectionchange_event(main_thread, document);
     }
 
-    page::clear_active_find_in_page_match(document);
+    page::clear_active_find_in_page_match(main_thread, document);
 
     if let Some(range) = new_range {
         set_is_associated_with_selection(range, true);
@@ -139,7 +155,7 @@ pub(super) unsafe fn selection_range_changed(
 ///
 /// Brings layout up to date where that focus is in text. Runs no script, and leaves the tree as it is.
 pub(crate) fn selection_moved_by_user(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     reset_cursor_blink_cycle: bool,
 ) {

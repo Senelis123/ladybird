@@ -387,7 +387,7 @@ void CanonicalTraversable::represent_group_in(WebContentClient& client)
         auto page_id = Application::the().allocate_page_id();
         client.async_create_representing_page(page_id, traversable.remote_navigable_graph());
         auto page = client.register_embedded_page(page_id, traversable);
-        page->view().initialize_page(page);
+        page->view().send_tab_state(page);
         traversable.m_representing_pages.append(move(page));
     }
 }
@@ -561,6 +561,7 @@ void CanonicalTraversable::set_page_standing_in_for_lost_document(Badge<ViewImpl
     m_page_standing_in_for_lost_document = move(page);
     if (auto* bidi = WebDriverBiDi::the())
         bidi->push_session_state_for_client(m_page_standing_in_for_lost_document->client());
+    continue_navigations_waiting_for_handoff();
 }
 
 void CanonicalTraversable::did_activate_document_in(Badge<CanonicalNavigable>, WebContentPage& host)
@@ -830,7 +831,7 @@ ByteString CanonicalTraversable::queued_same_document_session_history_entries_fo
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
 // NB: This is a reload from the browser's UI. One by script fires the navigate event in the process hosting the active
 //     document, which then asks for the reload history step.
-void CanonicalTraversable::reload(BypassCache bypass_cache, Optional<Utf16String> navigation_id)
+void CanonicalTraversable::reload(BypassCache bypass_cache, Optional<Utf16String> navigation_id, Optional<Web::HTML::CrossProcessId> only_document)
 {
     auto user_involvement = Web::HTML::UserNavigationInvolvement::BrowserUI;
 
@@ -848,6 +849,8 @@ void CanonicalTraversable::reload(BypassCache bypass_cache, Optional<Utf16String
         .document = {},
         .bypasses_cache = bypass_cache == BypassCache::Yes,
     };
+    if (only_document.has_value())
+        reload_request.document = ReloadRequest::Document { .id = *only_document, .entry_url = {} };
 
     // 3. Let traversable be navigable's traversable navigable.
     // 4. Append the following session history traversal steps to traversable:
@@ -1375,6 +1378,23 @@ RefPtr<WebContentPage> CanonicalTraversable::page_hosting_or_closed_display_page
     return &navigable == this ? display_page() : nullptr;
 }
 
+// The tab's document is unloaded before the page of the next one activates that, so the tab has neither if the process of
+// that page is lost in between. It goes on to the next document all the same, which then is the one that it lost.
+void CanonicalTraversable::activate_next_document_of_lost_page(WebContentPage& page)
+{
+    if (page.displays_tab())
+        return;
+    auto operation = find_value(m_history_operations, [&](auto const& entry) {
+        auto const* changing_navigable = entry.value->pending_changing_job(id());
+        if (!changing_navigable || !changing_navigable->continuation.has_value())
+            return false;
+        auto const& next_document = changing_navigable->target_entry->document_state->populated_document;
+        return next_document && next_document->host() == &page;
+    });
+    if (operation.has_value())
+        did_receive_changing_navigable_continuation_applied(page, operation->key, id(), Web::HTML::HostedNavigableState {}, {});
+}
+
 void CanonicalTraversable::did_lose_page(WebContentPage& page, WebContentProcessLost process_lost)
 {
     // NB: A dialog goes away with the page that opened it.
@@ -1476,8 +1496,8 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
     // AD-HOC: A reload fetches the URL its document's entry had when it was requested, which targetEntry then takes.
     auto const& reload_request = operation->reload_request;
     auto is_reloaded_entry = changing_navigable->target_entry.ptr() == operation->target_entry.ptr();
-    if (is_reloaded_entry && reload_request.has_value() && reload_request->document.has_value() && history_entry.url != reload_request->document->entry_url) {
-        history_entry.url = reload_request->document->entry_url;
+    if (is_reloaded_entry && reload_request.has_value() && reload_request->document.has_value() && reload_request->document->entry_url.has_value() && history_entry.url != *reload_request->document->entry_url) {
+        history_entry.url = *reload_request->document->entry_url;
         history_entry.classic_history_api_state = Web::HTML::storage_serialization_record_for_null();
         changing_navigable->reload_url = history_entry.url;
     }
@@ -1717,6 +1737,9 @@ void CanonicalTraversable::send_displayed_document_unload_task(HistoryOperation&
         changing_navigable.hold_parser_start,
         endpoint->history_requests().track([weak_this = make_weak_ptr<CanonicalTraversable>(), endpoint, operation_id = operation.operation_id, navigable_id = changing_navigable.id](IPC::ReplyOr<Messages::WebContentServer::UnloadDisplayedDocumentAndApplyChangingNavigableContinuationResponse> reply) {
             if (!weak_this)
+                return;
+            // NB: The connection can be lost just before the loss of its page is handled. The tab goes on to the document then.
+            if (navigable_id == weak_this->id() && reply.is_error() && endpoint->is_open() && !endpoint->client().is_open())
                 return;
             if (reply.is_error() || !endpoint->is_open())
                 return weak_this->changing_navigable_job_did_not_reply(operation_id, navigable_id);
@@ -2058,8 +2081,11 @@ bool CanonicalTraversable::update_nonchanging_navigable_history_step_state(Apply
     if (!endpoint || !endpoint->is_open())
         return false;
     add_history_operation_completion_endpoint(operation, *endpoint);
+    Optional<Web::HTML::SessionHistoryEntryIdentity> oldest_entry;
+    if (auto entries = m_session_history.get_session_history_entries(*navigable); entries.has_value() && !entries->is_empty())
+        oldest_entry = entries->first()->identity();
     endpoint->async_update_nonchanging_navigable_history_state(navigable_id,
-        history_object_length_and_index.script_history_length, history_object_length_and_index.script_history_index,
+        history_object_length_and_index.script_history_length, history_object_length_and_index.script_history_index, oldest_entry,
         endpoint->history_requests().track([weak_this = make_weak_ptr<CanonicalTraversable>(), operation_id = operation.operation_id, endpoint](IPC::ReplyOr<void> reply) {
             if (!weak_this || ((reply.is_error() || !endpoint->is_open()) && !weak_this->display_page()->is_open()))
                 return;
@@ -2409,9 +2435,9 @@ void CanonicalTraversable::enqueue_history_operation(Web::HTML::CrossProcessId o
     if (auto const* parameters = request.get_pointer<Web::FinalizeSameDocumentNavigationHistoryOperationParameters>()) {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
         // NB: The process hosting navigable's active document ran these steps, and reports newEntry with the
-        //     synchronous navigation steps it appended. Those steps make newEntry navigable's active entry here: they
-        //     can jump the queue ahead of the steps creating navigable's nested history, and then find no session
-        //     history to hold newEntry.
+        //     synchronous navigation steps it appended. Those steps make newEntry navigable's active entry here: the
+        //     steps creating navigable's nested history can still be ahead of them in the queue, and until those have
+        //     run there is no session history to hold newEntry.
         if (auto navigable = find(parameters->navigable_id); navigable.has_value()) {
             if (parameters->previous_entry_persisted_state.has_value())
                 update_session_history_entry_persisted_state(*navigable, *parameters->previous_entry_persisted_state);
@@ -2550,12 +2576,12 @@ void CanonicalTraversable::apply_the_reload_history_step(HistoryOperation& opera
 
     // AD-HOC: Reload sets reload pending before queueing these steps, on a document state that pushState() and fragment
     //         entries share, so a traversal to one of them queued ahead of the reload would fetch its URL instead. It is
-    //         set here, and for a document's own reload only while navigable still displays that document.
+    //         set here, and a reload of one document only while navigable still displays that document.
     auto navigable = find(parameters.navigable_id);
     RefPtr entry = navigable.has_value() ? navigable->active_session_history_entry() : nullptr;
     auto const& reload_request = operation.reload_request;
-    auto asked_by_another_document = entry && reload_request.has_value() && reload_request->document.has_value() && navigable->active_document().id() != reload_request->document->id;
-    if (!entry || !reload_request.has_value() || asked_by_another_document) {
+    auto is_of_another_document = entry && reload_request.has_value() && reload_request->document.has_value() && navigable->active_document().id() != reload_request->document->id;
+    if (!entry || !reload_request.has_value() || is_of_another_document) {
         // NB: This reload has not set reload pending yet, so any that is set is left alone.
         did_not_apply_reload(parameters.navigable_id, nullptr, reload_navigation_id(operation.operation_id));
         finish_history_operation(operation.operation_id);
@@ -3248,7 +3274,7 @@ bool CanonicalTraversable::finish_a_running_history_operation()
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-void CanonicalTraversable::check_if_unloading_is_canceled(CanonicalNavigable& root, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult)> on_complete, Optional<Utf16String> navigation_id)
+Optional<Web::HTML::CrossProcessId> CanonicalTraversable::check_if_unloading_is_canceled(CanonicalNavigable& root, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult)> on_complete, Optional<Utf16String> navigation_id)
 {
     Vector<Web::HTML::CrossProcessId> inclusive_descendants;
     root.for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
@@ -3259,7 +3285,7 @@ void CanonicalTraversable::check_if_unloading_is_canceled(CanonicalNavigable& ro
     PendingBeforeunloadCheck check;
     check.navigation_id = move(navigation_id);
     check.on_complete = move(on_complete);
-    (void)check_if_unloading_is_canceled(move(inclusive_descendants), move(check));
+    return check_if_unloading_is_canceled(move(inclusive_descendants), move(check));
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
@@ -3344,20 +3370,50 @@ Optional<Web::HTML::CrossProcessId> CanonicalTraversable::check_if_unloading_is_
     return check_id;
 }
 
+bool CanonicalTraversable::is_close_under_way() const
+{
+    auto is_checking_if_unloading_is_canceled = m_close_check_id.has_value() && m_pending_beforeunload_checks.contains(*m_close_check_id);
+    return is_checking_if_unloading_is_canceled || any_of(m_history_operations, [](auto const& entry) { return entry.value->is_close(); });
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
+// NB: The browser runs these steps itself, as the page that displays the tab can make way for one of another process
+//     before it would hear of a request to run them.
+void CanonicalTraversable::close_top_level_traversable(bool prompt_to_unload)
+{
+    // 1. If traversable's is closing is true, then return.
+    // AD-HOC: A forced close must be able to supersede an in-progress prompted close.
+    if (prompt_to_unload && is_close_under_way())
+        return;
+
+    // AD-HOC: The is closing flag makes window.closed true, and keeps a script from closing the traversable as well.
+    if (auto page = display_page())
+        page->async_traversable_close_requested();
+
+    // 2. Definitely close traversable.
+    definitely_close_top_level_traversable(prompt_to_unload);
+}
+
 // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close-a-top-level-traversable
 void CanonicalTraversable::definitely_close_top_level_traversable(bool prompt_to_unload)
 {
+    // NB: A script can ask to close the traversable before its page hears that the user is closing it.
+    if (prompt_to_unload && is_close_under_way())
+        return;
+
     // 1. Let toUnload be traversable's active document's inclusive descendant navigables.
     // 2. If the result of checking if unloading is canceled for toUnload is not "continue", then return.
-    auto after_check = [this, requesting_page = display_page()](Web::HTML::CheckIfUnloadingIsCanceledResult result) {
-        if (!requesting_page || !requesting_page->is_open())
+    auto after_check = [this](Web::HTML::CheckIfUnloadingIsCanceledResult result) {
+        // NB: The page that was asked can have made way for one of another process meanwhile.
+        auto page = display_page();
+        if (!page || !page->is_open())
             return;
 
         // A forced close may have superseded the prompted close while the check was pending.
         if (any_of(m_history_operations, [](auto const& entry) { return entry.value->is_close(); }))
             return;
         if (result != Web::HTML::CheckIfUnloadingIsCanceledResult::Continue) {
-            requesting_page->async_traversable_close_canceled();
+            page->async_traversable_close_canceled();
             return;
         }
 
@@ -3366,7 +3422,7 @@ void CanonicalTraversable::definitely_close_top_level_traversable(bool prompt_to
         enqueue_history_operation(make<HistoryOperation>(operation_id, HistoryOperation::TraversableClose {}, next_sequence_number()));
     };
     if (prompt_to_unload)
-        check_if_unloading_is_canceled(*this, move(after_check));
+        m_close_check_id = check_if_unloading_is_canceled(*this, move(after_check));
     else
         after_check(Web::HTML::CheckIfUnloadingIsCanceledResult::Continue);
 }
@@ -3387,7 +3443,7 @@ void CanonicalTraversable::request_close_preflight(Function<void(bool)> on_compl
     // 1. Let toUnload be traversable's active document's inclusive descendant navigables.
     // 2. If the result of checking if unloading is canceled for toUnload is not "continue", then return.
     if (!has_open_dialog()) {
-        check_if_unloading_is_canceled(*this, [on_complete = move(on_complete)](auto result) {
+        (void)check_if_unloading_is_canceled(*this, [on_complete = move(on_complete)](auto result) {
             on_complete(result == Web::HTML::CheckIfUnloadingIsCanceledResult::Continue);
         });
         return;
@@ -3405,6 +3461,21 @@ void CanonicalTraversable::request_close_preflight(Function<void(bool)> on_compl
         }
     }
     on_complete(false);
+}
+
+// Ends the checks that only ask whether the tab may close. Their callbacks are destroyed without a call.
+void CanonicalTraversable::drop_close_checks()
+{
+    Vector<PendingBeforeunloadCheck> dropped_checks;
+    Vector<Function<void(bool)>> dropped_preflights;
+    for (auto check_id : m_pending_beforeunload_checks.keys()) {
+        auto& check = *m_pending_beforeunload_checks.get(check_id);
+        // NB: A close can have joined the check of a navigation or a traversal, which goes on without it.
+        if (check.close_preflight)
+            dropped_preflights.append(move(check.close_preflight));
+        if (check.is_for_close())
+            dropped_checks.append(m_pending_beforeunload_checks.take(check_id).release_value());
+    }
 }
 
 void CanonicalTraversable::open_dialog(WebContentPage& origin, Web::PendingDialog kind, Utf16String const& message, DialogReply reply, Optional<Web::HTML::CrossProcessId> check_id)

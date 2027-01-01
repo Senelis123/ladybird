@@ -47,6 +47,7 @@ use super::rooted_nodes::RootedNodes;
 use super::rooted_nodes::with_rooted_node_list;
 use super::strings::BorrowedString;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// The range method range_change_contents() runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +166,7 @@ impl RangeRef {
 
     /// Sets the range's start and end to `boundary_point`, and tells the range's owner document, selection and
     /// highlights of the change.
-    fn set_start_and_end(self, main_thread: &mut MainThread<'_>, (node, node_offset): BoundaryPoint) {
+    fn set_start_and_end(self, main_thread: &mut MayRunScript<'_>, (node, node_offset): BoundaryPoint) {
         {
             // SAFETY: The range is live while it is held, and the borrow of its core ends here.
             let core = unsafe { self.cell.as_ref() }.core();
@@ -180,7 +181,7 @@ impl RangeRef {
     /// https://dom.spec.whatwg.org/#concept-range-bp-set
     fn set_the_end(
         self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         (node, node_offset): BoundaryPoint,
     ) -> Result<(), RangeOutcome> {
         let exception = {
@@ -195,7 +196,7 @@ impl RangeRef {
 
     /// Selects `node` within the range, and tells the range's owner document, selection and highlights of the change.
     /// https://dom.spec.whatwg.org/#concept-range-select
-    fn select(self, main_thread: &mut MainThread<'_>, node: NodeRef) -> Result<(), RangeOutcome> {
+    fn select(self, main_thread: &mut MayRunScript<'_>, node: NodeRef) -> Result<(), RangeOutcome> {
         let exception = {
             // SAFETY: The range is live while it is held, and the borrow of its core ends here.
             let core = unsafe { self.cell.as_ref() }.core();
@@ -219,7 +220,7 @@ impl Contents<'_, '_> {
     /// https://dom.spec.whatwg.org/#concept-node-clone
     fn clone(
         &mut self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         node: NodeRef,
         subtree: bool,
     ) -> Result<NodeRef, RangeOutcome> {
@@ -242,7 +243,12 @@ impl Contents<'_, '_> {
 
     /// Appends `node` to `parent`.
     /// https://dom.spec.whatwg.org/#concept-node-append
-    fn append(&mut self, main_thread: &mut MainThread<'_>, node: NodeRef, parent: NodeRef) -> Result<(), RangeOutcome> {
+    fn append(
+        &mut self,
+        main_thread: &mut MayRunScript<'_>,
+        node: NodeRef,
+        parent: NodeRef,
+    ) -> Result<(), RangeOutcome> {
         // To append a node to a parent, pre-insert node into parent before null.
         check(pre_insert_collecting(main_thread, node, parent, None, self.list))
     }
@@ -250,7 +256,7 @@ impl Contents<'_, '_> {
     /// https://dom.spec.whatwg.org/#clone-part-of-a-characterdata-node
     fn clone_part_of_a_character_data_node(
         &mut self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         node: NodeRef,
         data_offset: u32,
         count: u32,
@@ -294,7 +300,7 @@ fn substring_data(
 /// Replaces data of `node` with `data_offset`, `count`, and the empty string.
 /// https://dom.spec.whatwg.org/#concept-cd-replace
 fn replace_data_with_the_empty_string(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     data_offset: u32,
     count: u32,
@@ -324,6 +330,7 @@ fn child_that_is_an_inclusive_ancestor_of<'a>(ancestor: Node<'a>, node: Node<'a>
 /// The children of the common ancestor of a range that extracting and cloning the contents act on, see
 /// find_children().
 struct ChildrenOfCommonAncestor {
+    common_ancestor: NodeRef,
     first_partially_contained_child: Option<NodeRef>,
     last_partially_contained_child: Option<NodeRef>,
     /// Where the list holds the contained children, from this index to its end.
@@ -394,6 +401,7 @@ fn find_children(
     }
 
     Ok(ChildrenOfCommonAncestor {
+        common_ancestor: NodeRef::from(common_ancestor),
         first_partially_contained_child: first_partially_contained_child.map(NodeRef::from),
         last_partially_contained_child: last_partially_contained_child.map(NodeRef::from),
         contained_children,
@@ -447,7 +455,7 @@ fn new_boundary_point(
 /// NB: A subrange is a new Range object that only these steps can reach, and they read its start and end only before
 ///     they change anything, so it is held as its boundary points, and step 15 has nothing to set for it.
 fn extract(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     contents: &mut Contents<'_, '_>,
     range: Option<RangeRef>,
     start: BoundaryPoint,
@@ -498,6 +506,7 @@ fn extract(
     // 5. to 11.
     // NB: Range is start to end here, as nothing has changed it since step 3.
     let ChildrenOfCommonAncestor {
+        common_ancestor,
         first_partially_contained_child,
         last_partially_contained_child,
         contained_children,
@@ -564,10 +573,20 @@ fn extract(
     }
 
     // 18. For each contained child of containedChildren: append contained child to fragment.
+    // AD-HOC: Appending a contained child takes it out of its tree, which can run script that changes the tree. What
+    //         that script moved away from commonAncestor then stays where it is, here and in steps 19 and 20.
     for index in contained_children..contained_children_end {
         let contained_child = contents.list.get(index);
-        contents.append(main_thread, contained_child, fragment)?;
+        if contained_child.parent() == Some(common_ancestor) {
+            contents.append(main_thread, contained_child, fragment)?;
+        }
     }
+    let last_partially_contained_child = last_partially_contained_child.filter(|child| {
+        child.parent() == Some(common_ancestor)
+            && child
+                .read(main_thread)
+                .is_inclusive_ancestor_of(original_end_node.read(main_thread))
+    });
 
     // 19. If lastPartiallyContainedChild is a CharacterData node:
     if let Some(last_partially_contained_child) = last_partially_contained_child {
@@ -615,7 +634,7 @@ fn extract(
 /// NB: A subrange is a new Range object that only these steps can reach, and they read its start and end only before
 ///     they change anything, so it is held as its boundary points.
 fn clone_the_contents(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     contents: &mut Contents<'_, '_>,
     start: BoundaryPoint,
     end: BoundaryPoint,
@@ -659,6 +678,7 @@ fn clone_the_contents(
         first_partially_contained_child,
         last_partially_contained_child,
         contained_children,
+        ..
     } = find_children(main_thread, start, end, contents.list)?;
     let contained_children_end = contents.list.len();
 
@@ -797,7 +817,7 @@ fn push_nodes_to_remove(
 
 /// https://dom.spec.whatwg.org/#dom-range-deletecontents
 fn delete_contents(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     this: RangeRef,
     list: &mut RootedNodes<'_>,
 ) -> Result<(), RangeOutcome> {
@@ -832,7 +852,12 @@ fn delete_contents(
     //    whose parent is also contained in this.
     let nodes_to_remove = list.len();
     push_nodes_to_remove(main_thread, start, end, list);
-    let nodes_to_remove_end = list.len();
+    let node_count = list.len() - nodes_to_remove;
+    // NB: Their parents follow them in the list, for step 10.
+    for index in nodes_to_remove..nodes_to_remove + node_count {
+        let parent = list.get(index).parent();
+        list.push(parent.expect("a node contained in a range has a parent"));
+    }
 
     // 5. to 7.
     let new_boundary_point = new_boundary_point(main_thread, start, original_end_node);
@@ -853,8 +878,12 @@ fn delete_contents(
     }
 
     // 10. For each node of nodesToRemove, in tree order: remove node.
-    for index in nodes_to_remove..nodes_to_remove_end {
-        remove(main_thread, list.get(index), false);
+    // AD-HOC: Removing a node can run script that moves another one, which then stays where that script put it.
+    for index in nodes_to_remove..nodes_to_remove + node_count {
+        let node = list.get(index);
+        if node.parent() == Some(list.get(index + node_count)) {
+            remove(main_thread, node, false);
+        }
     }
     list.truncate(nodes_to_remove);
 
@@ -868,7 +897,7 @@ fn delete_contents(
 
 /// https://dom.spec.whatwg.org/#concept-range-insert
 fn insert(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     range: RangeRef,
     node: NodeRef,
     list: &mut RootedNodes<'_>,
@@ -933,6 +962,11 @@ fn insert(
     // 9. If node’s parent is non-null, then remove node.
     if node.parent().is_some() {
         remove(main_thread, node, false);
+
+        // AD-HOC: The removal can run script that inserts node again. Node then stays where that script put it.
+        if node.parent().is_some() {
+            return Ok(());
+        }
     }
 
     // 10. Let newOffset be parent’s length if referenceNode is null; otherwise referenceNode’s index.
@@ -959,7 +993,7 @@ fn insert(
 }
 
 /// https://dom.spec.whatwg.org/#concept-text-split
-fn split_text(main_thread: &mut MainThread<'_>, node: NodeRef, split_offset: u32) -> Result<NodeRef, RangeOutcome> {
+fn split_text(main_thread: &mut MayRunScript<'_>, node: NodeRef, split_offset: u32) -> Result<NodeRef, RangeOutcome> {
     // 1. Let length be node’s length.
     // 2. If offset is greater than length, then throw an "IndexSizeError" DOMException.
     if split_offset as usize > node.read(main_thread).length() {
@@ -971,7 +1005,7 @@ fn split_text(main_thread: &mut MainThread<'_>, node: NodeRef, split_offset: u32
 
 /// https://dom.spec.whatwg.org/#dom-range-surroundcontents
 fn surround_contents(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     contents: &mut Contents<'_, '_>,
     this: RangeRef,
     new_parent: NodeRef,
@@ -1020,7 +1054,7 @@ fn surround_contents(
 /// node that C++ runs throws, answers RangeException::CloneThrew, and `exception` holds the exception. `list` holds the
 /// nodes the steps collect.
 fn change_contents(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     range: RangeRef,
     method: RangeContentsMethod,
     node: Option<NodeRef>,
@@ -1072,7 +1106,7 @@ pub unsafe fn range_change_contents<'a>(
     node: Option<&NodeCell>,
     exception: &mut HookException,
 ) -> Result<Option<&'a NodeCell>, RangeOutcome> {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     let range = RangeRef {
         cell: NonNull::from(this),
     };

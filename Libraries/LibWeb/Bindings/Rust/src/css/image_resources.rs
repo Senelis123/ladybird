@@ -38,8 +38,7 @@ use libweb_rust::html::image_hooks::{ImageClient, ImageUpdate, StyleValueData};
 use libweb_rust::image_resource_key::{ImageResourceKey, ImageResourceSource, ResolvedImage, image_resource_key};
 
 use super::fetch::StyleResourceContext;
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::promise::OnceSteps;
+use crate::bindings::promise::{OnceSteps, WaitingSteps};
 use crate::dom::document::{CppDocument, document_of};
 use crate::fetch::infrastructure::http::requests::materialize;
 use crate::html::decoded_image_data::{DecodedImageData, data_from_ref, register_client, unregister_client};
@@ -164,7 +163,16 @@ unsafe impl Trace for CssImageResources {
     }
 }
 
-static CSS_IMAGE_RESOURCES_CLASS: EmbedderClass<CssImageResources> = EmbedderClass::new("CssImageResources");
+unsafe extern "C" fn finalize(cell: *mut c_void) {
+    // SAFETY: LibGC passes a cell of the class that it found dead, while it is still intact.
+    let resources = unsafe { &*cell.cast::<EmbedderCell<CssImageResources>>() };
+    // NB: Finalizers run in no fixed order, so the registrations end here, rather than as the resources are dropped.
+    // SAFETY: Nothing borrows the state of a dead cell.
+    unsafe { resources.stop_notifying_clients() };
+}
+
+static CSS_IMAGE_RESOURCES_CLASS: EmbedderClass<CssImageResources> =
+    EmbedderClass::new("CssImageResources").with_finalize(finalize);
 
 impl EmbedderValue for CssImageResources {
     const CLASS: &'static EmbedderClass<Self> = &CSS_IMAGE_RESOURCES_CLASS;
@@ -325,6 +333,22 @@ impl CssImageResources {
         //     resource, so prune once more now that it went.
         if removed_any {
             prune_image_caches(vm, &self.document);
+        }
+    }
+
+    /// Drops every client set, and ends the registrations of the resources with their image data.
+    ///
+    /// # Safety
+    /// The resources are being finalized, and nothing borrows their slots.
+    unsafe fn stop_notifying_clients(&self) {
+        // SAFETY: Guaranteed by the caller. No collection may be deferred here, as borrow_mut() would.
+        for slot in unsafe { &mut *self.slots.as_ptr() } {
+            if let Some(resource) = &mut slot.resource {
+                resource.image_data_registration = None;
+            }
+        }
+        for slot in self.client_sets.borrow_mut().iter_mut() {
+            slot.set = None;
         }
     }
 
@@ -499,9 +523,12 @@ impl CssImageResources {
         let request = Self::fetch_an_external_image_for_a_stylesheet(vm, &this.document, image, &key.url);
         let id = this.add(vm, key, request);
         *this.last_image.borrow_mut() = source.map(|source| (source, id));
-        let on_finish = OnceSteps::new(vm, LoadCaptures { resources: this, id }, |vm, captures| {
-            CssImageResources::did_load(captures.resources, vm, captures.id);
-        });
+        let on_finish = OnceSteps::new(
+            vm,
+            ImageResourceLoaded {
+                captures: LoadCaptures { resources: this, id },
+            },
+        );
         add_callbacks(vm, request, Some(on_finish), None, None, PixelUse::Drawn, true);
         // Only a new request can have run callbacks since the check for a live resource.
         this.for_new_user(vm, id)
@@ -668,10 +695,9 @@ pub(crate) fn drop_client_set(document: &NodeCell, id: u64) {
 
 /// Removes the resources of the document whose last client left since the rendering was last updated, and that took no
 /// new client since.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_css_image_resources_remove_unused(document: &LentCppCell<cpp_class::Document>) {
-    if let Some(resources) = resources_of(&CppDocument::from_lent(document)) {
-        resources.remove_unused(document.vm());
+pub(crate) fn remove_unused_image_resources(vm: &Vm, document: &CppDocument) {
+    if let Some(resources) = resources_of(document) {
+        resources.remove_unused(vm);
     }
 }
 
@@ -704,4 +730,17 @@ pub unsafe extern "C" fn web_rust_css_image_resources_image_data_did_update(clie
     // SAFETY: The resources hold the registration, so they are live.
     let resources: ResourcesRef = unsafe { Gc::from_non_null(client.resources.cast()) };
     resources.notify_clients(client.id);
+}
+
+/// When the image resource has finished decoding.
+#[derive(Clone, Trace)]
+struct ImageResourceLoaded {
+    captures: LoadCaptures,
+}
+
+impl WaitingSteps for ImageResourceLoaded {
+    fn run(self, vm: &Vm) {
+        let Self { captures } = self;
+        CssImageResources::did_load(captures.resources, vm, captures.id);
+    }
 }

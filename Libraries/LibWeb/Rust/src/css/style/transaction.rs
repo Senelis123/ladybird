@@ -38,9 +38,10 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::slots::assign_slottables_of_document_if_needed;
 use crate::dom::strings::FlyStringField;
 use crate::html::form_owner::is_form_associated_element;
-use crate::painting::ffi::FfiFlightBlocker;
+use crate::painting::recording_slot::FlightLicense;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use std::time::Instant;
 
 pub(super) struct StyleTransactionTimings {
@@ -71,7 +72,7 @@ fn publish_withheld_element_features(
     }
     let memo = host.engine_memo();
     let record = |delta: &FfiLocalFeatureDelta| {
-        request_frame_for_first_recorded_input(host, document, false);
+        request_frame_for_first_recorded_input(host, document);
         memo.projection.borrow_mut().writes().record_ffi_local_feature(delta);
     };
     // NB: A name comes to be read once in a document's life, so nothing is kept per element for it. An element whose
@@ -142,7 +143,7 @@ fn submit_recorded_input(main_thread: &mut MainThread<'_>, document: NodeRef) {
     take_in_pending_style_arrivals(main_thread, host, document, HiddenChildArrivals::MayWait, read, true);
     publish_pending_element_features(main_thread, host, document, read);
     publish_withheld_element_features(main_thread, host, document, read);
-    publish_stale_rule_caches(document);
+    publish_stale_rule_caches(main_thread, document);
     host.publish_element_writes();
 
     // Selector demand can arrive while the program change and element facts are still staged.
@@ -201,11 +202,9 @@ pub(super) fn end_flown_drain(main_thread: &mut MainThread<'_>, document: NodeRe
 }
 
 /// Queues what a drain that ended while the writes of `document` were set aside left to wait behind them.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_css_did_queue_style_writes_set_aside(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
+pub(crate) fn did_queue_style_writes_set_aside(main_thread: &mut MainThread<'_>, document: NodeRef) {
     if host_of(document).engine_memo().changes_wait_for_writes_set_aside.take() {
-        queue_changes_that_waited_for_flown_drain(&mut main_thread, document);
+        queue_changes_that_waited_for_flown_drain(main_thread, document);
     }
 }
 
@@ -224,13 +223,13 @@ pub(super) fn take_in_fonts_resolved_against_older_tables(main_thread: &mut Main
     (font_computer_hooks(main_thread).take_in_resolutions_against_older_tables)(document.cell());
 }
 
-/// Lets the pending transaction of `document` under `root`, its document element, fly beside the event loop where
-/// `blocker` is none, and answers whether it flies. The next style update drains it first, with drain_flown().
+/// Lets the pending transaction of `document` under `root`, its document element, fly beside the event loop, and
+/// answers whether it flies. The next style update drains it first, with drain_flown().
 pub(super) fn let_fly(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     root: StyleNodeID,
-    blocker: FfiFlightBlocker,
+    license: &FlightLicense,
 ) -> bool {
     let host = host_of(document);
     submit_recorded_input(main_thread, document);
@@ -240,7 +239,7 @@ pub(super) fn let_fly(
     // drain_flown() takes them.
     style_engine_begin_style_record_view_epoch(host);
     // SAFETY: Nothing changed the document since the inputs were gathered.
-    let flies = unsafe { style_job::let_style_job_fly(host, root, inputs.inputs, blocker) };
+    let flies = unsafe { style_job::let_style_job_fly(host, root, inputs.inputs, license) };
     if !flies {
         style_engine_end_style_record_view_epoch(host);
     }
@@ -280,7 +279,7 @@ pub(crate) fn defer_pending_for_geometry_read(main_thread: &mut MainThread<'_>, 
 }
 
 /// Runs the style update of the transaction a geometry read of `document` deferred, if it is still deferred.
-pub(super) fn flush_deferred(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(super) fn flush_deferred(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     // OPTIMIZATION: Only a geometry read defers a transaction, so until one has, every input recorded meanwhile is
     //               spared the question.
     if !document.document_core().may_have_deferred_style_change_event() {

@@ -35,15 +35,6 @@
 
 namespace Web::HTML {
 
-GC::RootVector<GC::Ref<NavigableContainer>> all_navigable_containers()
-{
-    GC::RootVector<GC::Ref<NavigableContainer>> containers;
-    DOM::RustFFI::rust_html_for_each_navigable_container(&containers, [](void* context, DOM::Node* container) {
-        static_cast<GC::RootVector<GC::Ref<NavigableContainer>>*>(context)->append(as<NavigableContainer>(*container));
-    });
-    return containers;
-}
-
 GC::Ptr<Navigable> content_navigable(NavigableContainer const& container)
 {
     return DOM::RustFFI::rust_html_navigable_container_content_navigable(&container);
@@ -67,6 +58,16 @@ static DOM::Document const* content_document_without_origin_check(NavigableConta
     return local_navigable->active_document().ptr();
 }
 
+static void remove_from_the_navigables_of_this_process(Navigable& navigable)
+{
+    if (auto* local_navigable = as_if<LocalNavigable>(navigable)) {
+        local_navigable->remove_from_all_local_navigables();
+    } else {
+        navigable.page().discard_provisional_navigable(navigable.id());
+        as<RemoteNavigable>(navigable).remove_from_all_remote_navigables();
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
 static void finish_destroying_the_child_navigable(Navigable& navigable)
 {
@@ -81,12 +82,7 @@ static void finish_destroying_the_child_navigable(Navigable& navigable)
 
     // NB: The Hub process runs steps 7 to 9 while removing the child from the canonical tree.
     navigable.page().client().page_did_destroy_child_frame(navigable.id(), parent_document_state_id);
-    if (auto* local_navigable = as_if<LocalNavigable>(navigable)) {
-        local_navigable->remove_from_all_local_navigables();
-    } else {
-        navigable.page().discard_provisional_navigable(navigable.id());
-        as<RemoteNavigable>(navigable).remove_from_all_remote_navigables();
-    }
+    remove_from_the_navigables_of_this_process(navigable);
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document-and-its-descendants
@@ -219,7 +215,7 @@ ReplicatedContainerState replicated_container_state(NavigableContainer& containe
 {
     ReplicatedContainerState state;
     state.element.suppresses_viewport_scrolling = DOM::RustFFI::rust_html_navigable_container_suppresses_viewport_scrolling(&container);
-    state.element.is_in_document_tree = container.document().is_ancestor_of(container);
+    state.element.is_in_document_tree = &container.root() == &container.document();
     if (auto const* iframe = as_if<HTMLIFrameElement>(container))
         state.element.iframe_sandboxing_flag_set = HTML::iframe_sandboxing_flag_set(*iframe);
     state.document.active_sandboxing_flag_set = container.document().active_sandboxing_flag_set();
@@ -374,7 +370,7 @@ void web_html_append_the_steps_for_creating_a_child_navigable(Node* node, HTML::
                 return;
             if (!rust_html_navigable_container_take_content_navigable_may_be_restored(&container))
                 return;
-            container.document().schedule_html_parser_end_check();
+            rust_html_navigable_container_schedule_parser_end_check(&container);
         }),
     });
     page.client().page_did_create_child_frame(navigable.parent()->id(), container_document, navigable.id(), HTML::replicated_container_state(container), navigable.hosted_state(), HTML::create_pending_session_history_entry_descriptor(*history_entry), document.id(), operation_id);
@@ -389,6 +385,14 @@ void web_html_unload_the_child_navigable(HTML::Navigable* navigable)
 void web_html_finish_destroying_the_child_navigable(HTML::Navigable* navigable)
 {
     HTML::finish_destroying_the_child_navigable(*navigable);
+}
+
+void web_html_destroy_navigable_with_its_container_document(HTML::Navigable* navigable)
+{
+    // The document's nested histories are kept for a later traversal back to it.
+    navigable->page().client().page_did_destroy_child_frame(navigable->id(), {});
+    navigable->set_has_been_destroyed();
+    HTML::remove_from_the_navigables_of_this_process(*navigable);
 }
 
 void web_html_invoke_webdriver_bidi_navigable_destroyed(Node* container, HTML::Navigable* navigable)

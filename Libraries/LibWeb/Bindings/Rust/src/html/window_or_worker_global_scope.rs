@@ -32,7 +32,7 @@ use crate::bindings::environment_settings_object::{
 };
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Interface, Ref, wrap};
-use crate::bindings::promise::OnceSteps;
+use crate::bindings::promise::{OnceSteps, WaitingSteps};
 use crate::bindings::realm_data::{realm_data, wrapper_world_of};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
 use crate::bindings::wrapper::main_world_wrapper;
@@ -247,14 +247,8 @@ pub(crate) struct CppWindowOrWorkerGlobalScope(pub(crate) CppEnvironmentSettings
 impl CppWindowOrWorkerGlobalScope {
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#run-steps-after-a-timeout
     // NB: Returns the key of the timer, which cancel_timeout_steps() takes.
-    pub(crate) fn run_steps_after_a_timeout<C: Trace + Clone + 'static>(
-        &self,
-        vm: &Vm,
-        milliseconds: u64,
-        captures: C,
-        steps: fn(&Vm, C),
-    ) -> i32 {
-        let steps = OnceSteps::new(vm, captures, steps);
+    pub(crate) fn run_steps_after_a_timeout(&self, vm: &Vm, milliseconds: u64, steps: impl WaitingSteps) -> i32 {
+        let steps = OnceSteps::new(vm, steps);
         GlobalTimers::run_steps_after_a_timeout(timers_of(vm, self.0.global_object()), vm, milliseconds, steps)
     }
 
@@ -391,7 +385,7 @@ pub(crate) fn atob(
 
 /// The global object of the global scope, a Window or a WorkerGlobalScope: its wrapper in the main world.
 fn global_object_of(this: &DomEventTarget) -> Gc<Object> {
-    // SAFETY: The global scope is a live Bindings::GCAllocatedWrappable.
+    // SAFETY: The global scope is a live Bindings::Wrappable.
     unsafe { main_world_wrapper(NonNull::from(this.cell()).cast()) }
         .expect("a global scope has its wrapper in the main world")
 }
@@ -472,7 +466,7 @@ pub(crate) fn queue_microtask(
     callback: CallbackFunction,
 ) -> WebIdlResult<()> {
     // NB: The realm of the global object, which is that of its wrapper in the main world.
-    // SAFETY: The global scope is a live Bindings::GCAllocatedWrappable.
+    // SAFETY: The global scope is a live Bindings::Wrappable.
     let wrapper = unsafe { dom_bindings::wrappable_main_world_wrapper(NonNull::from(this.cell()).cast()) };
     // SAFETY: The weak reference holds a live wrapper.
     let global_realm = wrapper.map_or(cx.realm(), |wrapper| unsafe {

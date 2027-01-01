@@ -45,7 +45,8 @@ use super::web_view_hints::WebViewHints;
 use super::window_hooks;
 use super::window_proxy::WindowProxyCore;
 use crate::crypto::crypto::generate_random_uuid;
-use crate::dom::bindings::main_thread_and_node as main_thread_and_node_of_call;
+use crate::css::css_pixels::{CssPixelPoint, CssPixelRect};
+use crate::dom::bindings::may_run_script_and_node as main_thread_and_node_of_call;
 use crate::dom::document::{inclusive_ancestor_navigables, inclusive_descendant_navigables, is_fully_active};
 use crate::dom::document_load_event_delayer::{DocumentLoadEventDelayer, anything_is_delaying_the_load_event};
 use crate::dom::event_target::EventTargetRef;
@@ -54,8 +55,12 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DocumentLifecycleFlag, DocumentLoadingFlag, DocumentMember, NodeMember};
 use crate::dom::node_ref::{NodeRef, NullableNodeRef, RawNodeRef, RawNullableNodeRef};
 use crate::dom::prefix::OpaqueCxx;
+use crate::dom::rendering_pending::{RenderingPendingReason, set_rendering_pending};
 use crate::dom::trace::WrappableMember;
+use crate::html::keyboard_scroll::KeyboardScrollField;
 use crate::layout::used_values::FfiCssPixelRect;
+use crate::stage::MayRunScript;
+use crate::stage::script_calls;
 use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -66,7 +71,7 @@ pub(crate) type ReceiveLentValue = unsafe extern "C" fn(context: *mut c_void, va
 pub(crate) type ReceiveNavigable = unsafe extern "C" fn(context: *mut c_void, navigable: RawNavigableRef);
 
 unsafe extern "C" {
-    fn web_html_navigable_set_has_been_destroyed(navigable: RawNavigableRef);
+    // None of these runs script, or updates style or layout.
     /// `navigable` must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_for_each_child_navigable(
         navigable: RawNavigableRef,
@@ -90,11 +95,6 @@ unsafe extern "C" {
         hints: &FfiWebViewHints<'_>,
         window_type: &mut WindowType,
     ) -> *mut c_void;
-    fn web_html_create_a_new_top_level_traversable(
-        web_view: NonNull<c_void>,
-        opener: RawNullableBrowsingContextRef,
-        popup_sandboxing_flags: SandboxingFlagSet,
-    ) -> RawLocalNavigableRef;
     /// `navigable` must be an HTML::LocalTraversableNavigable.
     fn web_html_local_navigable_set_is_created_by_web_content(
         navigable: RawLocalNavigableRef,
@@ -132,10 +132,6 @@ unsafe extern "C" {
         context: *mut c_void,
         receive: ReceiveLentValue,
     );
-    /// The currently focused area that the focused navigable of the page shows below `navigable`, or null.
-    fn web_html_navigable_currently_focused_area_shown_by_focused_navigable(
-        navigable: RawNavigableRef,
-    ) -> RawNullableNodeRef;
     /// `navigable` must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_active_document_sandboxing_flag_set(navigable: RawNavigableRef) -> SandboxingFlagSet;
     /// `navigable` must be an HTML::RemoteNavigable.
@@ -151,6 +147,15 @@ unsafe extern "C" {
     fn web_html_snapshot_source_snapshot_params(source_document: RawNullableNodeRef) -> SourceSnapshotParams;
     /// Asks the browser process to keep the blob URL entry of `url`, a URL::FFI::RustUrl.
     fn web_html_retain_blob_url_entry(source_document: RawNodeRef, navigable: RawNavigableRef, url: *const c_void);
+}
+
+script_calls! {
+    fn web_html_navigable_set_has_been_destroyed(navigable: RawNavigableRef);
+    fn web_html_create_a_new_top_level_traversable(
+        web_view: NonNull<c_void>,
+        opener: RawNullableBrowsingContextRef,
+        popup_sandboxing_flags: SandboxingFlagSet,
+    ) -> RawLocalNavigableRef;
     /// Runs the steps of navigate from step 9 on.
     fn web_html_continue_navigation(
         navigable: RawNavigableRef,
@@ -484,6 +489,17 @@ pub struct LocalNavigableCore {
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#is-closing
     #[gc(untraced)]
     is_closing: Cell<bool>,
+    /// Where the viewport is scrolled to, and its size.
+    #[gc(untraced)]
+    viewport_rect: Cell<FfiCssPixelRect>,
+    /// Whether the next frame has to show something else than the last one did.
+    #[gc(untraced)]
+    needs_repaint: Cell<bool>,
+    /// Whether the next frame records the display list of the active document again.
+    #[gc(untraced)]
+    needs_to_record_display_list: Cell<bool>,
+    #[gc(untraced)]
+    keyboard_scroll: KeyboardScrollField,
 }
 
 /// The start of every HTML::LocalNavigable.
@@ -559,9 +575,9 @@ impl NavigableRef {
     }
 
     /// https://github.com/whatwg/html/issues/9690
-    pub(super) fn set_has_been_destroyed(self) {
+    pub(super) fn set_has_been_destroyed(self, main_thread: &mut MayRunScript<'_>) {
         // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_set_has_been_destroyed(self) };
+        unsafe { web_html_navigable_set_has_been_destroyed(main_thread, self) };
     }
 
     /// The navigable and its ancestors, from the innermost one out.
@@ -653,11 +669,6 @@ impl NavigableRef {
                 web_html_remote_navigable_active_document_origin(self, context, receive_origin);
             }),
         }
-    }
-
-    pub(super) fn currently_focused_area_shown_by_focused_navigable(self) -> Option<NodeRef> {
-        // SAFETY: The navigable is live, and the document of the focused area keeps it alive.
-        unsafe { web_html_navigable_currently_focused_area_shown_by_focused_navigable(self) }.into()
     }
 
     pub(crate) fn active_document_sandboxing_flag_set(self) -> SandboxingFlagSet {
@@ -860,7 +871,7 @@ impl LocalNavigableRef {
     }
 
     /// The parent of the navigable, if this process hosts the document of that too.
-    pub(super) fn local_parent(self) -> Option<Self> {
+    pub(crate) fn local_parent(self) -> Option<Self> {
         self.parent()?.as_local()
     }
 
@@ -878,6 +889,48 @@ impl LocalNavigableRef {
             .active_document
             .get()
             .map(|document| unsafe { NodeRef::from_pointer(document) })
+    }
+
+    pub(super) fn keyboard_scroll(&self) -> &KeyboardScrollField {
+        &self.local_core().keyboard_scroll
+    }
+
+    pub(crate) fn set_needs_repaint(self) {
+        self.local_core().needs_repaint.set(true);
+        if let Some(document) = self.active_document() {
+            set_rendering_pending(document, RenderingPendingReason::NeedsRenderingUpdate, 1);
+        }
+    }
+
+    pub(crate) fn set_needs_to_record_display_list(self) {
+        self.local_core().needs_to_record_display_list.set(true);
+    }
+
+    /// Where the viewport is scrolled to, and its size.
+    pub fn viewport_rect(self) -> CssPixelRect {
+        self.local_core().viewport_rect.get().into()
+    }
+
+    pub fn viewport_scroll_offset(self) -> CssPixelPoint {
+        let viewport = self.viewport_rect();
+        CssPixelPoint::new(viewport.x, viewport.y)
+    }
+
+    pub(crate) fn set_viewport_scroll_offset(self, offset: CssPixelPoint) {
+        let viewport = self.viewport_rect();
+        let viewport = CssPixelRect::new(offset.x, offset.y, viewport.width, viewport.height);
+        self.local_core().viewport_rect.set(viewport.into());
+    }
+
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state
+    pub fn save_persisted_state(self) {
+        // 1. Set the scroll position data of entry to contain the scroll positions for all of entry's document's
+        //    restorable scrollable regions.
+        if let Some(entry) = self.active_session_history_entry() {
+            entry.set_viewport_scroll_position(Some(self.viewport_scroll_offset().into()));
+        }
+
+        // FIXME: 2. Optionally, update entry's persisted user state.
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-active-history-entry
@@ -944,7 +997,7 @@ impl LocalNavigableRef {
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
     pub(crate) fn choose_a_navigable(
         self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         name: &Utf16String,
         no_opener: bool,
         activate_tab: ActivateTab,
@@ -1051,14 +1104,23 @@ impl LocalNavigableRef {
                     // 7. If noopener is true, then set chosen to the result of creating a new top-level traversable given
                     //    null, targetName, and currentNavigable.
                     // SAFETY: The web view is passed once.
-                    unsafe { web_html_create_a_new_top_level_traversable(web_view, None, popup_sandboxing_flags) }
+                    unsafe {
+                        web_html_create_a_new_top_level_traversable(main_thread, web_view, None, popup_sandboxing_flags)
+                    }
                 } else {
                     // 8. Otherwise:
                     //    1. Set chosen to the result of creating a new top-level traversable given currentNavigable's
                     //       active browsing context, targetName, and currentNavigable.
                     let opener = self.active_browsing_context();
                     // SAFETY: The web view is passed once, and the opener is live.
-                    unsafe { web_html_create_a_new_top_level_traversable(web_view, opener, popup_sandboxing_flags) }
+                    unsafe {
+                        web_html_create_a_new_top_level_traversable(
+                            main_thread,
+                            web_view,
+                            opener,
+                            popup_sandboxing_flags,
+                        )
+                    }
                 };
                 chosen = Some(*traversable);
 
@@ -1200,6 +1262,11 @@ impl LocalNavigableRef {
             None
         };
         self.local_core().container_document_load_event_delayer.0.set(delayer);
+        self.report_state_to_remote_container();
+    }
+
+    /// Tells the container of this navigable, where another process hosts it, what it asks of its content navigable.
+    pub(crate) fn report_state_to_remote_container(self) {
         // SAFETY: The navigable is live.
         unsafe { web_html_local_navigable_report_state_to_remote_container(self) };
     }
@@ -1225,7 +1292,7 @@ impl LocalNavigableRef {
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#set-the-ongoing-navigation
     pub(crate) fn set_the_ongoing_navigation(
         self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         new_value: Option<OngoingNavigation>,
     ) {
         // 1. If navigable's ongoing navigation is equal to newValue, then return.
@@ -1350,7 +1417,7 @@ impl LocalNavigableRef {
     /// Can run script.
     // AD-HOC: A navigation the Hub process held while another activated a document here does not replace one this
     //         process started meanwhile. The Hub process ends the held one when it hears of the newer one.
-    fn adopt_navigation_held_in_hub_process(self, main_thread: &mut MainThread<'_>, navigation_id: Utf16String) {
+    fn adopt_navigation_held_in_hub_process(self, main_thread: &mut MayRunScript<'_>, navigation_id: Utf16String) {
         if self.is_superseded_by_newer_navigation(&navigation_id) {
             return;
         }
@@ -1362,7 +1429,7 @@ impl LocalNavigableRef {
     // NB: The Hub process runs navigate for a navigation from the browser's UI, from a sourceDocument in another process,
     //     or of a document that was lost, but for the steps that need navigable's container or active document. This
     //     process runs those, then the unload check and the first steps of population it is asked for.
-    fn adopt_navigation_started_in_hub_process(self, main_thread: &mut MainThread<'_>, navigation_id: Utf16String) {
+    fn adopt_navigation_started_in_hub_process(self, main_thread: &mut MayRunScript<'_>, navigation_id: Utf16String) {
         if self.has_been_destroyed() || self.active_window().is_none() {
             return;
         }
@@ -1395,7 +1462,7 @@ impl LocalNavigableRef {
     }
 
     /// Can run script.
-    fn navigation_ended(self, main_thread: &mut MainThread<'_>, navigation_id: &Utf16String) {
+    fn navigation_ended(self, main_thread: &mut MayRunScript<'_>, navigation_id: &Utf16String) {
         self.take_navigation_parked_for_population(navigation_id);
         if self.is_ongoing_navigation(navigation_id) {
             self.set_the_ongoing_navigation(main_thread, None);
@@ -1441,7 +1508,7 @@ impl LocalNavigableRef {
     //         navigation starts, before the method that started it returns, at the documents they host. We do too where
     //         every document of navigable's active document's inclusive descendant navigables is hosted here and none of
     //         them could show an unload prompt, so that the check cannot be canceled. Answers whether it was checked.
-    pub(crate) fn check_if_unloading_is_canceled_without_a_prompt(self, main_thread: &mut MainThread<'_>) -> bool {
+    pub(crate) fn check_if_unloading_is_canceled_without_a_prompt(self, main_thread: &mut MayRunScript<'_>) -> bool {
         let mut documents_to_fire_beforeunload = Vec::new();
         for descendant in self.active_document_inclusive_descendant_navigables() {
             let Some(descendant) = rooted_navigable(&descendant).as_local() else {
@@ -1485,14 +1552,13 @@ impl LocalNavigableRef {
                 continue;
             }
             // NB: Passing unloadPromptShown as true keeps the document from showing a prompt, which none of them could.
-            let check_id = CrossProcessId::default();
-            steps_to_fire_beforeunload(main_thread, document, true, (&raw const check_id).cast());
+            steps_to_fire_beforeunload(main_thread, document, true, &CrossProcessId::default());
         }
         true
     }
 
     /// Can run script. Sets the ongoing navigation to null, and tells the Hub process of a navigation ID that this stops.
-    pub(super) fn stop_ongoing_navigation(self, main_thread: &mut MainThread<'_>) {
+    pub(super) fn stop_ongoing_navigation(self, main_thread: &mut MayRunScript<'_>) {
         let stopped_navigation = self.ongoing_navigation();
         self.set_the_ongoing_navigation(main_thread, None);
         if let Some(OngoingNavigation::NavigationId(navigation_id)) = stopped_navigation {
@@ -1504,13 +1570,18 @@ impl LocalNavigableRef {
 
     /// Can run script.
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-aborting-navigation
-    pub(super) fn inform_the_navigation_api_about_aborting_navigation(self, main_thread: &mut MainThread<'_>) {
-        (navigation_hooks::hooks(main_thread).inform_the_navigation_api_about_aborting_navigation)(self);
+    pub(super) fn inform_the_navigation_api_about_aborting_navigation(self, main_thread: &mut MayRunScript<'_>) {
+        (navigation_hooks::hooks(main_thread)
+            .inform_the_navigation_api_about_aborting_navigation
+            .get(main_thread))(self);
     }
 
     /// Can run script.
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-child-navigable-destruction
-    pub(super) fn inform_the_navigation_api_about_child_navigable_destruction(self, main_thread: &mut MainThread<'_>) {
+    pub(super) fn inform_the_navigation_api_about_child_navigable_destruction(
+        self,
+        main_thread: &mut MayRunScript<'_>,
+    ) {
         // 1. Inform the navigation API about aborting navigation in navigable.
         self.inform_the_navigation_api_about_aborting_navigation(main_thread);
 
@@ -1712,7 +1783,7 @@ pub fn allowed_by_sandboxing_to_navigate(
 /// Can run script.
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
 pub(crate) fn navigate(
-    _: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     navigable: NavigableRef,
     url: &Url,
     source_document: Option<NodeRef>,
@@ -1832,7 +1903,7 @@ pub(crate) fn navigate(
             csp_navigation_type,
         };
         // SAFETY: The navigable is live, and what the arguments point at lives for the call.
-        unsafe { web_html_continue_navigation(navigable, rust_url, params, &snapshots) };
+        unsafe { web_html_continue_navigation(main_thread, navigable, rust_url, params, &snapshots) };
     });
     Ok(())
 }
@@ -1851,7 +1922,7 @@ pub unsafe extern "C" fn rust_html_navigate(
     params: &NavigateParams,
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+    let mut main_thread = unsafe { may_run_script() };
     let source_document = source_document.map(|document| NodeRef::from_cell(document, &main_thread));
     // SAFETY: Guaranteed by the caller.
     let url = unsafe { (*url.cast::<RustUrl>()).to_url() };
@@ -1898,6 +1969,7 @@ pub unsafe extern "C" fn rust_html_trace_local_navigable(core: &LocalNavigableCo
 pub unsafe extern "C" fn rust_html_finalize_local_navigable(core: &LocalNavigableCore) -> *mut c_void {
     core.ongoing_navigation.set(None);
     core.pending_navigations.0.set(None);
+    core.keyboard_scroll.clear();
     core.container_document_load_event_delayer
         .0
         .take()
@@ -1976,7 +2048,7 @@ pub unsafe extern "C" fn rust_html_local_navigable_set_the_ongoing_navigation(
     new_value: FfiOngoingNavigation,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, new_value) = unsafe { (main_thread(), new_value.to_ongoing_navigation()) };
+    let (mut main_thread, new_value) = unsafe { (may_run_script(), new_value.to_ongoing_navigation()) };
     navigable.set_the_ongoing_navigation(&mut main_thread, new_value);
 }
 
@@ -2015,7 +2087,7 @@ pub unsafe extern "C" fn rust_html_local_navigable_map_rect_to_page(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_local_navigable_stop_ongoing_navigation(navigable: RawLocalNavigableRef) {
     // SAFETY: Guaranteed by the caller.
-    navigable.stop_ongoing_navigation(&mut unsafe { main_thread() });
+    navigable.stop_ongoing_navigation(&mut unsafe { may_run_script() });
 }
 
 /// Can run script.
@@ -2028,7 +2100,7 @@ pub unsafe extern "C" fn rust_html_local_navigable_inform_the_navigation_api_abo
     navigable: RawLocalNavigableRef,
 ) {
     // SAFETY: Guaranteed by the caller.
-    navigable.inform_the_navigation_api_about_child_navigable_destruction(&mut unsafe { main_thread() });
+    navigable.inform_the_navigation_api_about_child_navigable_destruction(&mut unsafe { may_run_script() });
 }
 
 /// # Safety
@@ -2107,7 +2179,7 @@ pub unsafe extern "C" fn rust_html_local_navigable_adopt_navigation_held_in_hub_
     navigation_id: usize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, navigation_id) = unsafe { (main_thread(), Utf16String::from_raw_borrowed(navigation_id)) };
+    let (mut main_thread, navigation_id) = unsafe { (may_run_script(), Utf16String::from_raw_borrowed(navigation_id)) };
     navigable.adopt_navigation_held_in_hub_process(&mut main_thread, navigation_id);
 }
 
@@ -2122,7 +2194,7 @@ pub unsafe extern "C" fn rust_html_local_navigable_adopt_navigation_started_in_h
     navigation_id: usize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, navigation_id) = unsafe { (main_thread(), Utf16String::from_raw_borrowed(navigation_id)) };
+    let (mut main_thread, navigation_id) = unsafe { (may_run_script(), Utf16String::from_raw_borrowed(navigation_id)) };
     navigable.adopt_navigation_started_in_hub_process(&mut main_thread, navigation_id);
 }
 
@@ -2137,7 +2209,7 @@ pub unsafe extern "C" fn rust_html_local_navigable_navigation_ended(
     navigation_id: usize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, navigation_id) = unsafe { (main_thread(), Utf16String::from_raw_borrowed(navigation_id)) };
+    let (mut main_thread, navigation_id) = unsafe { (may_run_script(), Utf16String::from_raw_borrowed(navigation_id)) };
     navigable.navigation_ended(&mut main_thread, &navigation_id);
 }
 
@@ -2176,18 +2248,8 @@ pub unsafe extern "C" fn rust_html_navigable_active_document_has_cross_site_ance
 
 /// # Safety
 ///
-/// `navigable` and `other` must be live HTML::Navigables, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_navigable_is_ancestor_of(
-    navigable: RawNavigableRef,
-    other: RawNavigableRef,
-) -> bool {
-    navigable.is_ancestor_of(other)
-}
-
-/// # Safety
-///
-/// As for [`rust_html_navigable_is_ancestor_of`], and `navigable` must have an active document.
+/// The navigables must be live HTML::Navigables, `navigable` must have an active document, and the call must be made on
+/// the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_navigable_is_familiar_with(
     navigable: RawNavigableRef,
@@ -2198,8 +2260,18 @@ pub unsafe extern "C" fn rust_html_navigable_is_familiar_with(
 
 /// # Safety
 ///
-/// As for [`rust_html_navigable_is_ancestor_of`].
+/// `navigable` must be a live HTML::Navigable, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_navigable_is_in_a_destroyed_subtree(navigable: RawNavigableRef) -> bool {
     navigable.is_in_a_destroyed_subtree()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_local_navigable_save_persisted_state(navigable: RawLocalNavigableRef) {
+    navigable.save_persisted_state();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_local_navigable_set_needs_repaint(navigable: RawLocalNavigableRef) {
+    navigable.set_needs_repaint();
 }

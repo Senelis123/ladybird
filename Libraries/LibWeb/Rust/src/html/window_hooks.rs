@@ -13,15 +13,17 @@ use super::environments::EnvironmentSettingsObjectCore;
 use super::window::WindowCore;
 use crate::bindings_hooks::bindings_hooks;
 use crate::dom::bindings::OnMainThread;
-use crate::dom::dispatch::relevant_window;
 use crate::dom::event_target::{EventTargetCell, EventTargetRef};
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::trace::fields_without_cells;
 use crate::dom::weak_node::WeakNode;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// The event targets are Windows. None of these runs script.
+///
+/// Only a ScriptHook can run script, or update style or layout.
 pub struct WindowHooks {
     /// Sets the [[Window]] internal slot value of the WindowProxy of the document's browsing context to the Window.
     pub set_active_window: fn(document: &NodeCell, &EventTargetCell),
@@ -55,7 +57,7 @@ pub struct WindowHooks {
     pub enable_client_message_queue: fn(document: &NodeCell),
 }
 
-type StepsForElement = Box<dyn FnOnce(&mut MainThread<'_>, NodeRef)>;
+type StepsForElement = Box<dyn FnOnce(&mut MayRunScript<'_>, NodeRef)>;
 
 /// What the browser does for an element in an animation frame, unless the element is gone by then.
 pub struct AnimationFrameSteps {
@@ -67,7 +69,7 @@ fields_without_cells!(AnimationFrameSteps);
 
 impl AnimationFrameSteps {
     pub fn run(self, cx: impl OnMainThread) {
-        let mut main_thread = MainThread::of(cx);
+        let mut main_thread = MayRunScript::of(cx);
         if let Some(element) = self.element.get() {
             (self.steps)(&mut main_thread, element);
         }
@@ -78,9 +80,9 @@ impl AnimationFrameSteps {
 pub(crate) fn request_animation_frame(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static,
+    steps: impl FnOnce(&mut MayRunScript<'_>, NodeRef) + 'static,
 ) -> bool {
-    let Some(window) = relevant_window(main_thread, element.into()) else {
+    let Some(window) = element.relevant_window() else {
         return false;
     };
     let steps = AnimationFrameSteps {
@@ -98,21 +100,21 @@ pub(crate) fn hooks(_main_thread: &mut MainThread<'_>) -> &'static WindowHooks {
 /// Whether the relevant global object of `node` has sticky activation.
 /// https://html.spec.whatwg.org/multipage/interaction.html#sticky-activation
 pub(crate) fn has_sticky_activation(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
-    relevant_window(main_thread, node.into())
+    node.relevant_window()
         .is_some_and(|window| (hooks(main_thread).has_sticky_activation)(window.cell()))
 }
 
 /// Whether the relevant global object of `node` has transient activation.
 /// https://html.spec.whatwg.org/multipage/interaction.html#transient-activation
 pub(crate) fn has_transient_activation(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
-    relevant_window(main_thread, node.into())
+    node.relevant_window()
         .is_some_and(|window| (hooks(main_thread).has_transient_activation)(window.cell()))
 }
 
 /// Consumes user activation given the relevant global object of `node`, a Window.
 /// https://html.spec.whatwg.org/multipage/interaction.html#consume-user-activation
 pub(crate) fn consume_user_activation(main_thread: &mut MainThread<'_>, node: NodeRef) {
-    let window = relevant_window_of(main_thread, node);
+    let window = relevant_window_of(node);
     (hooks(main_thread).consume_user_activation)(window.cell());
 }
 
@@ -125,8 +127,8 @@ pub(crate) fn window_inner_height(main_thread: &mut MainThread<'_>, document: No
 
 /// Whether the origin of the relevant settings object of `node`, that of a Window, is same origin with its top-level
 /// origin.
-pub(crate) fn is_same_origin_with_top_level_origin(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
-    let window = relevant_window_of(main_thread, node);
+pub(crate) fn is_same_origin_with_top_level_origin(node: NodeRef) -> bool {
+    let window = relevant_window_of(node);
     let window = WindowCore::of_event_target(&window);
     // NB: The origin of the settings object of a Window is that of its associated Document.
     let document = window
@@ -143,10 +145,11 @@ pub(crate) fn is_same_origin_with_top_level_origin(main_thread: &mut MainThread<
 
 /// The time origin of the relevant settings object of `document`.
 pub(crate) fn time_origin(main_thread: &mut MainThread<'_>, document: NodeRef) -> f64 {
-    let window = relevant_window_of(main_thread, document);
+    let window = relevant_window_of(document);
     (hooks(main_thread).time_origin)(window.cell())
 }
 
-fn relevant_window_of(main_thread: &mut MainThread<'_>, node: NodeRef) -> EventTargetRef {
-    relevant_window(main_thread, node.into()).expect("the relevant global object of the node is a Window")
+fn relevant_window_of(node: NodeRef) -> EventTargetRef {
+    node.relevant_window()
+        .expect("the relevant global object of the node is a Window")
 }

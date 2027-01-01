@@ -30,13 +30,17 @@ use crate::ir::Float64Function;
 use crate::ir::Float64UnaryOp;
 use crate::ir::NodeId;
 use crate::ir::Op;
+use crate::ir::PropertyTest;
 use crate::ir::value;
+use crate::snapshot::ArgumentShapeSnapshot;
 use crate::snapshot::CellId;
 use crate::snapshot::Forwarding;
 use crate::snapshot::HelperOperand;
 use crate::snapshot::HelperResult;
 use crate::snapshot::Intrinsic;
+use crate::snapshot::OwnKeysSnapshot;
 use crate::snapshot::PrimitiveReceiver;
+use crate::snapshot::ShapeSnapshot;
 use crate::snapshot::call_feedback_flags;
 use crate::snapshot::keyed_feedback_bits;
 use crate::snapshot::value_feedback;
@@ -739,7 +743,7 @@ impl<'a> GraphBuilder<'a, '_> {
             return Ok(None);
         };
         let caches = &self.snapshot[self.function.executable.property_caches];
-        let Some(property) = caches.get(call.cache).and_then(|entry| entry.primitive_method) else {
+        let Some(property) = caches.get(call.cache).and_then(|entry| entry.primitive_property) else {
             return Ok(None);
         };
         let Some(feedback) = self.call_feedback(call.call_feedback) else {
@@ -748,7 +752,7 @@ impl<'a> GraphBuilder<'a, '_> {
         if property.receiver != PrimitiveReceiver::String
             || ![Builtin::StringPrototypeCharCodeAt, Builtin::StringPrototypeCodePointAt]
                 .iter()
-                .any(|&builtin| feedback.monomorphic_builtin(builtin) == Some(property.method))
+                .any(|&builtin| feedback.monomorphic_builtin(builtin) == Some(property.result))
         {
             return Ok(None);
         }
@@ -832,7 +836,7 @@ impl<'a> GraphBuilder<'a, '_> {
         // NB: Arrays have a magical length, which is their length. Their elements of these kinds are own data
         //     properties, which a Get reads without running code.
         let kind = ElementsKind::Holey;
-        let object = self.branch_unless_elements_kind(&mut slow_paths, object, kind);
+        let object = self.branch_unless_elements_kind(&mut slow_paths, object, kind.including_shared());
         let address = self.cell_address(object);
         let address = self.branch_to_slow_path(&mut slow_paths, BranchCondition::MagicalLength, &[address], true);
         let length = self.emit(Op::LoadElementsLength, &[address], Some(Repr::Int32));
@@ -1152,54 +1156,6 @@ impl<'a> GraphBuilder<'a, '_> {
         let element = self.emit(Op::PopElement, &[array, new_length], Some(Repr::Tagged));
         let element = self.emit(Op::EmptyToUndefined, &[element], Some(Repr::Tagged));
         self.finish(slow_paths, element, dst).map(Some)
-    }
-
-    /// Builds `object.isPrototypeOf(value)`, a `Call` of
-    /// `Object.prototype.isPrototypeOf`, if the site saw only it, as a walk
-    /// of the prototype chain of `value` (see `Op::HasInPrototypeChain`):
-    /// false where `value` is no object, and whether `object` is in its
-    /// chain otherwise. The walk exits where the `this` value is no object,
-    /// and where an object of the chain does not have the ordinary
-    /// `[[GetPrototypeOf]]`. Returns `None`, having built nothing, if the
-    /// `Call` is no such call.
-    pub(super) fn try_build_is_prototype_of(
-        &mut self,
-        instruction: &Instruction,
-    ) -> Result<Option<Flow>, CompileFailure> {
-        let Instruction::Call {
-            call_feedback,
-            dst,
-            callee,
-            this_value,
-            arguments,
-            ..
-        } = *instruction
-        else {
-            return Ok(None);
-        };
-        let Some((target, Intrinsic::ObjectPrototypeIsPrototypeOf)) = self
-            .call_feedback(call_feedback)
-            .and_then(|feedback| feedback.monomorphic_intrinsic())
-        else {
-            return Ok(None);
-        };
-        let Some(&argument) = arguments.first() else {
-            return Ok(None);
-        };
-        if self.holds_virtual_arguments(this_value)
-            || self.holds_virtual_arguments(argument)
-            || !self.may_speculate(ExitKind::BadCallTarget)
-            || !self.may_speculate(ExitKind::BadType)
-        {
-            return Ok(None);
-        }
-        self.check_callee(callee, target)?;
-        let object = self.read(this_value)?;
-        let value = self.read(argument)?;
-        let result = self.emit_checked(Op::HasInPrototypeChain, &[value, object], Some(Repr::Bool));
-        let boolean = self.emit(Op::BoxBool, &[result], Some(Repr::Tagged));
-        self.write(dst, boolean)?;
-        Ok(Some(Flow::Continue))
     }
 
     /// Builds `Math.min` and `Math.max` of up to `MAX_MIN_MAX_ARGUMENTS`
@@ -1728,53 +1684,105 @@ impl<'a> GraphBuilder<'a, '_> {
         self.finish(slow_paths, result, dst).map(Some)
     }
 
-    /// Builds a `Call` of a builtin that returns its `this` value (see
-    /// `Intrinsic::returns_this_value()`), like `%IteratorPrototype%[@@iterator]`
-    /// or `Number.prototype.valueOf`, if the site saw only it (see
-    /// `build_this_value_call()`). Returns `None`, having built nothing, if
-    /// the `Call` is no such call.
-    pub(super) fn try_build_this_value_call(
+    /// Inline a method that tests a property, walks a prototype chain or returns its receiver. A call
+    /// through Function.prototype.call has the same operands shifted by one, after checking both functions.
+    pub(super) fn try_build_intrinsic_method_call(
         &mut self,
         instruction: &Instruction,
     ) -> Result<Option<Flow>, CompileFailure> {
         let Instruction::Call {
             call_feedback,
+            dst,
             callee,
             this_value,
+            arguments,
             ..
         } = *instruction
         else {
             return Ok(None);
         };
-        let Some(intrinsic) = self
-            .peek_intrinsic_callee(call_feedback)
-            .filter(|intrinsic| intrinsic.returns_this_value())
-        else {
+        let Some(feedback) = self.call_feedback(call_feedback) else {
             return Ok(None);
         };
-        if self.holds_virtual_arguments(this_value) || self.checked_intrinsic_callee(call_feedback, callee)?.is_none() {
+        let Some((target, intrinsic)) = feedback.monomorphic_intrinsic() else {
+            return Ok(None);
+        };
+        let (forwarded_target, intrinsic, receiver, arguments) = if intrinsic == Intrinsic::FunctionPrototypeCall {
+            let Some((&receiver, arguments)) = arguments.split_first() else {
+                return Ok(None);
+            };
+            let Some(forwarded) = self
+                .snapshot
+                .optional(feedback.forwarded)
+                .filter(|forwarded| forwarded.forwarding == Forwarding::Call)
+            else {
+                return Ok(None);
+            };
+            let Some(intrinsic) = forwarded.target_intrinsic else {
+                return Ok(None);
+            };
+            (Some(forwarded.target), intrinsic, receiver, arguments)
+        } else {
+            (None, intrinsic, this_value, arguments)
+        };
+        match intrinsic {
+            Intrinsic::ObjectPrototypeIsPrototypeOf if self.may_speculate(ExitKind::BadType) => {}
+            Intrinsic::ObjectPrototypeHasOwnProperty | Intrinsic::ObjectPrototypePropertyIsEnumerable
+                if !arguments.is_empty() => {}
+            _ if intrinsic.returns_this_value() => {}
+            _ => return Ok(None),
+        }
+        if !self.may_speculate(ExitKind::BadCallTarget)
+            || self.holds_virtual_arguments(this_value)
+            || self.holds_virtual_arguments(receiver)
+            || arguments.iter().any(|operand| self.holds_virtual_arguments(*operand))
+        {
             return Ok(None);
         }
-        self.build_this_value_call(instruction, intrinsic)
+        self.check_callee(callee, target)?;
+        if let Some(target) = forwarded_target {
+            self.check_callee(this_value, target)?;
+        }
+        match intrinsic {
+            Intrinsic::ObjectPrototypeIsPrototypeOf => {
+                let result = if let Some(&argument) = arguments.first() {
+                    let object = self.read(receiver)?;
+                    let value = self.read(argument)?;
+                    let result = self.emit_checked(Op::HasInPrototypeChain, &[value, object], Some(Repr::Bool));
+                    self.emit(Op::BoxBool, &[result], Some(Repr::Tagged))
+                } else {
+                    // With no argument, isPrototypeOf returns false before checking its receiver.
+                    self.constant(value::FALSE)
+                };
+                self.write(dst, result)?;
+                Ok(Some(Flow::Continue))
+            }
+            Intrinsic::ObjectPrototypeHasOwnProperty | Intrinsic::ObjectPrototypePropertyIsEnumerable => {
+                let test = if intrinsic == Intrinsic::ObjectPrototypeHasOwnProperty {
+                    PropertyTest::Own
+                } else {
+                    PropertyTest::Enumerable
+                };
+                self.build_property_test(call_feedback, dst, receiver, arguments[0], test)
+            }
+            _ => {
+                let function = if forwarded_target.is_some() { this_value } else { callee };
+                self.build_this_value_call(dst, function, receiver, intrinsic)
+            }
+        }
     }
 
-    /// Builds a `Call` of `intrinsic`, a builtin that returns its `this` value
-    /// (see `Intrinsic::returns_this_value()`), which the code knows the
-    /// callee is: the `this` value, whatever it is, for
-    /// `Intrinsic::ReturnsThisValue`, and where it is of the kind the builtin
-    /// returns otherwise. The call's slow path calls the builtin for other
-    /// values, which it converts, unwraps or throws for. Returns `None`,
-    /// having built nothing, for virtual arguments objects.
-    pub(super) fn build_this_value_call(
+    /// The callee is known. Return its receiver unconditionally for `ReturnsThisValue`, or where it has the
+    /// kind the builtin returns. The slow path converts, unwraps or throws for other receivers.
+    fn build_this_value_call(
         &mut self,
-        instruction: &Instruction,
+        dst: Operand,
+        callee: Operand,
+        this_value: Operand,
         intrinsic: Intrinsic,
     ) -> Result<Option<Flow>, CompileFailure> {
-        let Instruction::Call { dst, this_value, .. } = *instruction else {
-            return Ok(None);
-        };
-        if self.holds_virtual_arguments(this_value) {
-            return Ok(None);
+        if intrinsic == Intrinsic::ObjectPrototypeValueOf {
+            return self.build_object_conversion(dst, callee, Some(this_value), None);
         }
         let value = self.read(this_value)?;
         if intrinsic == Intrinsic::ReturnsThisValue {
@@ -1783,10 +1791,6 @@ impl<'a> GraphBuilder<'a, '_> {
         }
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         let value = match intrinsic {
-            // NB: Object.prototype.valueOf returns ToObject(this value), which is an object itself.
-            Intrinsic::ObjectPrototypeValueOf => {
-                self.branch_to_slow_path(&mut slow_paths, BranchCondition::Object, &[value], true)
-            }
             Intrinsic::StringPrototypeValueOf => {
                 self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[value], true)
             }
@@ -1918,7 +1922,19 @@ impl<'a> GraphBuilder<'a, '_> {
         intrinsic: Intrinsic,
     ) -> Result<Option<Flow>, CompileFailure> {
         if intrinsic.returns_this_value() {
-            return self.build_this_value_call(instruction, intrinsic);
+            let Instruction::Call {
+                dst,
+                callee,
+                this_value,
+                ..
+            } = *instruction
+            else {
+                return Ok(None);
+            };
+            if self.holds_virtual_arguments(this_value) {
+                return Ok(None);
+            }
+            return self.build_this_value_call(dst, callee, this_value, intrinsic);
         }
         self.build_helper_call(instruction, intrinsic, HelperCallee::Known)
     }
@@ -1948,69 +1964,103 @@ impl<'a> GraphBuilder<'a, '_> {
     /// `expected`, which needs no check where it is that constant.
     pub(super) fn check_callee(&mut self, operand: Operand, expected: CellId) -> Result<(), CompileFailure> {
         let value = self.read(operand)?;
-        let expected_bits = self.boxed_object(expected);
-        if self.graph.constant_value(value) == Some(expected_bits) {
-            return Ok(());
-        }
-        self.embed(expected);
-        self.emit_checked(
-            Op::CheckValue {
-                expected: expected_bits,
-                kind: ExitKind::BadCallTarget,
-            },
-            &[value],
-            None,
-        );
+        self.check_constant(value, self.boxed_object(expected), ExitKind::BadCallTarget);
         Ok(())
     }
 
-    /// Builds `new Object()` of the `Object` constructor, if the site saw
-    /// only it, and that of the realm of the code: since the constructor is
-    /// its own NewTarget, it makes what an empty object literal of the code
-    /// makes, `OrdinaryObjectCreate(%Object.prototype%)`. Returns `None`,
-    /// having built nothing, if the construct is no such construct.
+    fn check_constant(&mut self, value: NodeId, expected: u64, kind: ExitKind) {
+        if self.graph.constant_value(value) != Some(expected) {
+            self.embed_value(expected);
+            self.emit_checked(Op::CheckValue { expected, kind }, &[value], None);
+        }
+    }
+
+    /// Calls and direct constructs of Object are identical. In the same realm,
+    /// a missing or nullish argument makes the object of an empty literal.
+    /// Other values go through ToObject, which leaves objects unchanged.
     pub(super) fn try_build_object_construct(
         &mut self,
         instruction: &Instruction,
     ) -> Result<Option<Flow>, CompileFailure> {
-        let Instruction::CallConstruct {
+        let (Instruction::Call {
             call_feedback,
             dst,
             callee,
-            arguments: &[],
+            arguments,
             ..
-        } = *instruction
+        }
+        | Instruction::CallConstruct {
+            call_feedback,
+            dst,
+            callee,
+            arguments,
+            ..
+        }) = *instruction
         else {
             return Ok(None);
         };
-        if self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::ObjectConstructor) {
-            return Ok(None);
-        }
-        let realm = self.calling_realm();
-        let Some(new_object_shape) = self.function.executable.new_object_shape else {
-            return Ok(None);
-        };
-        if self
-            .call_feedback(call_feedback)
-            .and_then(|feedback| feedback.native_call)
-            .map(|native| native.realm)
-            != Some(realm)
-            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        if self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::ObjectConstructor)
+            || arguments.iter().any(|operand| self.holds_virtual_arguments(*operand))
         {
             return Ok(None);
         }
-        self.embed(new_object_shape.shape);
-        let object = self.emit(
-            Op::AllocateObject {
-                shape: new_object_shape.shape,
-                property_count: new_object_shape.property_count,
-                reserve: new_object_shape.property_count,
-            },
-            &[],
-            Some(Repr::Tagged),
-        );
-        self.write(dst, object)?;
-        Ok(Some(Flow::Continue))
+        let realm = self.calling_realm();
+        let same_realm = self
+            .call_feedback(call_feedback)
+            .and_then(|feedback| feedback.native_call)
+            .is_some_and(|native| native.realm == realm);
+        let shape = self.function.executable.new_object_shape.filter(|_| same_realm);
+        if (arguments.is_empty() && shape.is_none()) || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+
+        self.build_object_conversion(dst, callee, arguments.first().copied(), shape)
+    }
+
+    /// Object.prototype.valueOf and Object both return ToObject of a non-nullish value. Only Object
+    /// makes an empty object for null or undefined, and only inline it for a known shape of its realm.
+    fn build_object_conversion(
+        &mut self,
+        dst: Operand,
+        callee: Operand,
+        argument: Option<Operand>,
+        shape: Option<ShapeSnapshot>,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        // 20.1.1.1 Object ( [ value ] ), https://tc39.es/ecma262/#sec-object-value
+        let make_empty = |builder: &mut Self| {
+            let shape = shape.expect("checked that we know the new object shape");
+            debug_assert_eq!(shape.property_count, 0);
+            builder.allocate_object(shape.shape, 0)
+        };
+        let Some(argument) = argument else {
+            let object = make_empty(self);
+            self.write(dst, object)?;
+            return Ok(Some(Flow::Continue));
+        };
+
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        self.exit_instead_of_slow_path(&mut slow_paths);
+        let value = self.read(argument)?;
+        let (object, other) = self.branch_both_ways(BranchCondition::Object, &[value]);
+        self.block = object;
+        let object = self.refine(BranchCondition::Object, true, &[value]);
+        self.end_hot_path(&mut slow_paths, &[object]);
+        self.block = other;
+        let primitive = if shape.is_some() {
+            let (nullish, primitive) = self.branch_both_ways(BranchCondition::Nullish, &[value]);
+            self.block = nullish;
+            let empty = make_empty(self);
+            self.end_hot_path(&mut slow_paths, &[empty]);
+            self.block = primitive;
+            self.refine(BranchCondition::Nullish, false, &[value])
+        } else {
+            self.branch_to_slow_path(&mut slow_paths, BranchCondition::Nullish, &[value], false)
+        };
+        let function = self.read(callee)?;
+        let object = self.emit(Op::ToObject, &[primitive, function], Some(Repr::Tagged));
+        let result = self.branch_if_empty(&mut slow_paths, object);
+        self.finish(slow_paths, result, dst).map(Some)
     }
 
     /// Builds a call or construct of the `Array` constructor `callee`, which
@@ -2256,12 +2306,11 @@ impl<'a> GraphBuilder<'a, '_> {
             .is_some_and(|native| native.realm == self.calling_realm())
     }
 
-    /// Builds calls of the `String`, `Array`, `Object` and `Boolean`
+    /// Builds calls of the `String`, `Array` and `Boolean`
     /// constructors with at most one argument, if the site saw only that
     /// constructor: `Boolean(x)` is the truthiness of `x`, `String(x)` is a
     /// string `x` itself or the string of another primitive, `Array(n)` an
-    /// array of length `n`, and `Object(x)` an object `x` itself or the
-    /// object of another primitive but undefined and null. The call runs in
+    /// array of length `n`. The call runs in
     /// a cold slow path otherwise. Returns `None`, having built nothing, if
     /// the `Call` is no such call.
     pub(super) fn try_build_builtin_constructor_call(
@@ -2284,15 +2333,12 @@ impl<'a> GraphBuilder<'a, '_> {
         let Some(constructor) = self.peek_intrinsic_callee(*call_feedback).filter(|intrinsic| {
             matches!(
                 intrinsic,
-                Intrinsic::StringConstructor
-                    | Intrinsic::ArrayConstructor
-                    | Intrinsic::ObjectConstructor
-                    | Intrinsic::BooleanConstructor
+                Intrinsic::StringConstructor | Intrinsic::ArrayConstructor | Intrinsic::BooleanConstructor
             )
         }) else {
             return Ok(None);
         };
-        // NB: String, Object and Boolean ignore the arguments after their first, like those an array builtin passes
+        // NB: String and Boolean ignore the arguments after their first, like those an array builtin passes
         //     its callback, but the Array constructor makes an array of several.
         if arguments.len() > 1 && constructor == Intrinsic::ArrayConstructor {
             return Ok(None);
@@ -2319,44 +2365,32 @@ impl<'a> GraphBuilder<'a, '_> {
         };
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         let value = self.read(*argument)?;
-        let result = if constructor == Intrinsic::StringConstructor {
-            // 22.1.1.1 String ( value ), https://tc39.es/ecma262/#sec-string-constructor-string-value
-            let (string, other) = self.branch_both_ways(BranchCondition::String, &[value]);
-            self.block = string;
-            let string = self.refine(BranchCondition::String, true, &[value]);
-            self.end_hot_path(&mut slow_paths, &[string]);
-            // NB: The VM has the strings of small integers.
-            self.block = other;
-            let (int32, other) = self.branch_both_ways(BranchCondition::Int32Value, &[value]);
-            self.block = int32;
-            let integer = self.refine(BranchCondition::Int32Value, true, &[value]);
-            let unboxed = self.emit(Op::UnboxInt32, &[integer], Some(Repr::Int32));
-            let cached = self.emit(Op::IntegerToString, &[unboxed], Some(Repr::Tagged));
-            let empty = self.constant(crate::ir::value::EMPTY);
-            let missing = BranchCondition::TaggedEquals { equal: true };
-            let (miss, hit) = self.branch_both_ways(missing, &[cached, empty]);
-            self.block = hit;
-            let cached = self.refine(missing, false, &[cached, empty]);
-            self.end_hot_path(&mut slow_paths, &[cached]);
-            self.block = miss;
-            let string = self.emit(Op::PrimitiveToString, &[integer], Some(Repr::Tagged));
-            self.end_hot_path(&mut slow_paths, &[string]);
-            self.block = other;
-            let primitive = self.branch_to_slow_path(&mut slow_paths, BranchCondition::Object, &[value], false);
-            let string = self.emit(Op::PrimitiveToString, &[primitive], Some(Repr::Tagged));
-            self.branch_if_empty(&mut slow_paths, string)
-        } else {
-            // 20.1.1.1 Object ( [ value ] ), https://tc39.es/ecma262/#sec-object-value
-            let (object, other) = self.branch_both_ways(BranchCondition::Object, &[value]);
-            self.block = object;
-            let object = self.refine(BranchCondition::Object, true, &[value]);
-            self.end_hot_path(&mut slow_paths, &[object]);
-            self.block = other;
-            let primitive = self.branch_to_slow_path(&mut slow_paths, BranchCondition::Nullish, &[value], false);
-            let function = self.read(*callee)?;
-            let object = self.emit(Op::ToObject, &[primitive, function], Some(Repr::Tagged));
-            self.branch_if_empty(&mut slow_paths, object)
-        };
+        debug_assert_eq!(constructor, Intrinsic::StringConstructor);
+        // 22.1.1.1 String ( value ), https://tc39.es/ecma262/#sec-string-constructor-string-value
+        let (string, other) = self.branch_both_ways(BranchCondition::String, &[value]);
+        self.block = string;
+        let string = self.refine(BranchCondition::String, true, &[value]);
+        self.end_hot_path(&mut slow_paths, &[string]);
+        // NB: The VM has the strings of small integers.
+        self.block = other;
+        let (int32, other) = self.branch_both_ways(BranchCondition::Int32Value, &[value]);
+        self.block = int32;
+        let integer = self.refine(BranchCondition::Int32Value, true, &[value]);
+        let unboxed = self.emit(Op::UnboxInt32, &[integer], Some(Repr::Int32));
+        let cached = self.emit(Op::IntegerToString, &[unboxed], Some(Repr::Tagged));
+        let empty = self.constant(crate::ir::value::EMPTY);
+        let missing = BranchCondition::TaggedEquals { equal: true };
+        let (miss, hit) = self.branch_both_ways(missing, &[cached, empty]);
+        self.block = hit;
+        let cached = self.refine(missing, false, &[cached, empty]);
+        self.end_hot_path(&mut slow_paths, &[cached]);
+        self.block = miss;
+        let string = self.emit(Op::PrimitiveToString, &[integer], Some(Repr::Tagged));
+        self.end_hot_path(&mut slow_paths, &[string]);
+        self.block = other;
+        let primitive = self.branch_to_slow_path(&mut slow_paths, BranchCondition::Object, &[value], false);
+        let string = self.emit(Op::PrimitiveToString, &[primitive], Some(Repr::Tagged));
+        let result = self.branch_if_empty(&mut slow_paths, string);
         self.end_hot_path(&mut slow_paths, &[result]);
         let result = self.join_hot_paths(slow_paths).expect("calls have a value");
         self.write(*dst, result)?;
@@ -2413,12 +2447,6 @@ impl<'a> GraphBuilder<'a, '_> {
             Intrinsic::GetStringIterator | Intrinsic::StringIteratorPrototypeNext
         ) && matches!(callee_check, HelperCallee::Feedback)
             && let Some(flow) = self.try_build_string_step(instruction, intrinsic)?
-        {
-            return Ok(Some(flow));
-        }
-        if intrinsic == Intrinsic::ObjectKeys
-            && matches!(callee_check, HelperCallee::Feedback)
-            && let Some(flow) = self.try_build_keys_length(instruction)?
         {
             return Ok(Some(flow));
         }
@@ -2530,6 +2558,90 @@ impl<'a> GraphBuilder<'a, '_> {
             }
             HelperCallee::Known => {}
         }
+        if matches!(callee_check, HelperCallee::Feedback)
+            && let Some(flow) = self.try_build_own_property_count(instruction, intrinsic)?
+        {
+            return Ok(Some(flow));
+        }
+        if matches!(callee_check, HelperCallee::Feedback)
+            && let [object, ..] = arguments
+            && let Some(keys) = self.own_key_shape(*call_feedback)
+            && (keys.storage.is_some()
+                || (intrinsic == Intrinsic::ObjectValues && self.snapshot[keys.values].len() == keys.count as usize)
+                || self.snapshot[keys.keys].len() == keys.count as usize)
+            && self.can_allocate_array(keys.count as usize)
+        {
+            let argument = self.read(*object)?;
+            let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+            // Keep a native fallback for other shapes. In a loop, exit
+            // on the first miss so a possible call into JS does not
+            // prevent hoisting checks out of the loop.
+            if self.in_loop() {
+                self.exit_with_instead_of_slow_path(&mut slow_paths, ExitKind::BadShape);
+            }
+            let object = self.branch_to_slow_path(&mut slow_paths, BranchCondition::Object, &[argument], true);
+            let address = self.cell_address(object);
+            self.embed(keys.shape);
+            self.branch_to_slow_path(
+                &mut slow_paths,
+                BranchCondition::PlainNamedObject(Some(keys.shape)),
+                &[address],
+                true,
+            );
+            let array = self.allocate_own_property_array(object, keys);
+            return self.finish(slow_paths, array, *dst).map(Some);
+        }
+        if matches!(
+            intrinsic,
+            Intrinsic::ObjectDefineProperty | Intrinsic::ReflectDefineProperty
+        ) && let [target, key, descriptor, ..] = arguments
+            && let Some(target) = self.try_define_literal(*target, *key, *descriptor)?
+        {
+            let result = if intrinsic == Intrinsic::ReflectDefineProperty {
+                self.constant(value::TRUE)
+            } else {
+                target
+            };
+            self.write(*dst, result)?;
+            return Ok(Some(Flow::Continue));
+        }
+        // The helper call checks above ensure we have the builtin of this realm.
+        if intrinsic == Intrinsic::ObjectCreate
+            && let Some(null_shape) = self.function.executable.null_prototype_shape
+            && let [prototype, rest @ ..] = arguments
+        {
+            let prototype = self.read(*prototype)?;
+            let empty = match rest {
+                [] => true,
+                [properties, ..] => {
+                    let properties = self.read(*properties)?;
+                    self.graph.constant_value(properties) == Some(value::UNDEFINED)
+                }
+            };
+            let shape = if !empty {
+                None
+            } else if self.graph.constant_value(prototype) == Some(value::NULL) {
+                Some(null_shape)
+            } else if matches!(callee_check, HelperCallee::Feedback)
+                && self.may_speculate(ExitKind::UnexpectedValue)
+                && let Some(feedback) = self.call_feedback(*call_feedback)
+                && let Some(ArgumentShapeSnapshot::Create {
+                    prototype: expected,
+                    shape,
+                }) = self.snapshot.optional(feedback.argument_shape)
+            {
+                let expected = expected.map_or(value::NULL, |object| self.boxed_object(object));
+                self.check_constant(prototype, expected, ExitKind::UnexpectedValue);
+                Some(shape)
+            } else {
+                None
+            };
+            if let Some(shape) = shape {
+                let object = self.allocate_object(shape, 0);
+                self.write(*dst, object)?;
+                return Ok(Some(Flow::Continue));
+            }
+        }
         if intrinsic == Intrinsic::ObjectAssign
             && let [target, _, ..] = arguments
         {
@@ -2580,7 +2692,31 @@ impl<'a> GraphBuilder<'a, '_> {
             return self.finish(slow_paths, result, *dst).map(Some);
         }
         let result = if intrinsic == Intrinsic::ObjectIs {
-            self.emit(Op::SameValue, &inputs[1..], Some(Repr::Bool))
+            self.same_value(inputs[1], inputs[2], arguments)
+        } else if matches!(
+            intrinsic,
+            Intrinsic::GetPrototypeOf | Intrinsic::ReflectGetPrototypeOf | Intrinsic::ObjectPrototypeProtoGetter
+        ) {
+            let input = inputs[usize::from(intrinsic != Intrinsic::ObjectPrototypeProtoGetter)];
+            let executable = if intrinsic == Intrinsic::ReflectGetPrototypeOf {
+                None
+            } else {
+                // NB: Helpers only run in the calling realm. For a primitive the shape and the data of the
+                //     wrapper do not matter, only its prototype.
+                let snapshot = &self.function.executable;
+                let prototypes = [
+                    snapshot.number_prototype,
+                    snapshot.string_prototype,
+                    snapshot.boolean_prototype,
+                    snapshot.symbol_prototype,
+                    snapshot.bigint_prototype,
+                ];
+                for prototype in prototypes.into_iter().flatten() {
+                    self.embed(prototype);
+                }
+                Some(self.function.index)
+            };
+            self.emit(Op::GetPrototypeOf { executable }, &[input], Some(Repr::Tagged))
         } else {
             self.emit(
                 Op::CallIntrinsic { intrinsic: called },
@@ -2834,15 +2970,81 @@ impl<'a> GraphBuilder<'a, '_> {
         self.finish(slow_paths, value, dst)
     }
 
-    /// Compute Object.keys(obj).length without allocating the array when the length
+    /// The current instruction, or an inlined call that led to it,
+    /// is in a loop.
+    fn in_loop(&self) -> bool {
+        core::iter::once(&self.function)
+            .chain(self.callers.iter())
+            .any(|function| {
+                let cfg = function.cfg;
+                !cfg.loops.is_empty()
+                    && cfg
+                        .block_for_pc(function.pc)
+                        .is_some_and(|block| cfg.loops.iter().any(|body| body.blocks.binary_search(&block).is_ok()))
+            })
+    }
+
+    fn own_key_shape(&self, call_feedback: u16) -> Option<OwnKeysSnapshot> {
+        if !self.may_speculate(ExitKind::BadShape) || !self.may_speculate(ExitKind::NotObject) {
+            return None;
+        }
+        let ArgumentShapeSnapshot::OwnKeys(keys) = self
+            .snapshot
+            .optional(self.call_feedback(call_feedback)?.argument_shape)?
+        else {
+            return None;
+        };
+        Some(keys)
+    }
+
+    fn allocate_own_property_array(&mut self, object: NodeId, keys: OwnKeysSnapshot) -> NodeId {
+        if let Some(storage) = keys.storage {
+            self.embed(storage);
+            return self.allocate_array_storage(keys.count as u32, Some(storage));
+        }
+
+        // Load all values before allocating any pairs. A load can still
+        // exit to run a getter, in which case we redo the whole call.
+        let mut elements = self.node_list();
+        for slot in &self.snapshot[keys.values] {
+            elements.push(self.load_named_holding(object, slot.offset, slot.holds_data));
+        }
+        let has_values = !elements.is_empty();
+        for (index, &key) in self.snapshot[keys.keys].iter().enumerate() {
+            self.embed_value(key);
+            let key = self.constant(key);
+            if has_values {
+                elements[index] = self.allocate_array(&[key, elements[index]]);
+            } else {
+                elements.push(key);
+            }
+        }
+        debug_assert_eq!(elements.len(), keys.count as usize);
+        let array = self.allocate_array(&elements);
+        self.release_node_list(elements);
+        array
+    }
+
+    /// Compute the number of own properties without allocating the result array when the length
     /// is its only use. In a comparison another array length can be read first.
     /// Guard both loads at the call, before writing either destination, so a failed
-    /// check resumes at Object.keys with the original frame.
-    fn try_build_keys_length(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
+    /// check resumes at the call with the original frame.
+    fn try_build_own_property_count(
+        &mut self,
+        instruction: &Instruction,
+        intrinsic: Intrinsic,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let count = match intrinsic {
+            Intrinsic::ObjectKeys => Intrinsic::ObjectKeysLength,
+            Intrinsic::ObjectValues | Intrinsic::ObjectEntries => Intrinsic::ObjectValuesLength,
+            Intrinsic::ObjectGetOwnPropertyNames => Intrinsic::ObjectGetOwnPropertyNamesLength,
+            Intrinsic::ObjectGetOwnPropertySymbols => Intrinsic::ObjectGetOwnPropertySymbolsLength,
+            Intrinsic::ReflectOwnKeys => Intrinsic::ReflectOwnKeysLength,
+            _ => return Ok(None),
+        };
         let Instruction::Call {
             call_feedback,
             dst: keys,
-            callee,
             this_value,
             arguments: [object],
             ..
@@ -2862,49 +3064,74 @@ impl<'a> GraphBuilder<'a, '_> {
         let Instruction::GetLength { base, dst, .. } = first.instruction else {
             return Ok(None);
         };
+        // For comparisons such as Object.keys(a).length == b.length
+        // either length can come first. Only move past the other read
+        // if it is an array length guarded below.
         let (skip, length) = if base == keys {
             (1, dst)
-        } else {
-            let Some(second) = next.get(1) else {
-                return Ok(None);
-            };
-            let Instruction::GetLength {
+        } else if let Some(second) = next.get(1)
+            && let Instruction::GetLength {
                 base: other,
                 dst: length,
                 ..
             } = second.instruction
-            else {
-                return Ok(None);
-            };
-            if other != keys
-                || dst == keys
-                || self.holds_virtual_arguments(base)
-                || self.keyed_feedback_bits(&first.instruction) != Some(keyed_feedback_bits::MAGICAL_LENGTH)
-            {
-                return Ok(None);
-            }
+            && other == keys
+            && dst != keys
+            && !self.holds_virtual_arguments(base)
+            && self.keyed_feedback_bits(&first.instruction) == Some(keyed_feedback_bits::MAGICAL_LENGTH)
+        {
             (2, length)
+        } else {
+            return Ok(None);
         };
+
         if !self.consumed_by_read(keys, index + skip, length)
             || !self.instruction_has_run(&next[skip - 1])
-            || self.holds_virtual_arguments(this_value)
-            || self.holds_virtual_arguments(*object)
             || !self.may_speculate(ExitKind::Overflow)
             || !self.may_speculate(ExitKind::BadType)
-            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
         {
             return Ok(None);
         }
         let receiver = self.read(this_value)?;
         let argument = self.read(*object)?;
-        let count = self.emit(
-            Op::CallIntrinsic {
-                intrinsic: Intrinsic::ObjectKeysLength,
-            },
-            &[receiver, argument],
-            Some(Repr::Int32),
-        );
-        let count = self.emit_checked(Op::CheckNonNegativeInt32, &[count], Some(Repr::Int32));
+        let count = if let Some(keys) = self.own_key_shape(call_feedback) {
+            let object = self.check_object_with_shape(argument, keys.shape);
+            self.check_plain_named_object(object)?;
+            // Accessors can replace non-writable data properties without
+            // a shape change. Check those even for a count.
+            for slot in &self.snapshot[keys.values] {
+                if !slot.holds_data {
+                    self.load_named(object, slot.offset);
+                }
+            }
+            self.int32_constant(keys.count)
+        } else if self.may_speculate(ExitKind::BadShape)
+            && self.may_speculate(ExitKind::NotObject)
+            && self.call_feedback(call_feedback).is_some_and(|feedback| {
+                use call_feedback_flags::{NO_SINGLE_ARGUMENT_SHAPE, NON_DEFAULT_ARGUMENT_PROPERTIES};
+                feedback.flags & (NO_SINGLE_ARGUMENT_SHAPE | NON_DEFAULT_ARGUMENT_PROPERTIES)
+                    == NO_SINGLE_ARGUMENT_SHAPE
+            })
+        {
+            // Different shapes and dictionaries can still all have only
+            // default string properties. Read the current count each time.
+            let object = self.check_object(argument);
+            self.check_plain_named_object(object)?;
+            let address = self.cell_address(object);
+            let count = self.emit_checked(Op::LoadDefaultPropertyCount, &[address], Some(Repr::Int32));
+            if intrinsic == Intrinsic::ObjectGetOwnPropertySymbols {
+                self.int32_constant(0)
+            } else {
+                self.emit_checked(Op::CheckNonNegativeInt32, &[count], Some(Repr::Int32))
+            }
+        } else {
+            let count = self.emit(
+                Op::CallIntrinsic { intrinsic: count },
+                &[receiver, argument],
+                Some(Repr::Int32),
+            );
+            self.emit_checked(Op::CheckNonNegativeInt32, &[count], Some(Repr::Int32))
+        };
         let boxed = self.emit(Op::BoxInt32, &[count], Some(Repr::Tagged));
         if skip == 2 {
             self.build_checked_array_length(dst, base)?;

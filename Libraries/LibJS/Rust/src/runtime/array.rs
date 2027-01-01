@@ -89,7 +89,7 @@ impl Object {
     }
 
     pub fn is_simple_packed_array(&self) -> bool {
-        self.indexed_storage_kind() == IndexedStorageKind::Packed && self.is_simple_dense_array()
+        self.indexed_storage_kind().is_packed() && self.is_simple_dense_array()
     }
 
     pub(crate) fn is_array_proxy_target(&self) -> bool {
@@ -123,12 +123,16 @@ impl Object {
             && !self.is_array_proxy_target()
             && !self.may_interfere_with_indexed_property_access()
             && match self.indexed_storage_kind() {
-                IndexedStorageKind::None | IndexedStorageKind::Packed => true,
+                IndexedStorageKind::None | IndexedStorageKind::Packed | IndexedStorageKind::Shared => true,
                 IndexedStorageKind::Holey => self.default_array_prototype_chain_intact(),
                 IndexedStorageKind::Dictionary => {
                     self.default_array_prototype_chain_intact()
                         && self.indexed_dictionary().all_have_default_attributes()
                 }
+                IndexedStorageKind::Sealed
+                | IndexedStorageKind::Frozen
+                | IndexedStorageKind::HoleySealed
+                | IndexedStorageKind::HoleyFrozen => false,
             }
     }
 
@@ -224,7 +228,7 @@ impl Array {
         realm: Gc<Realm>,
         make_elements: impl FnOnce(&DeferGc<'_>) -> NewElements,
     ) -> Gc<Array> {
-        allocate_object(vm, |defer_gc| {
+        let array = vm.heap().allocate(|defer_gc| {
             let array = match realm.intrinsics().new_array_shape_if_created() {
                 Some(shape) => Self::from_base(Object::new_with_shape(
                     Self::CLASS,
@@ -235,7 +239,14 @@ impl Array {
             };
             array.base.set_elements_before_allocation(make_elements(defer_gc));
             array
-        })
+        });
+        // NB: The new array shape has no named properties. Its inline storage suffices.
+        debug_assert_eq!(array.base.shape().property_count(), 0);
+        array
+            .base
+            .named_properties
+            .set(array.base.inline_named_storage_pointer());
+        array
     }
 
     /// ArrayCreate(0) for an array that gets the named properties of `shape`, a shape of %Array.prototype% objects,
@@ -276,6 +287,13 @@ impl Array {
         })
     }
 
+    /// CreateArrayFromList for the dense two-element arrays returned by the entries builtins.
+    pub(crate) fn create_pair(vm: &Vm, realm: Gc<Realm>, key: Value, value: Value) -> Gc<Array> {
+        Self::create_with_elements(vm, realm, |defer_gc| {
+            NewElements::packed(vm, defer_gc, &[&[key, value]])
+        })
+    }
+
     /// CreateArrayFromList for a list that is kept alive while the array is allocated.
     pub fn create_from_list(vm: &Vm, realm: Gc<Realm>, elements: &MarkedVec<'_, Value>) -> Gc<Array> {
         Self::create_from(vm, realm, &elements.values())
@@ -303,6 +321,11 @@ impl Array {
                 })
             }
         })
+    }
+
+    pub(super) fn make_length_read_only(&self) {
+        self.class_bits
+            .set(self.class_bits.get() | array_flags::LENGTH_NOT_WRITABLE);
     }
 
     pub fn set_is_proxy_target(&self, is_proxy_target: bool) {
@@ -397,8 +420,7 @@ impl Array {
         // a. Set succeeded to ! OrdinaryDefineOwnProperty(A, "length", PropertyDescriptor { [[Writable]]: false }).
         // b. Assert: succeeded is true.
         if !new_writable {
-            self.class_bits
-                .set(self.class_bits.get() | array_flags::LENGTH_NOT_WRITABLE);
+            self.make_length_read_only();
         }
 
         // NOTE: Continuation of step #17
@@ -430,9 +452,9 @@ impl Array {
             };
             return Ok(Some(PropertyDescriptor {
                 value: Some(result.value),
-                writable: Some(true),
+                writable: Some(result.attributes.is_writable()),
                 enumerable: Some(true),
-                configurable: Some(true),
+                configurable: Some(result.attributes.is_configurable()),
                 ..Default::default()
             }));
         }
@@ -514,11 +536,10 @@ impl Array {
             // h. Let succeeded be ! OrdinaryDefineOwnProperty(A, P, Desc).
             let mut succeeded = true;
             let attributes = property_descriptor.attributes();
-            // OPTIMIZATION: Fast path for arrays with non-Dictionary indexed storage, given a value with default
-            //               attributes.
+            // OPTIMIZATION: Both existing and incoming indices have default attributes.
             if let Some(value) = property_descriptor.value
                 && attributes == DEFAULT_ATTRIBUTES
-                && array.indexed_storage_kind() != IndexedStorageKind::Dictionary
+                && array.indexed_storage_kind().has_default_attributes()
             {
                 if !array.extensible() {
                     let existing_descriptor = array.internal_get_own_property(vm, property_key)?;
@@ -571,7 +592,7 @@ pub(crate) enum ArraySearch {
 
 impl ArraySearch {
     #[inline]
-    fn position<T>(self, values: &[T], predicate: impl FnMut(&T) -> bool) -> Option<usize> {
+    pub(super) fn position<T>(self, values: &[T], predicate: impl FnMut(&T) -> bool) -> Option<usize> {
         match self {
             Self::LastIndexOf => values.iter().rposition(predicate),
             _ => values.iter().position(predicate),
@@ -612,7 +633,7 @@ impl ArraySearch {
         Some(result)
     }
 
-    fn result(self, index: Option<usize>) -> Value {
+    pub(super) fn result(self, index: Option<usize>) -> Value {
         if self == Self::Includes {
             Value::from_bool(index.is_some())
         } else {
@@ -668,39 +689,48 @@ impl ArraySearch {
         } else {
             value
         };
-        let (chunks, rest) = elements.as_chunks::<8>();
-        let scalar = || {
-            self.position(rest, |element| *element == value || *element == alternative)
-                .map(|offset| chunks.len() * 8 + offset)
-        };
+        let matches = |element: &Value| *element == value || *element == alternative;
+        let bits = |chunk: &[Value; 8]| u64x8::from_array(chunk.map(Value::to_raw));
+        let first = u64x8::splat(value.to_raw());
+        if value == alternative {
+            self.find_in_chunks(elements, matches, |chunk| bits(chunk).simd_eq(first).to_bitmask())
+        } else {
+            let second = u64x8::splat(alternative.to_raw());
+            self.find_in_chunks(elements, matches, |chunk| {
+                let bits = bits(chunk);
+                (bits.simd_eq(first) | bits.simd_eq(second)).to_bitmask()
+            })
+        }
+    }
+
+    /// The low bit of each match mask corresponds to the first element in the chunk.
+    /// lastIndexOf visits the tail first and takes the highest matching lane.
+    #[inline]
+    pub(super) fn find_in_chunks<T, const N: usize, M: Into<u64>>(
+        self,
+        elements: &[T],
+        matches: impl Fn(&T) -> bool,
+        match_mask: impl Fn(&[T; N]) -> M,
+    ) -> Option<usize> {
+        let (chunks, rest) = elements.as_chunks::<N>();
+        let scalar = || self.position(rest, matches).map(|offset| chunks.len() * N + offset);
         let vectors = || {
-            let first = u64x8::splat(value.to_raw());
-            if value == alternative {
-                self.find_in_chunks(chunks, |bits| bits.simd_eq(first))
+            let mut mask = 0;
+            let index = self.position(chunks, |chunk| {
+                mask = match_mask(chunk).into();
+                mask != 0
+            })?;
+            let lane = if self == Self::LastIndexOf {
+                mask.ilog2()
             } else {
-                let second = u64x8::splat(alternative.to_raw());
-                self.find_in_chunks(chunks, |bits| bits.simd_eq(first) | bits.simd_eq(second))
-            }
+                mask.trailing_zeros()
+            };
+            Some(index * N + lane as usize)
         };
         match self {
             Self::LastIndexOf => scalar().or_else(vectors),
             _ => vectors().or_else(scalar),
         }
-    }
-
-    #[inline]
-    fn find_in_chunks(self, chunks: &[[Value; 8]], compare: impl Fn(u64x8) -> u64x8) -> Option<usize> {
-        let mut matches = 0;
-        let index = self.position(chunks, |chunk| {
-            matches = compare(u64x8::from_array(chunk.map(Value::to_raw))).to_bitmask();
-            matches != 0
-        })?;
-        let lane = if self == Self::LastIndexOf {
-            matches.ilog2()
-        } else {
-            matches.trailing_zeros()
-        };
-        Some(index * 8 + lane as usize)
     }
 }
 

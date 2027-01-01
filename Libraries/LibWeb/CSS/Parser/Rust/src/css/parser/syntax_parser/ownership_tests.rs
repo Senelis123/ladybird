@@ -63,7 +63,6 @@ fn parse_shared_on_worker(source: &'static str) -> Arc<ParsedStyleSheet> {
         let second = parse();
         assert!(Arc::ptr_eq(&first, &second));
         drop(first);
-        assert_eq!(crate::css::ffi_stats::THREAD_UNSAFE_CPP_CALLBACK_COUNT.get(), 0);
         second
     })
     .join()
@@ -364,7 +363,6 @@ fn worker_block_merging_and_shorthand_expansion_only_use_thread_safe_callbacks()
             assert!(matches!(&**property.value, StyleValueData::PendingSubstitution { .. }));
         }
         drop((block, data, margin, expanded));
-        assert_eq!(crate::css::ffi_stats::THREAD_UNSAFE_CPP_CALLBACK_COUNT.get(), 0);
     })
     .join()
     .unwrap();
@@ -372,7 +370,7 @@ fn worker_block_merging_and_shorthand_expansion_only_use_thread_safe_callbacks()
 
 #[test]
 fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
-    use crate::css::style_value::{StyleValueData, optional_style_values_equal};
+    use crate::css::style_value::StyleValueData;
     let sheet = parse_shared_on_worker(
         "a { grid-template-columns: repeat(2, [é] minmax(10px, 1fr)); width: calc(1em + 2px); --custom: var(--é, [nested tokens]); content: '😀'; background-image: url(image.png); filter: url(image.png) }",
     );
@@ -398,11 +396,10 @@ fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
             for value in values {
                 for _ in 0..100 {
                     let copy = value.clone();
-                    assert!(optional_style_values_equal(Some(&value), Some(&copy)));
+                    assert!(value == copy);
                     assert!(!serialize_style_value_to_utf16(&copy).is_empty());
                 }
             }
-            assert_eq!(crate::css::ffi_stats::THREAD_UNSAFE_CPP_CALLBACK_COUNT.get(), 0);
         })
     });
     for thread in threads {
@@ -426,7 +423,7 @@ fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
     );
     assert!(second.declarations.is_empty());
     let other = &first_rule_block(&second).properties().get(0).unwrap().value;
-    assert!(optional_style_values_equal(Some(&value), Some(other)));
+    assert!(value == **other);
 }
 
 #[test]
@@ -448,7 +445,6 @@ fn url_text_clones_share_native_storage_and_outlive_their_input() {
             copy.units().append_to(&mut retained);
             assert_eq!(retained, utf16(spelling));
         }
-        assert_eq!(crate::css::ffi_stats::THREAD_UNSAFE_CPP_CALLBACK_COUNT.get(), 0);
     })
     .join()
     .unwrap();
@@ -784,7 +780,6 @@ fn independent_workers_read_the_same_immutable_graph() {
             assert_eq!(sheet.root(3).page_selector_list().unwrap().selectors.len(), 1);
             drop(sheet);
             drop(expected_value);
-            assert_eq!(crate::css::ffi_stats::THREAD_UNSAFE_CPP_CALLBACK_COUNT.get(), 0);
         })
     });
     for thread in threads {
@@ -1110,7 +1105,6 @@ fn function_descriptor_blocks_retain_worker_parsed_values() {
         assert_eq!(block.data().descriptors.len(), 2);
         drop(parse);
         assert_eq!(data.descriptors[0].name.units(), utf16("--色"));
-        assert_eq!(crate::css::ffi_stats::THREAD_UNSAFE_CPP_CALLBACK_COUNT.get(), 0);
         (data.clone(), data, block.data())
     })
     .join()

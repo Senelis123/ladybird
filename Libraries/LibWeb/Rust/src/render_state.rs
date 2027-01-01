@@ -221,6 +221,7 @@ impl RenderState {
                 may_have_auto_content_visibility: arena.may_have_auto_content_visibility(),
                 may_skip_contents: arena.may_skip_contents(),
                 may_have_position_options: arena.may_have_position_options(),
+                may_have_default_scroll_shift_anchor: arena.has_default_scroll_shift_anchor(),
             },
             selector_attribute_value_text_requirements_version: engine
                 .selector_attribute_value_text_requirements_version(),
@@ -392,6 +393,8 @@ pub(crate) struct ArenaFacts {
     pub(crate) may_skip_contents: bool,
     /// Whether a box was laid out with position options, or has a last successful position option.
     pub(crate) may_have_position_options: bool,
+    /// Whether a box was ever laid out with a default anchor box.
+    pub(crate) may_have_default_scroll_shift_anchor: bool,
 }
 
 // Every write the host makes is moved through its queue and into the render state, so a variant that carries a large
@@ -1477,12 +1480,12 @@ mod tests {
     fn a_write_set_aside_leaves_the_paint_preparation_stale_once_queued_again() {
         let test_host = TestHost::new();
         let host = test_host.host();
-        crate::painting::paint_changes::render_state_set_viewport_scroll_offset(
+        crate::painting::paint_changes::set_viewport_scroll_offset(
             host,
-            crate::layout::used_values::FfiCssPixelPoint {
-                x: crate::css::css_pixels::CssPixels::from_raw(0),
-                y: crate::css::css_pixels::CssPixels::from_raw(640),
-            },
+            crate::css::css_pixels::CssPixelPoint::new(
+                crate::css::css_pixels::CssPixels::from_raw(0),
+                crate::css::css_pixels::CssPixels::from_raw(640),
+            ),
         );
         host.set_writes_aside();
         // The properties prepared meanwhile read the render state as it was before the write.

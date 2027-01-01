@@ -27,7 +27,6 @@
 #include <LibURL/RustIntegration.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/PropertyID.h>
-#include <LibWeb/CSS/SerializationMode.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/CompositorRustFFI.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
@@ -70,6 +69,7 @@
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/SourceSnapshotParams.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
+#include <LibWeb/HTML/TagNames.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/Layout/ForcedReadScope.h>
@@ -81,7 +81,6 @@
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/PaintableTypes.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
-#include <LibWeb/Platform/Timer.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/XHR/FormData.h>
@@ -227,6 +226,9 @@ LocalNavigable::LocalNavigable(
 {
     // NB: Rust reads a LocalNavigable as the LocalNavigablePrefix it starts with.
     static_assert(offsetof(LocalNavigable, m_local_core) == offsetof(DOM::RustFFI::LocalNavigablePrefix, core));
+
+    m_local_core.needs_repaint = true;
+    m_local_core.needs_to_record_display_list = true;
 
     all_local_navigables().set(*this);
 
@@ -618,10 +620,10 @@ void LocalNavigable::activate_history_entry(NonnullRefPtr<SessionHistoryEntry> e
     //         their loading lifecycle before being activated (when they had no navigable).
     //         Re-trigger the post-load steps that were skipped:
     //         - completely_finish_loading: fires the iframe load event on the container
-    //         - schedule_html_parser_end_check: allows the parent's parser end state to progress
+    //         - schedule_parser_end_check: allows the parent's parser end state to progress
     if (new_document->ready_for_post_load_tasks()) {
         if (auto nav_container = container())
-            nav_container->document().schedule_html_parser_end_check();
+            DOM::RustFFI::rust_html_navigable_container_schedule_parser_end_check(nav_container.ptr());
     }
     if (new_document->completely_loaded_deferred())
         new_document->completely_finish_loading();
@@ -631,11 +633,11 @@ void LocalNavigable::activate_history_entry(NonnullRefPtr<SessionHistoryEntry> e
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
 // The steps queued for one navigable of nonchangingNavigablesThatStillNeedUpdates.
-void LocalNavigable::update_nonchanging_navigable_history_step_state(HistoryObjectLengthAndIndex history_object_length_and_index, GC::Ref<GC::Function<void()>> on_complete)
+void LocalNavigable::update_nonchanging_navigable_history_step_state(HistoryObjectLengthAndIndex history_object_length_and_index, Optional<SessionHistoryEntryIdentity> oldest_entry, GC::Ref<GC::Function<void()>> on_complete)
 {
     // AD-HOC: Queue with null document instead of using queue_global_task. A document-associated task can become
     //         unrunnable while the UI process waits for completion, so validate the document when the task runs.
-    queue_a_task(Task::Source::NavigationAndTraversal, nullptr, nullptr, GC::create_function(heap(), GC::captures(GC::Ref { *this }, history_object_length_and_index.script_history_index, history_object_length_and_index.script_history_length, on_complete), [](auto& navigable, auto& script_history_index, auto& script_history_length, auto& on_complete) {
+    queue_a_task(Task::Source::NavigationAndTraversal, nullptr, nullptr, GC::create_function(heap(), GC::captures(GC::Ref { *this }, history_object_length_and_index.script_history_index, history_object_length_and_index.script_history_length, move(oldest_entry), on_complete), [](auto& navigable, auto& script_history_index, auto& script_history_length, auto& oldest_entry, auto& on_complete) {
         // 1. Let document be navigable's active document.
         auto document = navigable->active_document();
         if (navigable->has_been_destroyed() || !document || !document->is_fully_active()) {
@@ -648,6 +650,11 @@ void LocalNavigable::update_nonchanging_navigable_history_step_state(HistoryObje
 
         // 3. Set document's history object's length to scriptHistoryLength.
         document->history()->set_length(script_history_length);
+
+        // AD-HOC: The UI process caps the session history, and drops its oldest entries when a new one goes beyond that.
+        //         See: https://github.com/whatwg/html/issues/8620
+        if (oldest_entry.has_value())
+            document->window()->navigation()->dispose_entries_before(*oldest_entry);
 
         // 4. Increment completedNonchangingJobs.
         on_complete->function()();
@@ -728,114 +735,15 @@ void LocalNavigable::notify_navigation_observers_navigation_complete()
     }
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state
 void LocalNavigable::save_persisted_state_to_active_session_history_entry()
 {
-    auto entry = active_session_history_entry();
-    if (!entry)
-        return;
-
-    // 1. Set the scroll position data of entry to contain the scroll positions for all of entry's document's
-    //    restorable scrollable regions.
-    auto scroll_position_data = entry->scroll_position_data();
-    scroll_position_data.viewport_scroll_position = viewport_scroll_offset();
-    entry->set_scroll_position_data(move(scroll_position_data));
-
-    // FIXME: 2. Optionally, update entry's persisted user state.
+    DOM::RustFFI::rust_html_local_navigable_save_persisted_state(this);
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-persisted-user-state
-// https://wicg.github.io/scroll-to-text-fragment/#restricting-scroll-on-load
-void LocalNavigable::restore_persisted_state_from_session_history_entry(SessionHistoryEntry const& entry, bool suppress_scrolling)
+void LocalNavigable::restore_pending_persisted_state_for_completed_document(DOM::Document& document)
 {
-    m_pending_persisted_state_restoration.clear();
-
-    // 1. If entry's scroll restoration mode is "auto", suppressScrolling is false, and entry's
-    //    document's relevant global object's navigation API's suppress normal scroll restoration
-    //    during ongoing navigation is false, then restore scroll position data given entry.
-    if (entry.scroll_restoration_mode() == ScrollRestorationMode::Auto && !suppress_scrolling) {
-        if (auto window = active_window()) {
-            if (!window->navigation()->suppress_normal_scroll_restoration_during_ongoing_navigation()) {
-                restore_scroll_position_data(entry);
-            }
-        }
-    }
-
-    // FIXME: 2. Optionally, update other aspects of entry's document and its rendering, for instance values of form
-    //        fields, that the user agent had previously recorded in entry's persisted user state.
-}
-
-void LocalNavigable::schedule_persisted_state_restoration_retry(SessionHistoryEntry const& entry)
-{
-    auto document = active_document();
-    auto document_state = entry.document_state();
-    if (!document || !document_state || document->readiness() == DocumentReadyState::Complete)
-        return;
-    if (entry.scroll_restoration_mode() != ScrollRestorationMode::Auto
-        || !entry.scroll_position_data().viewport_scroll_position.has_value()) {
-        return;
-    }
-    m_pending_persisted_state_restoration = PendingPersistedStateRestoration {
-        .document = document,
-        .document_state_id = document_state->cross_process_id(),
-        .navigation_api_key = entry.navigation_api_key(),
-    };
-}
-
-void LocalNavigable::restore_pending_persisted_state_for_completed_document(GC::Ref<DOM::Document> document)
-{
-    if (!m_pending_persisted_state_restoration.has_value()
-        || m_pending_persisted_state_restoration->document != document) {
-        return;
-    }
-
-    auto restoration = m_pending_persisted_state_restoration.release_value();
-    auto entry = active_session_history_entry();
-    if (!entry || entry->navigation_api_key() != restoration.navigation_api_key)
-        return;
-    auto document_state = entry->document_state();
-    if (!document_state || document_state->cross_process_id() != restoration.document_state_id)
-        return;
-    restore_persisted_state_from_session_history_entry(*entry, false);
-}
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data
-void LocalNavigable::restore_scroll_position_data(SessionHistoryEntry const& entry)
-{
-    auto const& scroll_position_data = entry.scroll_position_data();
-    if (!scroll_position_data.viewport_scroll_position.has_value())
-        return;
-    auto document = active_document();
-    if (!document)
-        return;
-
-    // FIXME: If the document has been scrolled by the user, return.
-    auto scroll_offset = *scroll_position_data.viewport_scroll_position;
-    DOM::RustFFI::rust_dom_document_clamp_viewport_scroll_offset(document.ptr(), &scroll_offset);
-    Web::AsyncScrollNodeStableID viewport_stable_node_id { .node_id = document->unique_id(), .kind = Web::AsyncScrollNodeKind::Viewport };
-    store_scroll_offset(viewport_stable_node_id, scroll_offset, CompositorScrollRequest::ProgrammaticJumpEvenIfUnmoved);
-}
-
-void LocalNavigable::clamp_viewport_scroll_offset()
-{
-    auto document = active_document();
-    if (!document)
-        return;
-    auto scroll_offset = m_viewport_scroll_offset;
-    DOM::RustFFI::rust_dom_document_clamp_viewport_scroll_offset(document.ptr(), &scroll_offset);
-    store_scroll_offset({ .node_id = document->unique_id(), .kind = Web::AsyncScrollNodeKind::Viewport }, scroll_offset, CompositorScrollRequest::None);
-}
-
-// NB: This navigable stores the offset of its viewport itself, and tells its scrolls only of a store that moved it.
-bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_node_id, CSSPixelPoint scroll_offset, CompositorScrollRequest compositor_scroll_request)
-{
-    if (stable_node_id.kind != Web::AsyncScrollNodeKind::Viewport)
-        return web_navigable_scrolling_store_scroll_offset(scrolling(), stable_node_id, scroll_offset, compositor_scroll_request);
-    auto document = active_document();
-    bool moved = document && stable_node_id.node_id == document->unique_id() && store_viewport_scroll_offset(*document, scroll_offset);
-    if (moved || compositor_scroll_request == CompositorScrollRequest::ProgrammaticJumpEvenIfUnmoved)
-        web_navigable_scrolling_did_store_viewport_scroll_offset(scrolling(), stable_node_id, compositor_scroll_request, moved);
-    return moved;
+    if (m_scrolling)
+        web_navigable_scrolling_restore_pending_persisted_state(*m_scrolling, document);
 }
 
 GC::ForeignCell& LocalNavigable::scrolling()
@@ -977,8 +885,7 @@ void LocalNavigable::set_root_container_state(ReplicatedContainerState state)
 
     // The container's used color scheme decides whether the canvas is opaque.
     if (used_color_scheme_changed && active_document()) {
-        set_needs_to_record_display_list();
-        active_document()->set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::No);
+        CSS::StyleEngineFFI::rust_css_request_document_repaint(active_document().ptr(), CSS::StyleEngineFFI::DisplayListInvalidation::PaintCommands);
     }
 }
 
@@ -1036,8 +943,8 @@ Optional<UniqueNodeID> LocalNavigable::active_document_id() const
 
 void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
 {
-    if (is_top_level_traversable() && active_document() != document)
-        page().invalidate_compositor_keyboard_scroll_state();
+    if (active_document() != document)
+        DOM::RustFFI::rust_html_invalidate_keyboard_scroll_state(this);
     if (active_document() && active_document() != document) {
         cancel_queued_javascript_url_navigations();
         // The outgoing document's frame in flight reaches the compositor before any of the new one's.
@@ -1791,7 +1698,6 @@ struct FfiNavigationStart {
 
 // Called by Bindings/Rust/src/html/navigable.rs.
 extern "C" {
-void web_html_local_navigable_save_persisted_state(LocalNavigable*);
 void web_html_local_navigable_finalize_a_same_document_navigation(LocalNavigable*, SessionHistoryEntry* target_entry, SessionHistoryEntry* entry_to_replace, HistoryHandlingBehavior, u8 user_involvement, SessionHistoryEntry* previous_entry, SameDocumentNavigationKind);
 void web_html_local_navigable_apply_the_reload_history_step(LocalNavigable*, SessionHistoryEntry* reloading_entry, ReadonlyBytes const* navigation_api_state, u8 user_involvement);
 bool web_html_navigable_is_of_an_svg_page(LocalNavigable*);
@@ -1806,11 +1712,6 @@ bool web_html_navigation_request_is_blocked_by_content_security_policy(Fetch::In
 PendingDocument* web_html_evaluate_a_javascript_url(LocalNavigable*, URL::FFI::RustUrl const*, URL::FFI::FfiOrigin const* new_document_origin, TargetSnapshotParams const* target_snapshot_params, FlatPtr raw_navigation_id);
 bool web_html_pending_document_origin_is(PendingDocument*, URL::FFI::FfiOrigin const*);
 void web_html_finalize_a_javascript_url_navigation(LocalNavigable*, u8 user_involvement, SessionHistoryEntry* history_entry, PendingDocument*, FlatPtr raw_navigation_id, URL::FFI::FfiOrigin const* initiator_origin, SessionHistoryEntry* entry_to_replace);
-}
-
-void web_html_local_navigable_save_persisted_state(LocalNavigable* navigable)
-{
-    navigable->save_persisted_state_to_active_session_history_entry();
 }
 
 void web_html_local_navigable_finalize_a_same_document_navigation(LocalNavigable* navigable, SessionHistoryEntry* target_entry, SessionHistoryEntry* entry_to_replace, HistoryHandlingBehavior history_handling, u8 user_involvement, SessionHistoryEntry* previous_entry, SameDocumentNavigationKind kind)
@@ -2057,7 +1958,7 @@ void LocalNavigable::set_viewport_size_for_next_frame(CSSPixelSize size)
 
     // Tasks between frames can read the geometry of the previous frame, even when the
     // resize arrived after layout finished. Only the next rendering update needs the new size.
-    if (size == m_viewport_size) {
+    if (size == viewport_size()) {
         m_held_viewport_size.clear();
         return;
     }
@@ -2071,19 +1972,19 @@ void LocalNavigable::take_held_viewport_size()
         set_viewport_size(*size);
 }
 
-void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList invalidate_display_list)
+void LocalNavigable::set_viewport_size(CSSPixelSize size, CSS::StyleEngineFFI::DisplayListInvalidation invalidate_display_list)
 {
     // NB: A size set now is newer than any held one.
     m_held_viewport_size.clear();
 
-    if (m_viewport_size == size && invalidate_display_list == InvalidateDisplayList::No)
+    if (viewport_size() == size && invalidate_display_list == CSS::StyleEngineFFI::DisplayListInvalidation::No)
         return;
 
     if (auto document = active_document())
         main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
 
-    auto previous_viewport_size = m_viewport_size;
-    m_viewport_size = size;
+    auto previous_viewport_size = viewport_size();
+    m_local_core.viewport_rect.set_size(size);
     if (previous_viewport_size != size)
         forget_darkness_of_active_document();
 
@@ -2100,7 +2001,7 @@ void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList 
     }
 
     if (auto document = active_document()) {
-        document->set_needs_repaint(Badge<HTML::LocalNavigable> {}, invalidate_display_list);
+        CSS::StyleEngineFFI::rust_css_request_document_repaint(document.ptr(), invalidate_display_list);
 
         DOM::RustFFI::rust_html_images_did_set_viewport_rect(document.ptr());
 
@@ -2125,51 +2026,15 @@ void LocalNavigable::set_viewport_intersection(CSSPixelRect intersection)
 
     // Intersection observations only run when the document renders, so ask for one.
     if (auto document = active_document()) {
-        document->set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::No);
+        CSS::StyleEngineFFI::rust_css_request_document_repaint(document.ptr(), CSS::StyleEngineFFI::DisplayListInvalidation::No);
         HTML::main_thread_event_loop().schedule();
     }
 }
-
-bool LocalNavigable::store_viewport_scroll_offset(DOM::Document& document, CSSPixelPoint scroll_offset)
-{
-    if (m_viewport_scroll_offset == scroll_offset)
-        return false;
-    m_viewport_scroll_offset = scroll_offset;
-    // The viewport's row holds the offset, which is published next to the store it mirrors rather than by each
-    // caller. A document without a layout tree is handed it when it builds one.
-    if (auto* host = document.render_host_if_created())
-        Layout::RustFFI::render_state_set_viewport_scroll_offset(host, scroll_offset);
-
-    // https://w3c.github.io/csswg-drafts/cssom-view-1/#scrolling-events
-    // Whenever a viewport gets scrolled (whether in response to user interaction or by an API), the user agent must
-    // run these steps:
-
-    // 1. Let doc be the viewport’s associated Document.
-
-    // FIXME: 2. If doc is a snap container, run the steps to update scrollsnapchanging targets for doc with doc’s
-    //    eventual snap target in the block axis as newBlockTarget and doc’s eventual snap target in the inline axis
-    //    as newInlineTarget.
-
-    // 3. If (doc, "scroll") is already in doc’s pending scroll events, abort these steps.
-    // 4. Append (doc, "scroll") to doc’s pending scroll events.
-    DOM::RustFFI::rust_dom_append_pending_scroll_event(&document, &document, DOM::RustFFI::PendingScrollEventType::Scroll);
-
-    document.set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::No);
-    DOM::RustFFI::rust_html_images_did_set_viewport_rect(&document);
-    // Schedule the HTML event loop to ensure that a `resize` event gets fired.
-    HTML::main_thread_event_loop().schedule();
-    return true;
-}
-
-struct NavigableScrollingHooks {
-    static Badge<LocalNavigable> badge() { return LocalNavigable::scrolling_hooks_badge(); }
-};
 
 // Laid out as NavigableFacts in Bindings/Rust/src/html/navigable_scrolling/mod.rs.
 struct FfiNavigableFacts {
     bool has_compositor_context;
     double device_pixels_per_css_pixel;
-    CSSPixelRect viewport_rect;
 };
 
 static FfiNavigableFacts scroll_facts(LocalNavigable& navigable)
@@ -2177,7 +2042,6 @@ static FfiNavigableFacts scroll_facts(LocalNavigable& navigable)
     return {
         .has_compositor_context = navigable.has_compositor_context(),
         .device_pixels_per_css_pixel = navigable.page().client().device_pixels_per_css_pixel(),
-        .viewport_rect = navigable.viewport_rect(),
     };
 }
 
@@ -2189,9 +2053,8 @@ void web_navigable_scrolling_run_scrolls_for_rendering_update(GC::ForeignCell&, 
 
 // Called by Bindings/Rust/src/html/navigable_scrolling.
 void web_navigable_scrolling_facts(LocalNavigable&, FfiNavigableFacts*);
-void web_navigable_scrolling_request_frame(LocalNavigable&, DOM::Document* document_needing_repaint, bool wants_frame, bool marks_document_box);
+void web_navigable_scrolling_request_frame(LocalNavigable&);
 GC::ForeignCell* web_navigable_scrolling_of_document(DOM::Document&);
-bool web_navigable_scrolling_store_viewport_scroll_offset(LocalNavigable&, DOM::Document&, CSSPixelPoint);
 void web_navigable_scrolling_update_hover(LocalNavigable&);
 }
 
@@ -2203,38 +2066,20 @@ void LocalNavigable::adopt_pending_async_scroll_offsets(Compositing::AsyncScroll
         web_navigable_scrolling_adopt_async_scroll_updates(scrolling(), compositor_context().connection(), compositor_context().id().value(), freshness);
 }
 
-void LocalNavigable::run_scrolls_for_rendering_update()
-{
-    if (has_compositor_context())
-        web_navigable_scrolling_run_scrolls_for_rendering_update(scrolling(), compositor_context().connection(), compositor_context().id().value());
-    else if (has_scrolling_work(ScrollingWork::RunsScrollsForRenderingUpdate))
-        web_navigable_scrolling_run_scrolls_for_rendering_update(scrolling(), nullptr, 0);
-}
-
 void web_navigable_scrolling_facts(LocalNavigable& navigable, FfiNavigableFacts* facts)
 {
     *facts = scroll_facts(navigable);
 }
 
-void web_navigable_scrolling_request_frame(LocalNavigable& navigable, DOM::Document* document_needing_repaint, bool wants_frame, bool marks_document_box)
+void web_navigable_scrolling_request_frame(LocalNavigable& navigable)
 {
-    if (document_needing_repaint && marks_document_box)
-        DOM::RustFFI::rust_dom_set_needs_repaint(document_needing_repaint);
-    else if (document_needing_repaint)
-        document_needing_repaint->set_needs_repaint(NavigableScrollingHooks::badge(), InvalidateDisplayList::No);
-    if (wants_frame)
-        navigable.page().client().request_frame();
+    navigable.page().client().request_frame();
 }
 
 GC::ForeignCell* web_navigable_scrolling_of_document(DOM::Document& document)
 {
     auto navigable = document.navigable();
     return navigable ? &navigable->scrolling() : nullptr;
-}
-
-bool web_navigable_scrolling_store_viewport_scroll_offset(LocalNavigable& navigable, DOM::Document& document, CSSPixelPoint scroll_offset)
-{
-    return navigable.store_viewport_scroll_offset(document, scroll_offset);
 }
 
 void web_navigable_scrolling_update_hover(LocalNavigable& navigable)
@@ -2263,71 +2108,6 @@ bool LocalNavigable::has_a_rendering_opportunity() const
 void LocalNavigable::inform_the_navigation_api_about_child_navigable_destruction()
 {
     DOM::RustFFI::rust_html_local_navigable_inform_the_navigation_api_about_child_navigable_destruction(this);
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#currently-focused-area-of-a-top-level-traversable
-// NB: This also runs on a navigable this page hosts below a top-level traversable another process hosts, for the part
-//     of the walk from its document down.
-GC::Ptr<DOM::Node> LocalNavigable::currently_focused_area()
-{
-    // 1. If traversable does not have system focus, then return null.
-    if (!page().client().has_focus())
-        return nullptr;
-    return focused_area_regardless_of_system_focus();
-}
-
-// The rest of the currently focused area's steps, which don't depend on system focus.
-GC::Ptr<DOM::Node> LocalNavigable::focused_area_regardless_of_system_focus()
-{
-    // NB: Below a top-level traversable, focus is here only while this is the tab's focused navigable.
-    if (!is_top_level_traversable() && page().focused_navigable().ptr() != this)
-        return nullptr;
-
-    // 2. Let candidate be traversable's active document.
-    auto candidate = active_document();
-    if (!candidate)
-        return nullptr;
-
-    // 3. While candidate's focused area is a navigable container with a non-null content navigable:
-    //    set candidate to the active document of that navigable container's content navigable.
-    while (candidate->focused_area()
-        && is<NavigableContainer>(candidate->focused_area().ptr())
-        && content_navigable(as<NavigableContainer>(*candidate->focused_area()))) {
-        auto& container = as<NavigableContainer>(*candidate->focused_area());
-        auto content_navigable = HTML::content_navigable(container);
-        // NB: The active document of a navigable another process hosts is there. The walk goes on from it as the tab's
-        //     focused navigable shows, and the container is as far as focus is seen here otherwise.
-        if (!is<LocalNavigable>(*content_navigable)) {
-            if (auto focused_area = content_navigable->focused_area_shown_by_focused_navigable_regardless_of_system_focus())
-                return focused_area;
-            return container;
-        }
-        auto& local_content_navigable = as<LocalNavigable>(*content_navigable);
-        if (!local_content_navigable.active_document())
-            break;
-        candidate = local_content_navigable.active_document();
-    }
-
-    // 4. If candidate's focused area is non-null, set candidate to candidate's focused area.
-    if (candidate->focused_area()) {
-        // NOTE: We return right away here instead of assigning to candidate,
-        //       since that would require compromising type safety.
-        return candidate->focused_area();
-    }
-
-    // 5. Return candidate.
-    return candidate;
-}
-
-bool LocalNavigable::is_focused() const
-{
-    if (!page().client().has_focus())
-        return false;
-
-    // The top-level traversable retains the page's system focus while the focus chain descends into a child navigable.
-    if (is_top_level_traversable())
-        return true;
-    return page().focused_navigable().ptr() == this;
 }
 
 Utf16String LocalNavigable::selected_text() const
@@ -2576,7 +2356,7 @@ void LocalNavigable::set_should_show_caret_hit_test_debug_overlay(bool value)
 
     if (auto document = active_document()) {
         if (value)
-            document->set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::PaintCommands);
+            CSS::StyleEngineFFI::rust_css_request_document_repaint(document.ptr(), CSS::StyleEngineFFI::DisplayListInvalidation::PaintCommands);
         else
             document->set_caret_hit_test_debug_rect({});
     }
@@ -2629,7 +2409,7 @@ bool LocalNavigable::commit_frame(PaintConfig paint_config)
         return false;
 
     auto const& compositor_display_list_paint_config = presenter().compositor_display_list_paint_config();
-    auto should_record_display_list = m_needs_to_record_display_list
+    auto should_record_display_list = m_local_core.needs_to_record_display_list
         || !compositor_display_list_paint_config.has_value()
         || !(compositor_display_list_paint_config.value() == paint_config);
     auto sealed = seal_presentation(read, *document, paint_config, should_record_display_list);
@@ -2642,7 +2422,7 @@ bool LocalNavigable::commit_frame(PaintConfig paint_config)
     auto encoded_scroll_requests = sealed.encoded_scroll_requests;
     auto recording = document->commit_display_list_recording(read, paint_config, take_presentation(move(sealed)));
     // What asks for another recording once this one has started asks for the next one.
-    m_needs_to_record_display_list = false;
+    m_local_core.needs_to_record_display_list = false;
     m_recording_in_flight = make<RecordingInFlight>(*document, move(recording), sends_visual_context_tree, move(encoded_scroll_requests));
     main_thread_event_loop().did_commit_frame(*this, CommittedFrameRecords::Yes);
     return true;
@@ -2747,7 +2527,7 @@ Compositor::SealedPresentation LocalNavigable::seal_presentation(Layout::BegunRe
     // A keyboard scroll reads the layout, which one the host knows is stale leaves to the next frame that lays it out.
     Optional<Compositing::KeyboardScrollState> keyboard_scroll_state;
     if (is_top_level_traversable() && !document.layout_is_known_stale())
-        keyboard_scroll_state = page().take_keyboard_scroll_state_for_compositor();
+        keyboard_scroll_state = m_event_handler.take_keyboard_scroll_state(document);
     ByteBuffer encoded_scroll_requests;
     if (has_scrolling_work(ScrollingWork::HasUnsentScrollRequests)) {
         u8 const* bytes = nullptr;
@@ -2819,19 +2599,19 @@ void LocalNavigable::finish_recording_in_flight(RecordingInFlight& in_flight, La
     if (has_been_destroyed() || !has_compositor_context() || active_document().ptr() != document.ptr() || !document->has_committed_viewport_box())
         return;
     // A frame presented without a recording keeps the hit-test items on screen.
-    auto hit_test_items_adoption = Painting::HitTestItemsAdoption::Kept;
+    bool keeps_hit_test_items = true;
     if (landing != Layout::RustFFI::FfiRecordingLanding::PresentedUnrecorded) {
         // What the recording made stands as the compositor's frame. One that landed after the host wrote the document's
         // rows leaves no hit-test items standing, as the boxes it shows may be gone.
-        auto const hit_test_items_stand = landing == Layout::RustFFI::FfiRecordingLanding::LandedBehindRows ? Painting::HitTestItemsStand::No : Painting::HitTestItemsStand::Yes;
+        auto const hit_test_items_stand = landing != Layout::RustFFI::FfiRecordingLanding::LandedBehindRows;
         Layout::RustFFI::render_state_take_recording_trace(document.ptr(), document->render_host(), read);
-        hit_test_items_adoption = document->adopt_published_recording(hit_test_items_stand, *in_flight.recording);
+        keeps_hit_test_items = Layout::RustFFI::document_host_adopt_hit_test_items(document->render_host(), hit_test_items_stand, in_flight.recording->visual_context_tree_structural_epoch);
     }
     // A frame that kept its hit-test items, and sent no visual context tree, placed them as the frame before it did,
     // unless it sent other scroll offsets. The hover waits for a scroll of the user's to stop instead (see
     // schedule_hover_update_after_async_scroll).
     auto const frame_placement = [&] {
-        if (hit_test_items_adoption != Painting::HitTestItemsAdoption::Kept)
+        if (!keeps_hit_test_items)
             return Web::EventHandler::FramePlacement::Changed;
         if (in_flight.sends_visual_context_tree)
             return Web::EventHandler::FramePlacement::Changed;
@@ -2842,10 +2622,9 @@ void LocalNavigable::finish_recording_in_flight(RecordingInFlight& in_flight, La
     event_handler().note_frame_landed(frame_placement);
 }
 
-void LocalNavigable::record_rendering_invalidation()
+void LocalNavigable::set_needs_repaint()
 {
-    if (auto document = active_document())
-        set_rendering_pending(*document, RenderingPendingReason::NeedsRenderingUpdate, 1);
+    DOM::RustFFI::rust_html_local_navigable_set_needs_repaint(this);
 }
 
 void LocalNavigable::paint_next_frame()
@@ -2853,7 +2632,7 @@ void LocalNavigable::paint_next_frame()
     if (has_been_destroyed())
         return;
     if (!has_compositor_context()) {
-        m_needs_repaint = false;
+        m_local_core.needs_repaint = false;
         return;
     }
 
@@ -2865,7 +2644,7 @@ void LocalNavigable::paint_next_frame()
             return;
     }
 
-    m_needs_repaint = false;
+    m_local_core.needs_repaint = false;
     (void)commit_frame(paint_config);
 }
 
@@ -2881,25 +2660,9 @@ Gfx::IntSize LocalNavigable::viewport_size_in_device_pixels() const
 {
     auto scale = page().client().device_pixels_per_css_pixel();
     return {
-        static_cast<int>(round(m_viewport_size.width().to_double() * scale)),
-        static_cast<int>(round(m_viewport_size.height().to_double() * scale)),
+        static_cast<int>(round(viewport_size().width().to_double() * scale)),
+        static_cast<int>(round(viewport_size().height().to_double() * scale)),
     };
-}
-
-// A background document can be captured before its first rendering update. As in the rendering update, laying out
-// the contents of a newly visible box can give another box inside it its first chance to show its contents.
-static void determine_content_visibility_for_screenshot(DOM::Document& document)
-{
-    if (!document.has_boxes_with_auto_content_visibility())
-        return;
-
-    bool lays_out_shown_contents = true;
-    bool needs_another_pass;
-    do {
-        Layout::ForcedReadScope read { document };
-        needs_another_pass = DOM::RustFFI::rust_dom_determine_content_visibility(&document, read, &lays_out_shown_contents, MonotonicTime::now().nanoseconds());
-        document.update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
-    } while (needs_another_pass);
 }
 
 bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_reason, LayOutFirst lay_out_first)
@@ -2920,8 +2683,10 @@ bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_r
     if (auto document = active_document()) {
         if (lay_out_first == LayOutFirst::Yes)
             document->update_layout(layout_reason);
-        if (layout_reason == DOM::UpdateLayoutReason::ProcessScreenshot)
-            determine_content_visibility_for_screenshot(*document);
+        if (layout_reason == DOM::UpdateLayoutReason::ProcessScreenshot) {
+            DOM::RustFFI::rust_dom_determine_content_visibility_for_screenshot(document.ptr());
+            DOM::RustFFI::rust_dom_determine_anchor_visibility_for_screenshot(document.ptr());
+        }
         if (CSS::web_css_font_computer_should_defer_initial_paint(document->font_computer()))
             return false;
     }
@@ -2987,7 +2752,8 @@ void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame)
     //     the screenshot was asked for with, so it's laid out again before it's painted.
     if (auto document = active_document()) {
         document->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
-        determine_content_visibility_for_screenshot(*document);
+        DOM::RustFFI::rust_dom_determine_content_visibility_for_screenshot(document.ptr());
+        DOM::RustFFI::rust_dom_determine_anchor_visibility_for_screenshot(document.ptr());
         // NB: A rendering update during the wait has what is outside the viewport skip its contents again, which a
         //     screenshot of more than the viewport shows.
         auto viewport_rect = frame.coordinate_space == ScreenshotCoordinateSpace::Document
@@ -2996,6 +2762,7 @@ void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame)
         if (!viewport_rect.contains(Gfx::IntRect { frame.origin, frame.size })) {
             DOM::RustFFI::rust_dom_show_contents_of_auto_content_visibility(document.ptr());
             document->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+            DOM::RustFFI::rust_dom_determine_anchor_visibility_for_screenshot(document.ptr());
         }
     }
     page().prepare_canvas_contexts_for_compositing();
@@ -3070,6 +2837,67 @@ bool RustFFI::web_html_local_navigable_is_provisional(HTML::LocalNavigable* navi
 void RustFFI::web_html_document_cross_process_id(Node* document, HTML::CrossProcessId* id)
 {
     *id = as<Document>(*document).id();
+}
+
+}
+
+namespace Web {
+
+Layout::RustFFI::FfiLayoutUpdateHostFacts Layout::RustFFI::web_dom_document_layout_update_host_facts(DOM::Node* node)
+{
+    auto& document = as<DOM::Document>(*node);
+    auto navigable = document.navigable();
+    bool document_is_active = navigable && navigable->active_document().ptr() == &document;
+    auto viewport_rect = document_is_active ? navigable->viewport_rect() : CSSPixelRect {};
+    return {
+        .document_is_active = document_is_active,
+        .should_collect_devtools_layout_data = document.page().client().has_active_devtools_client(),
+        .suppresses_viewport_scrolling = document_is_active && navigable->container_suppresses_viewport_scrolling(),
+        .force_dark_enabled = document_is_active && navigable->force_dark_enabled(),
+        .viewport_inline_size_raw = viewport_rect.width().raw_value(),
+        .viewport_block_size_raw = viewport_rect.height().raw_value(),
+        // NB: The popup of an extension is as big as its content, which its layout measures.
+        .measures_content_inline_size = document_is_active && navigable->is_top_level_traversable() && document.page().is_extension_popup(),
+    };
+}
+
+void DOM::RustFFI::web_html_invalidate_keyboard_scroll_state_of_compositor(HTML::LocalNavigable* navigable, u64 generation)
+{
+    if (navigable->has_compositor_context())
+        navigable->compositor_context().invalidate_keyboard_scroll_state(generation);
+}
+
+void DOM::RustFFI::web_html_schedule_event_loop()
+{
+    HTML::main_thread_event_loop().schedule();
+}
+
+bool DOM::RustFFI::web_html_remote_container_is_embed_or_object(DOM::Node* document)
+{
+    auto navigable = as<DOM::Document>(*document).navigable();
+    if (!navigable->is_local_root())
+        return false;
+    auto const& local_name = navigable->container_state().element.local_name;
+    return local_name == HTML::TagNames::embed || local_name == HTML::TagNames::object;
+}
+
+void DOM::RustFFI::web_html_set_natural_size_for_remote_container(DOM::Node* document, Layout::RustFFI::FfiNaturalSize const* natural_size)
+{
+    CSS::SizeWithAspectRatio size { natural_size->width, natural_size->height, {} };
+    if (natural_size->has_aspect_ratio)
+        size.aspect_ratio = CSSPixelFraction(natural_size->aspect_ratio_numerator, natural_size->aspect_ratio_denominator);
+    as<DOM::Document>(*document).navigable()->set_natural_size_of_active_document_for_remote_container(size);
+}
+
+void DOM::RustFFI::web_html_run_scrolls_for_rendering_update(DOM::Node* document)
+{
+    auto navigable = as<DOM::Document>(*document).navigable();
+    if (!navigable)
+        return;
+    if (navigable->has_compositor_context())
+        HTML::web_navigable_scrolling_run_scrolls_for_rendering_update(navigable->scrolling(), navigable->compositor_context().connection(), navigable->compositor_context().id().value());
+    else if (navigable->has_scrolling_work(HTML::ScrollingWork::RunsScrollsForRenderingUpdate))
+        HTML::web_navigable_scrolling_run_scrolls_for_rendering_update(navigable->scrolling(), nullptr, 0);
 }
 
 }

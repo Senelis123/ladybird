@@ -270,28 +270,6 @@ pub enum FfiRecordingStart {
     Recorded,
 }
 
-/// Why a rendering update's frame (its style update, or its recording) may not fly beside the
-/// event loop: something reads what it computes before the next task.
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum FfiFlightBlocker {
-    /// Nothing blocks the frame, which may fly.
-    None,
-    /// The frame is not a rendering update's: the host records for a screenshot or a hit test, or
-    /// renders inside a nested event loop, and reads the frame right after.
-    NotInRenderingUpdate,
-    /// A view transition of the document captures its rendering in step with the update.
-    ViewTransition,
-    /// Scroll-state container queries read the scroll state the update snapshots after layout.
-    ScrollStateContainer,
-    SizeDependentStartingStyle,
-    /// An element's `content-visibility: auto` is determined after layout, and styles it again.
-    ContentVisibilityAuto,
-    /// A scroll-driven timeline takes its time from the layout of the update it is stale in.
-    ScrollTimeline,
-}
-
 /// How a recording in flight landed.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -322,6 +300,11 @@ pub extern "C" fn document_host_has_boxes_with_auto_content_visibility(host: &Do
         .boxes_with_auto_content_visibility
         .borrow()
         .is_empty()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_last_layout_had_default_anchors(host: &DocumentHost) -> bool {
+    host.last_layout_had_default_anchors()
 }
 
 /// Where the first piece of the inline box `inline_paintable` has its padding edge, if the box is one that is in pieces.
@@ -893,8 +876,7 @@ pub(crate) fn render_state_republish_visual_animations(host: &DocumentHost, read
 
 /// Notes that the SVG paint resources the document's rows enrolled may have changed, and answers whether any row
 /// enrolled one, which only then are synced again. A row a frame in flight enrolls is synced as it enrolls.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_note_svg_paint_resources_changed(host: &DocumentHost) -> bool {
+pub(crate) fn render_state_note_svg_paint_resources_changed(host: &DocumentHost) -> bool {
     let enrolled = host.svg_paint_resources_may_be_enrolled();
     if enrolled {
         queue(host, PaintChange::SvgPaintResourcesChanged);

@@ -13,7 +13,7 @@ use core::marker::PhantomData;
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use ak::Utf16String;
+use ak::{Utf16FlyString, Utf16String};
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
     ErrorKind, ErrorType, Gc, JS_HOST_OBJECT_WRAPPABLE_OFFSET, NodeClassIds, Object, Realm, Throw, ThrowCompletionOr,
@@ -328,12 +328,12 @@ pub(crate) unsafe fn wrap_wrappable(cx: &BrandedCallContext<'_>, wrappable: NonN
     unsafe { wrap_wrappable_in_realm(cx.vm(), cx.realm(), wrappable) }
 }
 
-/// The object that LibWeb returned, a Bindings::GCAllocatedWrappable whose cell starts at `wrappable`, as its wrapper in
+/// The object that LibWeb returned, a Bindings::Wrappable whose cell starts at `wrappable`, as its wrapper in
 /// the wrapper world of the realm of the call context, if it is not null.
 ///
 /// # Safety
 ///
-/// `wrappable` must be null or the start of the cell of a live Bindings::GCAllocatedWrappable that implements the
+/// `wrappable` must be null or the start of the cell of a live Bindings::Wrappable that implements the
 /// interface that the IDL names where the value is used.
 #[inline(always)]
 pub(crate) unsafe fn wrapped_cpp_object(cx: &BrandedCallContext<'_>, wrappable: *mut c_void) -> Option<CppInterface> {
@@ -350,29 +350,10 @@ pub(crate) fn current_global_object_associated_document(cx: &BrandedCallContext<
     realm_window_associated_document(cx.realm()).node()
 }
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub(crate) enum HTMLElementLocalName {
-    Audio = 0,
-    Body = 1,
-    Head = 2,
-    Html = 3,
-    Image = 4,
-    Option = 5,
-    Title = 6,
-}
-
-unsafe extern "C" {
-    /// Creates an element given the document, the local name of the element, and the HTML namespace.
-    fn web_dom_create_an_html_element(document: *mut c_void, element: HTMLElementLocalName) -> *mut c_void;
-}
-
+/// The result of creating an element given `document`, `local_name` and the HTML namespace.
 /// https://dom.spec.whatwg.org/#concept-create-element
-pub(crate) fn create_an_html_element(document: DomNode, local_name: HTMLElementLocalName) -> DomNode {
-    // SAFETY: The document is live.
-    let element = unsafe { web_dom_create_an_html_element(document.as_ptr(), local_name) };
-    // SAFETY: LibWeb returns a live element.
-    unsafe { DomNode::from_ptr(element) }.expect("LibWeb creates an element")
+pub(crate) fn create_an_html_element(document: DomNode, local_name: &Utf16FlyString) -> DomNode {
+    dom_bindings::create_element_in_html_namespace(document.on_main_thread(), document.cell(), local_name).into()
 }
 
 /// Sets an attribute value for the element using the local name and the value, as the attribute's local name, which

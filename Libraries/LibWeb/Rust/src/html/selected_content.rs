@@ -20,10 +20,13 @@ use crate::dom::node_objects::create_document_fragment;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::replace::replace_all_collecting;
 use crate::dom::rooted_nodes::with_rooted_node_list;
+use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::html::option;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::select;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::TreeChange;
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#selectedcontent-disabled
 #[inline(always)]
@@ -53,7 +56,7 @@ fn has_multiple(main_thread: &MainThread<'_>, select: NodeRef) -> bool {
 
 /// The post-connection steps of selectedcontent elements.
 /// https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element:html-element-post-connection-steps
-pub(crate) fn post_connection_steps(main_thread: &mut MainThread<'_>, selectedcontent: NodeRef) {
+pub(crate) fn post_connection_steps(main_thread: &mut MayRunScript<'_>, selectedcontent: NodeRef) {
     // The selectedcontent HTML element post-connection steps, given selectedcontent, are:
 
     // 1. Let nearestSelectAncestor be null.
@@ -91,6 +94,12 @@ pub(crate) fn post_connection_steps(main_thread: &mut MainThread<'_>, selectedco
         ancestor = current.parent();
     }
 
+    // AD-HOC: The standard's later insertion steps return here as well. For a selectedcontent in the selected option, the
+    //         update below would connect a clone of it, which would run the update again, and so never end.
+    if is_disabled(selectedcontent) {
+        return;
+    }
+
     // 5. If nearestSelectAncestor is null or nearestSelectAncestor has the multiple attribute, then return.
     let Some(nearest_select_ancestor) = nearest_select_ancestor else {
         return;
@@ -109,7 +118,7 @@ pub(crate) fn post_connection_steps(main_thread: &mut MainThread<'_>, selectedco
 /// The removing steps of selectedcontent elements.
 /// https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element:html-element-removing-steps
 pub(crate) fn removing_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     removed_node: NodeRef,
     _is_subtree_root: IsSubtreeRoot,
     old_ancestor: NodeRef,
@@ -135,12 +144,12 @@ pub(crate) fn removing_steps(
         _ => option::first_ancestor_of_class(old_ancestor, NodeClassId::HTMLSelectElement),
     };
     if let Some(select) = select {
-        update_a_selects_selectedcontent(main_thread, select);
+        tree.owe(update_a_selects_selectedcontent, select);
     }
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#clear-a-selectedcontent
-fn clear_a_selectedcontent(main_thread: &mut MainThread<'_>, selectedcontent: NodeRef) {
+fn clear_a_selectedcontent(main_thread: &mut MayRunScript<'_>, selectedcontent: NodeRef) {
     // To clear a selectedcontent given a selectedcontent element selectedcontent:
 
     // 1. Replace all with null within selectedcontent.
@@ -183,31 +192,35 @@ fn a_selects_enabled_selectedcontent(main_thread: &MainThread<'_>, select: NodeR
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#clear-a-select%27s-non-primary-selectedcontent-elements
-fn clear_a_selects_non_primary_selectedcontent_elements(main_thread: &mut MainThread<'_>, select: NodeRef) {
+fn clear_a_selects_non_primary_selectedcontent_elements(main_thread: &mut MayRunScript<'_>, select: NodeRef) {
     // To clear a select's non-primary selectedcontent elements, given a select element select:
 
     // 1. Let passedFirstSelectedcontent be false.
-    let mut passed_first_selectedcontent = false;
-
     // 2. For each descendant of select's descendants in tree order that is a selectedcontent element:
-    let mut node = select.first_child();
-    while let Some(descendant) = node {
-        if descendant.class_id() == NodeClassId::HTMLSelectedContentElement {
-            // 1. If passedFirstSelectedcontent is false, then set passedFirstSelectedcontent to true.
-            if !passed_first_selectedcontent {
-                passed_first_selectedcontent = true;
+    //    1. If passedFirstSelectedcontent is false, then set passedFirstSelectedcontent to true.
+    let Some(first) = first_selectedcontent_descendant(select) else {
+        return;
+    };
+    //    2. Otherwise, run clear a selectedcontent given descendant.
+    // NB: Clearing one can run script, which can change the tree.
+    with_rooted_nodes(main_thread, |main_thread, others| {
+        let mut node = first.next_in_subtree(select);
+        while let Some(descendant) = node {
+            if descendant.class_id() == NodeClassId::HTMLSelectedContentElement {
+                others.push(descendant);
             }
-            // 2. Otherwise, run clear a selectedcontent given descendant.
-            else {
-                clear_a_selectedcontent(main_thread, descendant);
+            node = descendant.next_in_subtree(select);
+        }
+        for &selectedcontent in others.as_slice() {
+            if selectedcontent.ancestors().any(|ancestor| ancestor == select) {
+                clear_a_selectedcontent(main_thread, selectedcontent);
             }
         }
-        node = descendant.next_in_subtree(select);
-    }
+    });
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#update-a-select%27s-selectedcontent
-pub(crate) fn update_a_selects_selectedcontent(main_thread: &mut MainThread<'_>, select: NodeRef) {
+pub(crate) fn update_a_selects_selectedcontent(main_thread: &mut MayRunScript<'_>, select: NodeRef) {
     // To update a select's selectedcontent given a select element select:
 
     // 1. Let selectedcontent be the result of get a select's enabled selectedcontent given select.
@@ -236,7 +249,11 @@ pub(crate) fn update_a_selects_selectedcontent(main_thread: &mut MainThread<'_>,
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#clone-an-option-into-a-selectedcontent
-fn clone_an_option_into_a_selectedcontent(main_thread: &mut MainThread<'_>, option: NodeRef, selectedcontent: NodeRef) {
+fn clone_an_option_into_a_selectedcontent(
+    main_thread: &mut MayRunScript<'_>,
+    option: NodeRef,
+    selectedcontent: NodeRef,
+) {
     // To clone an option into a selectedcontent, given an option element option and a selectedcontent element
     // selectedcontent:
 
@@ -280,7 +297,7 @@ fn clone_an_option_into_a_selectedcontent(main_thread: &mut MainThread<'_>, opti
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element:clone-an-option-into-a-selectedcontent
-pub(crate) fn maybe_clone_an_option_into_selectedcontent(main_thread: &mut MainThread<'_>, option: NodeRef) {
+pub(crate) fn maybe_clone_an_option_into_selectedcontent(main_thread: &mut MayRunScript<'_>, option: NodeRef) {
     // To maybe clone an option into selectedcontent, given an option option:
 
     // 1. Let select be option's nearest ancestor select.

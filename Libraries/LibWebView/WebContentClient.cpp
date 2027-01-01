@@ -375,6 +375,10 @@ void WebContentClient::did_host_document(CanonicalDocument const& document)
 {
     VERIFY(IsolationKey::allows_hosting(m_isolation_key, document));
 
+    // NB: What kept ending the connections can have been the page that a tab leaves for this document.
+    if (document.is_top_level())
+        m_compositor_connection_losses.forget();
+
     // The process makes the document's requests through the RequestServer of the document's top-level site.
     m_request_server_site_bindings.bind_sites_of(document);
 
@@ -739,6 +743,21 @@ void WebContentClient::remember_compositor_context(Web::CompositorContextId cont
     m_compositor_contexts.set(context_id, page_id);
 }
 
+void WebContentClient::send_browser_state()
+{
+    auto& application = Application::the();
+    if (auto system_font_family = application.system_font_family(); system_font_family.has_value())
+        async_set_system_font_family(system_font_family.release_value());
+    application.send_system_time_zone_to(*this);
+    async_set_site_compatibility_data(application.site_compatibility_data());
+    // A renderer only learns site permissions when it hosts the site and asks.
+    async_set_permission_snapshot(session().permission_manager->snapshot_for(permission_origins()));
+    if (auto* bidi = WebDriverBiDi::the())
+        bidi->push_session_state_for_client(*this);
+    application.send_content_blockers(*this);
+    async_set_urls_that_extensions_observe(Vector<String> { ExtensionWebRequests::urls_that_extensions_observe(is_private()) });
+}
+
 void WebContentClient::set_initialization_state(Badge<Application>, u64 cross_process_id_namespace, Web::HTML::RendererSeed const& renderer_seed)
 {
     VERIFY(!m_cross_process_id_namespace.has_value());
@@ -1024,6 +1043,13 @@ ErrorOr<void> WebContentClient::recreate_compositor_contexts(Badge<Application>)
     return {};
 }
 
+void WebContentClient::did_lose_compositor_connection(i32 connection_id)
+{
+    // NB: A Compositor that took the place of another one may have connected the process again by now.
+    if (m_compositor_connection_id == connection_id)
+        Application::the().reconnect_after_compositor_connection_loss(*this);
+}
+
 void WebContentClient::replay_compositor_view_state_after_reconnect(Badge<Application>)
 {
     if (!is_open())
@@ -1077,6 +1103,16 @@ void WebContentClient::did_lose_process()
     }
     // A close request the client made before the loss; one its lost pages' release makes now is not one.
     auto requested_close = m_requested_close;
+
+    if (!requested_close) {
+        Vector<NonnullRefPtr<WebContentPage>> pages;
+        for_each_page([&](WebContentPage& page) {
+            pages.append(page);
+            return IterationDecision::Continue;
+        });
+        for (auto const& page : pages)
+            page->traversable().activate_next_document_of_lost_page(*page);
+    }
 
     struct LostPage {
         NonnullRefPtr<WebContentPage> page;
@@ -1691,6 +1727,11 @@ void WebContentClient::register_dedicated_worker(Web::PageId page_id, Web::HTML:
 {
     if (auto* page = this->page(page_id))
         page->register_dedicated_worker(move(request), move(end));
+}
+
+void WebContentClient::did_terminate_dedicated_worker(Web::HTML::WorkerAgentOwnerToken owner_token)
+{
+    WorkerAgentManager::the().owner_did_terminate_dedicated_worker(*this, owner_token);
 }
 
 void WebContentClient::did_cancel_screenshot(Compositing::ScreenshotRequestId request_id)

@@ -27,6 +27,7 @@ use crate::CompileFailure;
 use crate::bytecode::Instruction;
 use crate::bytecode::Operand;
 use crate::bytecode::PUT_KIND_NORMAL;
+use crate::bytecode::SlotKind;
 use crate::code::ExitKind;
 use crate::code::Repr;
 use crate::ir::BinaryOp;
@@ -36,9 +37,10 @@ use crate::ir::Comparison;
 use crate::ir::ElementsKind;
 use crate::ir::NodeId;
 use crate::ir::Op;
+use crate::ir::PropertyTest;
 use crate::ir::TypedArrayElement;
 use crate::ir::value;
-use crate::snapshot::Forwarding;
+use crate::snapshot::ArgumentShapeSnapshot;
 use crate::snapshot::Intrinsic;
 use crate::snapshot::keyed_feedback_bits::DIRECT_INDEXED_GETTER;
 use crate::snapshot::keyed_feedback_bits::HOLEY;
@@ -64,6 +66,25 @@ const UNKNOWN_KEYED_FEEDBACK: u32 =
 struct KeyPaths {
     indexed: Option<(BlockId, NodeId)>,
     named: Option<(BlockId, NodeId)>,
+}
+
+/// A short string has at most seven ASCII bytes, so every canonical
+/// decimal index in one fits in a nonnegative int32.
+fn short_array_index(word: u64) -> Option<i32> {
+    let raw = word as usize;
+    if !ak::has_short_ascii_storage(raw) {
+        return None;
+    }
+    let first = ak::first_byte_of_short_ascii_storage(raw);
+    let length = (raw & ak::SHORT_STRING_LENGTH_MASK) >> ak::SHORT_STRING_LENGTH_SHIFT;
+    if !first.is_ascii_digit() || (first == b'0' && length != 1) {
+        return None;
+    }
+    let start = usize::from(cfg!(target_endian = "little"));
+    core::str::from_utf8(&raw.to_ne_bytes()[start..start + length])
+        .ok()?
+        .parse()
+        .ok()
 }
 
 impl<'a> GraphBuilder<'a, '_> {
@@ -206,7 +227,7 @@ impl<'a> GraphBuilder<'a, '_> {
     /// prototype chain has no indexed properties. Takes the slow path
     /// otherwise.
     fn read_missing_element(&mut self, slow_paths: &mut SlowPaths<'a>, address: NodeId) {
-        self.branch_unless_plain_array_prototype_chain(slow_paths, address);
+        self.branch_if_elements_may_be_inherited(slow_paths, address);
         let undefined = self.constant(value::UNDEFINED);
         self.end_hot_path(slow_paths, &[undefined]);
     }
@@ -290,8 +311,8 @@ impl<'a> GraphBuilder<'a, '_> {
         let indexed = !kinds.is_empty() || strings || host_objects;
         let named = bits & (STRING_KEY | SYMBOL_KEY) != 0;
         // NB: Holes and indices past the end read undefined where the
-        //     prototype chain is the realm's default one, without indexed
-        //     properties, and so do indices past the end of host objects
+        //     prototype is null or the chain is the realm's default one
+        //     without indexed properties, and so do indices past the end of host objects
         //     whose prototype's prototype is the realm's %Object.prototype%.
         //     Sites that saw any are built to read them.
         let reads_missing_elements = bits & OUT_OF_BOUNDS != 0;
@@ -335,7 +356,12 @@ impl<'a> GraphBuilder<'a, '_> {
 
         if let Some((block, index)) = paths.indexed {
             self.block = block;
-            let conditions = ZoneVec::from_iter_in(kinds.iter().copied().map(BranchCondition::ElementsKind), self.work);
+            let conditions = ZoneVec::from_iter_in(
+                kinds
+                    .iter()
+                    .map(|&kind| BranchCondition::ElementsKind(self.load_kind(instruction, kind))),
+                self.work,
+            );
             self.branch_on_cases(
                 &mut slow_paths,
                 object,
@@ -460,6 +486,11 @@ impl<'a> GraphBuilder<'a, '_> {
         };
         let bits = self.keyed_access_bits(instruction);
         let mut kinds = self.elements_kinds_seen(bits);
+        // Keep private storage first. When a store needs to copy the
+        // buffer, the runtime can do the copy and store in one call.
+        if bits & crate::snapshot::keyed_feedback_bits::SHARED_ELEMENTS != 0 {
+            kinds.push(ElementsKind::PackedOrShared);
+        }
         // NB: A new element may run a setter where arrays inherit elements.
         let may_add_elements = self.arrays_inherit_no_elements();
         if !may_add_elements {
@@ -503,6 +534,12 @@ impl<'a> GraphBuilder<'a, '_> {
                     let kind = kinds[case];
                     let stored = builder.stored_element(slow_paths, kind, value);
                     let address = builder.cell_address(object);
+                    if kind == ElementsKind::PackedOrShared {
+                        let (_, index) = builder.element_index_in_bounds(slow_paths, kind, address, index);
+                        builder.emit(Op::CallStoreIndexedElement, &[address, index, stored], None);
+                        builder.end_hot_path(slow_paths, &[]);
+                        return;
+                    }
                     if kind == ElementsKind::Holey {
                         builder.store_holey_element(slow_paths, address, index, stored);
                         return;
@@ -557,7 +594,7 @@ impl<'a> GraphBuilder<'a, '_> {
         self.assume_arrays_inherit_no_elements();
         let array = self.branch_to_slow_path(slow_paths, BranchCondition::HoleFillableArray, &[address], true);
         self.graph.blocks[self.block.index()].is_cold = true;
-        self.emit(Op::CallStoreHoleyElement, &[array, element_index, value], None);
+        self.emit(Op::CallStoreIndexedElement, &[array, element_index, value], None);
         self.end_hot_path(slow_paths, &[]);
 
         self.block = room;
@@ -580,7 +617,7 @@ impl<'a> GraphBuilder<'a, '_> {
         );
         let (before_last, at_last) = self.branch_with_cold_side(in_bounds, &[index, last], true);
         self.block = at_last;
-        self.emit(Op::CallStoreHoleyElement, &[array, index, value], None);
+        self.emit(Op::CallStoreIndexedElement, &[array, index, value], None);
         self.end_hot_path(slow_paths, &[]);
         self.block = before_last;
         let index_before_last = self.refine(in_bounds, true, &[index, last]);
@@ -613,61 +650,45 @@ impl<'a> GraphBuilder<'a, '_> {
         }
     }
 
-    /// Builds `object.hasOwnProperty(key)` and `hasOwnProperty.call(object,
-    /// key)` calls of `Object.prototype.hasOwnProperty` as a probe of
-    /// whether the object has the property as its own. Where the probe
-    /// cannot tell, the code exits, and once it did, takes the call's slow
-    /// path there. Returns `None`, having built nothing, if the `Call` is
-    /// not such a call.
-    pub(super) fn try_build_has_own_property(
+    /// A shape can answer a named own property test. Otherwise probe
+    /// the cache, exiting where the probe cannot tell.
+    pub(super) fn build_property_test(
         &mut self,
-        instruction: &Instruction,
+        call_feedback: u16,
+        dst: Operand,
+        object: Operand,
+        key: Operand,
+        test: PropertyTest,
     ) -> Result<Option<Flow>, CompileFailure> {
-        let Instruction::Call {
-            call_feedback,
-            dst,
-            callee,
-            this_value,
-            arguments,
-            ..
-        } = *instruction
-        else {
-            return Ok(None);
-        };
-        if !self.may_speculate(ExitKind::BadCallTarget)
-            || arguments
-                .iter()
-                .chain([&this_value])
-                .any(|operand| self.holds_virtual_arguments(*operand))
+        if test != PropertyTest::Any
+            && self.may_speculate(ExitKind::BadShape)
+            && self.may_speculate(ExitKind::NotObject)
+            && let Some(feedback) = self.call_feedback(call_feedback)
+            && let Some(ArgumentShapeSnapshot::OwnProperty {
+                shape,
+                key: name,
+                enumerable,
+            }) = self.snapshot.optional(feedback.argument_shape)
         {
-            return Ok(None);
+            let key = self.read(key)?;
+            if self.graph.constant_value(key) == Some(name) {
+                let argument = self.read(object)?;
+                let object = self.check_object_with_shape(argument, shape);
+                let answer = if let Some(enumerable) = enumerable {
+                    test == PropertyTest::Own || enumerable
+                } else {
+                    // A miss must also rule out keys not in the shape.
+                    self.check_plain_named_object(object)?;
+                    false
+                };
+                let result = self.constant(if answer { value::TRUE } else { value::FALSE });
+                self.write(dst, result)?;
+                return Ok(Some(Flow::Continue));
+            }
         }
-        let Some(feedback) = self.call_feedback(call_feedback) else {
-            return Ok(None);
-        };
-        let forwarded = self.snapshot.optional(feedback.forwarded);
-        let (object, key) = match (arguments, feedback.monomorphic_intrinsic()) {
-            ([key], Some((target, Intrinsic::ObjectPrototypeHasOwnProperty))) => {
-                self.check_callee(callee, target)?;
-                (this_value, *key)
-            }
-            // NB: `Function.prototype.call` forwarding to hasOwnProperty.
-            ([object, key], Some((call, Intrinsic::FunctionPrototypeCall)))
-                if forwarded.is_some_and(|forwarded| {
-                    forwarded.forwarding == Forwarding::Call
-                        && forwarded.target_intrinsic == Some(Intrinsic::ObjectPrototypeHasOwnProperty)
-                }) =>
-            {
-                let forwarded = forwarded.expect("checked above");
-                self.check_callee(callee, call)?;
-                self.check_callee(this_value, forwarded.target)?;
-                (*object, *key)
-            }
-            _ => return Ok(None),
-        };
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         self.exit_instead_of_slow_path(&mut slow_paths);
-        let has = self.probe_has_property(true, object, key)?;
+        let has = self.probe_has_property(test, object, key)?;
         let has = self.branch_if_empty(&mut slow_paths, has);
         let result = self.join_slow_paths(slow_paths, Some(has));
         self.write(dst, result.expect("calls have a value"))?;
@@ -710,13 +731,12 @@ impl<'a> GraphBuilder<'a, '_> {
             return Ok(None);
         }
         self.check_callee(callee, target)?;
-        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
-        self.exit_instead_of_slow_path(&mut slow_paths);
-        let has = self.probe_has_property(intrinsic == Intrinsic::ObjectHasOwn, object, key)?;
-        let has = self.branch_if_empty(&mut slow_paths, has);
-        let result = self.join_slow_paths(slow_paths, Some(has));
-        self.write(dst, result.expect("calls have a value"))?;
-        Ok(Some(Flow::Continue))
+        let test = if intrinsic == Intrinsic::ObjectHasOwn {
+            PropertyTest::Own
+        } else {
+            PropertyTest::Any
+        };
+        self.build_property_test(call_feedback, dst, object, key, test)
     }
 
     /// Builds `dst = lhs in rhs` as a probe of whether the object has the
@@ -736,18 +756,37 @@ impl<'a> GraphBuilder<'a, '_> {
             return Ok(Some(Flow::Continue));
         }
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
-        let has = self.probe_has_property(false, rhs, lhs)?;
+        let has = self.probe_has_property(PropertyTest::Any, rhs, lhs)?;
         let has = self.branch_if_empty(&mut slow_paths, has);
         let result = self.join_slow_paths(slow_paths, Some(has));
         self.write(dst, result.expect("In has a value"))?;
         Ok(Some(Flow::Continue))
     }
 
-    /// Whether `object` has the property `key` names (as its own, if
-    /// `own`), or the empty value where `ProbeHasProperty` cannot tell.
-    fn probe_has_property(&mut self, own: bool, object: Operand, key: Operand) -> Result<NodeId, CompileFailure> {
+    /// Whether `object` has the property `key` names under `test`, or
+    /// the empty value where `ProbeHasProperty` cannot tell.
+    fn probe_has_property(
+        &mut self,
+        test: PropertyTest,
+        object: Operand,
+        key: Operand,
+    ) -> Result<NodeId, CompileFailure> {
+        let short_name = match self.function.layout.slot_kind(key) {
+            SlotKind::Constant(index) => self.snapshot[self.function.executable.short_string_constants]
+                .get(index as usize)
+                .copied()
+                .unwrap_or(0),
+            _ => 0,
+        };
         let object = self.read(object)?;
-        let key = self.read(key)?;
-        Ok(self.emit(Op::ProbeHasProperty { own }, &[object, key], Some(Repr::Tagged)))
+        let (key, short_name) = match short_array_index(short_name) {
+            Some(index) => (self.constant(value::int32(index)), 0),
+            None => (self.read(key)?, short_name),
+        };
+        Ok(self.emit(
+            Op::ProbeHasProperty { test, short_name },
+            &[object, key],
+            Some(Repr::Tagged),
+        ))
     }
 }

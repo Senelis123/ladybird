@@ -639,7 +639,7 @@ impl DocumentHost {
     }
 
     /// Takes the frame in flight in, where one flies, waiting for the whole of it, its layout round included.
-    fn take_whole_frame_in(&self, read: impl RenderWait) {
+    pub(crate) fn take_whole_frame_in(&self, read: impl RenderWait) {
         if self.away.borrow().is_some() {
             self.land(read.into_forced_read(), SkipsUnbegunRound::No);
         }
@@ -978,6 +978,12 @@ impl DocumentHost {
         self.facts_where(|moves| !moves.arena_facts).map(|facts| facts.arena)
     }
 
+    /// Whether the last layout had boxes with a default anchor box.
+    pub(crate) fn last_layout_had_default_anchors(&self) -> bool {
+        self.facts_where(|_| true)
+            .is_some_and(|facts| facts.arena.may_have_default_scroll_shift_anchor)
+    }
+
     /// Whether the document's layout is up to date as of every write the host made, unless its layout tree update marks
     /// ask for a build of it, where the host knows: a write only ever leaves layout staler, and only a layout round, or
     /// a frame's, lays it out, so stale layout stays stale until one runs, and fresh layout stays fresh until the host
@@ -1235,6 +1241,21 @@ impl DocumentHost {
             marks.set_aside = as_style_flew.written_since;
         }
         *answer
+    }
+
+    /// Whether a box of the document other than its viewport was ever scrolled.
+    pub(crate) fn may_have_scrolled_boxes(&self) -> bool {
+        self.may_have_scrolled_boxes.get()
+    }
+
+    /// Whether the host wrote anything since its last job or frame that may have style to update.
+    pub(crate) fn wrote_style(&self) -> bool {
+        self.engine_memo().has_unpublished_writes() || self.changes.has_style_writes()
+    }
+
+    /// Whether a write the host queued since its last job or frame may leave the layout of its document out of date.
+    pub(crate) fn queued_writes_may_stale_layout(&self) -> bool {
+        self.changes.moves().arena_facts
     }
 
     /// Whether a job applied writes the host made beside the style update that flew, which has landed and waits for the
@@ -1973,41 +1994,10 @@ pub extern "C" fn document_host_begun_read(host: &DocumentHost) -> &BegunRead {
     &host.begun_read
 }
 
-/// Whether the host waits for the document's frame: it flies beside the host, or a layout round it flew with or the
-/// ticks of a clock lease ran is not paid yet.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_waits_for_frame(host: &DocumentHost) -> bool {
-    host.waits_for_frame.get()
-}
-
 /// Whether the frame of `host`'s document flies, where the host has not taken it in yet, whether or not it landed.
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_frame_flies(host: &DocumentHost) -> bool {
     host.frame_flies()
-}
-
-/// Whether a box of `host`'s document other than its viewport was ever scrolled.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_may_have_scrolled_boxes(host: &DocumentHost) -> bool {
-    host.may_have_scrolled_boxes.get()
-}
-
-/// Whether `host` wrote anything since its last job or frame that may have style to update.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_wrote_style(host: &DocumentHost) -> bool {
-    host.engine_memo().has_unpublished_writes() || host.changes.has_style_writes()
-}
-
-/// Whether a write `host` queued since its last job or frame may leave the layout of its document out of date.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_queued_writes_may_stale_layout(host: &DocumentHost) -> bool {
-    host.changes.moves().arena_facts
-}
-
-/// Has every read that waits for the frame of `host`'s document in flight run the layout round it has not begun.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_keep_unbegun_round(host: &DocumentHost) {
-    host.keep_unbegun_round();
 }
 
 /// Takes the frame of `host`'s document in flight in, where one flies, once the whole of it has run: a read that waits
@@ -2019,33 +2009,6 @@ pub extern "C" fn document_host_take_whole_frame_in(host: &DocumentHost, read: &
         "a begun read reaches only the render state of its own document"
     );
     host.take_whole_frame_in(read);
-}
-
-/// Sets the writes `host` queued aside, for the host to read its document's render state as the frame that flew last
-/// left it, until document_host_queue_writes_set_aside() queues them behind the writes it queued meanwhile.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_set_writes_aside(host: &DocumentHost) {
-    host.set_writes_aside();
-}
-
-/// Queues the writes `host` set aside behind the writes it queued meanwhile. Returns whether any of them stales the
-/// paint and hit testing properties, which a recording made while they were set aside did not see.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_queue_writes_set_aside(host: &DocumentHost) -> bool {
-    host.queue_writes_set_aside()
-}
-
-/// Whether a job applied writes `host` made beside the style update of its document that flew, ahead of its drain.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_applied_writes_beside_flown_style(host: &DocumentHost) -> bool {
-    host.applied_writes_beside_flown_style()
-}
-
-/// Whether the drain of the style update of `host`'s document published, and the publication waits behind one the host
-/// made beside that update.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_holds_publication_of_style_drain(host: &DocumentHost) -> bool {
-    host.holds_publication_of_style_drain()
 }
 
 impl DocumentHost {

@@ -16,7 +16,6 @@
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
-#include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Window.h>
@@ -165,7 +164,7 @@ static bool start_decoding_svg_image(GC::Ref<Page> host_page, URL::URL const& ur
     auto page_client = shared_svg_page_client_for_page(host_page);
     auto& page = page_client->page();
 
-    auto document = DOM::Document::create<DOM::XMLDocument>(page, page_client->window(), url);
+    auto document = DOM::Document::create(DOM::NodeClassId::XMLDocument, page, page_client->window(), url);
     document->set_content_type("image/svg+xml"_utf16_fly_string);
     document->set_origin(URL::Origin::create_opaque());
 
@@ -178,7 +177,7 @@ static bool start_decoding_svg_image(GC::Ref<Page> host_page, URL::URL const& ur
     if (!rust_dom_parse_svg_image(document, data))
         return false;
 
-    auto* svg_root = document->first_child_of_type<SVG::SVGSVGElement>();
+    auto* svg_root = as_if<SVG::SVGSVGElement>(document->document_element());
     if (!svg_root) {
         dbgln("SVGDecodedImageData: Invalid SVG input (no SVGSVGElement found)");
         return false;
@@ -191,12 +190,7 @@ static bool start_decoding_svg_image(GC::Ref<Page> host_page, URL::URL const& ur
         auto pending_decode = captured_decode;
         pending_decode->observer->set_document_completely_loaded(nullptr);
         // NB: Whether the image holds foreign content decides how it is drawn, see web_svg_image_render().
-        bool holds_foreign_content = false;
-        document->template for_each_in_subtree_of_type<SVGForeignObjectElement>([&](auto&) {
-            holds_foreign_content = true;
-            return TraversalDecision::Break;
-        });
-        document->set_decoded_svg_holds_foreign_content(holds_foreign_content);
+        document->set_decoded_svg_holds_foreign_content(DOM::RustFFI::rust_svg_document_holds_foreign_content(document.ptr()));
         GC::Ref svg_image_data = *web_rust_decoded_image_data_create_vector(svg_root);
         page_client->register_svg_image_data(svg_image_data);
         pending_decode->on_decoded(svg_image_data.ptr());
@@ -268,7 +262,6 @@ void web_svg_image_update_style(SVGSVGElement& root);
 Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme, bool color_scheme_changed);
 Compositor::CompositorConnection const* web_svg_image_compositor_connection(SVGSVGElement& root);
 void web_svg_image_continue_animations(SVGSVGElement& root);
-void web_svg_image_tear_down(SVGSVGElement& root);
 void web_svg_decode_image(DOM::Document& document, URL::FFI::RustUrl const& raw_url, ReadonlyBytes bytes, void* context, void (*on_decoded)(void*, HTML::DecodedImageData*), void (*destroy_context)(void*));
 }
 
@@ -369,11 +362,6 @@ void web_svg_image_continue_animations(SVGSVGElement& root)
     auto& document = root.document();
     if (document.has_associated_animations())
         page_client_of(document).request_frame_for(document);
-}
-
-void web_svg_image_tear_down(SVGSVGElement& root)
-{
-    root.document().tear_down_layout_tree_for_svg_image_document();
 }
 }
 

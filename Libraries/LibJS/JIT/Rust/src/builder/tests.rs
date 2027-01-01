@@ -1043,7 +1043,7 @@ pub(crate) mod property_access {
                 kind: cache.kind,
                 megamorphic_for_primitives: false,
                 entries: snapshot.add(&cache.entries),
-                primitive_method: None,
+                primitive_property: None,
                 proxy_get: List::empty(),
             })
             .collect::<Vec<_>>();
@@ -1527,7 +1527,7 @@ pub(crate) mod property_access {
         // unexpected receivers until an exit shows the slow path is needed.
         for kind in [1 << 5, 1 << 6] {
             let text = dump_element_loads(1 | kind | (1 << 8), Vec::new());
-            assert!(text.contains("BranchPlainArrayPrototypeChain"), "{text}");
+            assert!(text.contains("BranchNoInheritedElements"), "{text}");
             assert!(text.contains("Exit SlowPath"), "{text}");
             assert!(!text.contains("CallSlowPath GetByValue"), "{text}");
         }

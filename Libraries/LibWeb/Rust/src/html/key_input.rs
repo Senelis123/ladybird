@@ -30,19 +30,18 @@ use crate::dom::cssom_view::document_element;
 use crate::dom::dispatch;
 use crate::dom::dispatch::{
     DispatchOutcome, PlatformInputEvent, PlatformKeyboardEvent, UserInputEventType, create_beforeinput_event,
-    create_keyboard_event, create_text_input_event, fire_user_input_event, window_of_document,
+    create_keyboard_event, create_text_input_event, fire_user_input_event,
 };
 use crate::dom::document::is_fully_active;
 use crate::dom::editability::{editing_host, is_editable_or_editing_host};
 use crate::dom::element_core::{
     INPUT_TYPE_STATE_NUMBER, INPUT_TYPE_STATE_PASSWORD, INPUT_TYPE_STATE_RADIO_BUTTON, INPUT_TYPE_STATE_RANGE,
 };
-use crate::dom::event_handlers::WindowOfDocument;
 use crate::dom::fullscreen::fullscreen_element;
 use crate::dom::hooks::{self, DIRECTIONALITY_LTR, SelectStep};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
-use crate::dom::node_core::{DOCUMENT_OPEN_HAS_HAD_KEYBOARD_SCROLL_STATE, DOCUMENT_STYLE_EDITING_FOLLOWS_CARET};
+use crate::dom::node_core::DOCUMENT_STYLE_EDITING_FOLLOWS_CARET;
 use crate::dom::node_ref::{NodeRef, NullableNodeRef, RawNullableNodeRef};
 use crate::dom::prefix::{CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY, CONTENT_EDITABLE_STATE_TRUE};
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
@@ -59,7 +58,7 @@ use crate::html::data_list_suggestions;
 use crate::html::date_time_fields::{self, DateTimeFieldKey};
 use crate::html::directionality::directionality;
 use crate::html::focus::{
-    FocusTrigger, RequestedFocusVisibility, ScrollIntoViewOnFocus, SequentialFocusDirection, focused_area,
+    FocusChange, FocusTrigger, RequestedFocusVisibility, ScrollIntoViewOnFocus, SequentialFocusDirection, focused_area,
     keyboard_activation_target, navigate_focus_sequentially, radio_button_group_neighbor, run_focusing_steps,
 };
 use crate::html::input_activation;
@@ -82,6 +81,7 @@ use crate::selection::core::{BoundaryPoint, get_selection};
 use crate::selection::modifier::{
     collapsed_deletion_target, modify, move_editing_host_cursor, select_all_in_editing_host,
 };
+use crate::stage::MayRunScript;
 use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -163,7 +163,8 @@ impl Drop for UserKeyPressOrPaste {
 
 /// Whether script may write to the clipboard, which it may do while the window of `document` has transient activation.
 fn script_may_access_clipboard(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
-    window_of_document(main_thread, document, WindowOfDocument::Any)
+    document
+        .window()
         .is_some_and(|window| (window_hooks::hooks(main_thread).has_transient_activation)(window.cell()))
 }
 
@@ -362,7 +363,7 @@ struct KeyEventDescription {
 
 impl KeyEventDescription {
     /// https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-click-event
-    fn fire_a_click_event(&self, main_thread: &mut MainThread<'_>, target: NodeRef) {
+    fn fire_a_click_event(&self, main_thread: &mut MayRunScript<'_>, target: NodeRef) {
         // Firing a click event at target means firing a synthetic pointer event named click at target.
         dispatch::fire_a_synthetic_pointer_event_at(
             main_thread,
@@ -723,7 +724,7 @@ impl InputEventsTarget {
     /// Makes an edit with `input_type` and `data`, which runs script.
     fn edit(
         self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         edit: InputEventsTargetEdit,
         input_type: InputType,
         data: InputData,
@@ -750,23 +751,23 @@ impl InputEventsTarget {
     }
 
     /// Inserts the text that an input method composes, which runs script.
-    pub(crate) fn insert_composition_text(self, main_thread: &mut MainThread<'_>, text: &ak::Utf16String) {
+    pub(crate) fn insert_composition_text(self, main_thread: &mut MayRunScript<'_>, text: &ak::Utf16String) {
         let input_type = InputType::InsertCompositionText;
         let data = InputData::string(text);
         self.edit(main_thread, InputEventsTargetEdit::Insert, input_type, data, 0);
     }
 
     /// Asks the page for a replacement of the word that the typed code point ended, if it did.
-    pub(crate) fn replace_word_after_typing(self, main_thread: &mut MainThread<'_>, typed_code_point: u32) {
+    pub(crate) fn replace_word_after_typing(self, main_thread: &mut MayRunScript<'_>, typed_code_point: u32) {
         if ends_a_word(typed_code_point)
             && active_input_events_target(main_thread, self.node.document(), None)
                 .is_some_and(|target| target.node == self.node)
         {
-            (page::hooks().replace_word_after_typing)(self.node.cell(), typed_code_point);
+            (page::hooks().replace_word_after_typing.get(main_thread))(self.node.cell(), typed_code_point);
         }
     }
 
-    fn handle_insert(self, main_thread: &mut MainThread<'_>, input_type: InputType, value: &ak::Utf16String) {
+    fn handle_insert(self, main_thread: &mut MayRunScript<'_>, input_type: InputType, value: &ak::Utf16String) {
         match self.kind {
             InputEventsTargetKind::EditingHost => {
                 let services = page::editing_services(self.node);
@@ -778,7 +779,7 @@ impl InputEventsTarget {
         }
     }
 
-    fn handle_insert_from_clipboard(self, main_thread: &mut MainThread<'_>, input_type: InputType, data: InputData) {
+    fn handle_insert_from_clipboard(self, main_thread: &mut MayRunScript<'_>, input_type: InputType, data: InputData) {
         let plain_text = data.to_utf16_string();
         if self.kind == InputEventsTargetKind::TextControl {
             self.handle_insert(main_thread, input_type, &plain_text);
@@ -823,7 +824,7 @@ impl InputEventsTarget {
     }
 
     /// Runs what the Enter key does in the target, and answers whether that handled it.
-    fn handle_return_key(self, main_thread: &mut MainThread<'_>, input_type: InputType, modifiers: u32) -> bool {
+    fn handle_return_key(self, main_thread: &mut MayRunScript<'_>, input_type: InputType, modifiers: u32) -> bool {
         if self.kind == InputEventsTargetKind::TextControl {
             if self.node.class_id() == NodeClassId::HTMLInputElement {
                 input_interaction::handle_return_key(main_thread, self.node, modifiers);
@@ -858,7 +859,7 @@ impl InputEventsTarget {
         run_user_edit(main_thread, self.node, command, &empty, None, services, None, None) == Ok(true)
     }
 
-    fn handle_delete(self, main_thread: &mut MainThread<'_>, input_type: InputType) {
+    fn handle_delete(self, main_thread: &mut MayRunScript<'_>, input_type: InputType) {
         if self.kind == InputEventsTargetKind::TextControl {
             text_control_editing::handle_delete(main_thread, self.node, &input_type.name());
             return;
@@ -911,7 +912,7 @@ impl InputEventsTarget {
         );
     }
 
-    fn deletion_target_range(self, main_thread: &mut MainThread<'_>, input_type: InputType) -> Option<TargetRange> {
+    fn deletion_target_range(self, main_thread: &mut MayRunScript<'_>, input_type: InputType) -> Option<TargetRange> {
         if self.kind == InputEventsTargetKind::EditingHost {
             let (start, end) = self.editing_host_deletion_target_range(main_thread, input_type)?;
             return Some(TargetRange::new(start, end));
@@ -927,7 +928,7 @@ impl InputEventsTarget {
 
     fn editing_host_deletion_target_range(
         self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         input_type: InputType,
     ) -> Option<(BoundaryPoint, BoundaryPoint)> {
         let document = self.node;
@@ -964,7 +965,7 @@ impl InputEventsTarget {
     /// Collapses the target's selection to (`node`, `offset`), with the upstream affinity where `affinity_is_upstream`.
     pub(crate) fn set_selection_anchor(
         self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         node: NodeRef,
         offset: u32,
         affinity_is_upstream: bool,
@@ -990,7 +991,7 @@ impl InputEventsTarget {
     /// Extends the target's selection to (`node`, `offset`), with the upstream affinity where `affinity_is_upstream`.
     pub(crate) fn set_selection_focus(
         self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         node: NodeRef,
         offset: u32,
         affinity_is_upstream: bool,
@@ -1022,7 +1023,7 @@ impl InputEventsTarget {
         }
     }
 
-    pub(crate) fn select_all(self, main_thread: &mut MainThread<'_>) {
+    pub(crate) fn select_all(self, main_thread: &mut MayRunScript<'_>) {
         if self.kind == InputEventsTargetKind::EditingHost {
             if let Some(host) = active_editing_host(main_thread, self.node) {
                 select_all_in_editing_host(main_thread, host);
@@ -1048,7 +1049,7 @@ impl InputEventsTarget {
         text_control_editing::selection_was_changed_by_user(main_thread, self.node);
     }
 
-    fn insert(self, main_thread: &mut MainThread<'_>, input_type: InputType, data: InputData, typed_code_point: u32) {
+    fn insert(self, main_thread: &mut MayRunScript<'_>, input_type: InputType, data: InputData, typed_code_point: u32) {
         self.edit(
             main_thread,
             InputEventsTargetEdit::Insert,
@@ -1058,7 +1059,7 @@ impl InputEventsTarget {
         );
     }
 
-    fn delete(self, main_thread: &mut MainThread<'_>, input_type: InputType) {
+    fn delete(self, main_thread: &mut MayRunScript<'_>, input_type: InputType) {
         self.edit(
             main_thread,
             InputEventsTargetEdit::Delete,
@@ -1070,7 +1071,7 @@ impl InputEventsTarget {
 
     fn character_arrow_step(
         self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         rtl: bool,
         forward: bool,
     ) -> Option<CharacterArrowStep> {
@@ -1099,7 +1100,7 @@ impl InputEventsTarget {
         character_arrow_step(main_thread, caret, rtl, forward)
     }
 
-    fn move_cursor(self, main_thread: &mut MainThread<'_>, movement: InputEventsTargetMovement, collapse: bool) {
+    fn move_cursor(self, main_thread: &mut MayRunScript<'_>, movement: InputEventsTargetMovement, collapse: bool) {
         if self.is_text_control() {
             text_control_editing::move_cursor_for_user(main_thread, self.node, movement, collapse);
         } else {
@@ -1113,7 +1114,7 @@ impl InputEventsTarget {
 }
 
 fn set_editing_host_selection_anchor(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     node: NodeRef,
     offset: u32,
@@ -1128,7 +1129,7 @@ fn set_editing_host_selection_anchor(
 }
 
 fn set_editing_host_selection_focus(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     node: NodeRef,
     offset: u32,
@@ -1212,18 +1213,9 @@ pub extern "C" fn rust_html_active_input_events_target(
         .into()
 }
 
-/// Notes that the page gives the compositor a keyboard scroll state made from `document`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_note_keyboard_scroll_state_taken(document: EntryNode<'_>) {
-    let (_, document) = document.enter();
-    document
-        .document_core()
-        .set_open_flag(DOCUMENT_OPEN_HAS_HAD_KEYBOARD_SCROLL_STATE, true);
-}
-
-/// Places the cursor in `element`, where it is a contenteditable element that received the focus, as `focused` says.
-pub(crate) fn editing_host_focus_changed(main_thread: &mut MainThread<'_>, element: NodeRef, focused: bool) {
-    if !focused {
+/// Places the cursor in `element`, where it is a contenteditable element that received the focus, as `change` says.
+pub(crate) fn editing_host_focus_changed(main_thread: &mut MayRunScript<'_>, element: NodeRef, change: FocusChange) {
+    if change != FocusChange::Received {
         return;
     }
     let Some(prefix) = element.html_element_prefix() else {
@@ -1293,7 +1285,7 @@ pub enum KeyScroll {
     ToTheEnd,
 }
 
-fn focused_area_activates_on_space(focused_area: Option<NodeRef>) -> bool {
+pub(super) fn focused_area_activates_on_space(focused_area: Option<NodeRef>) -> bool {
     focused_area.is_some_and(|focused_area| {
         let class_id = focused_area.class_id();
         class_id.is_a(NodeClassId::HTMLButtonElement)
@@ -1431,14 +1423,14 @@ fn content_navigable_of(main_thread: &mut MainThread<'_>, node: NodeRef) -> Opti
 
 /// The steps of an EventHandler, for one key or command at a time.
 struct KeyInput<'a, 'b> {
-    main_thread: &'a mut MainThread<'b>,
+    main_thread: &'a mut MayRunScript<'b>,
     handler: EventHandlerRef,
     /// What the event handler saw after the last hook that answered it.
     state: KeyInputState,
 }
 
 impl<'a, 'b> KeyInput<'a, 'b> {
-    fn new(main_thread: &'a mut MainThread<'b>, handler: EventHandlerRef) -> Self {
+    fn new(main_thread: &'a mut MayRunScript<'b>, handler: EventHandlerRef) -> Self {
         let state = key_input_state(main_thread, handler);
         Self {
             main_thread,
@@ -1740,13 +1732,14 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         data: InputData,
         deletion_range: Option<TargetRange>,
     ) -> BeforeInputEventDescription {
-        let mut target_range = self.target_range_for_input_event(document, input_type);
-        if let Some(deletion_range) = deletion_range {
-            target_range = TargetRange::none();
-            if !state.focused_area().is_some_and(is_text_entry_control) {
-                target_range = deletion_range;
-            }
-        }
+        // https://w3c.github.io/input-events/#dfn-target-ranges
+        // If the editing host is a contenteditable node, the target ranges MUST represent the content that the event will
+        // modify if it is not canceled. [..] Otherwise, the target ranges MUST be empty.
+        let target_range = if state.focused_area().is_some_and(is_text_entry_control) {
+            TargetRange::none()
+        } else {
+            deletion_range.unwrap_or_else(|| self.target_range_for_input_event(document, input_type))
+        };
 
         let data = if data.has_code_point && is_unicode_control(data.code_point) {
             InputData::none()
@@ -2126,12 +2119,10 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         let Some(target) = clipboard_event_target(self.main_thread, document, self.state.focused_area()) else {
             return true;
         };
-        let event_was_not_canceled = (clipboard_hooks(self.main_thread).fire_copy_or_cut_event)(
-            target.cell(),
-            document.cell(),
-            action,
-            may_access_clipboard,
-        );
+        let event_was_not_canceled =
+            (clipboard_hooks(self.main_thread)
+                .fire_copy_or_cut_event
+                .get(self.main_thread))(target.cell(), document.cell(), action, may_access_clipboard);
         self.refresh_state();
         event_was_not_canceled
     }
@@ -3063,7 +3054,12 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         let Some(scroll) = key_scroll(key, modifiers, focused_area) else {
             return EventResult::Accepted;
         };
-        (pointers_hooks(self.main_thread).scroll_for_key)(self.handler, document.cell(), key, scroll);
+        (pointers_hooks(self.main_thread).scroll_for_key.get(self.main_thread))(
+            self.handler,
+            document.cell(),
+            key,
+            scroll,
+        );
         EventResult::Handled
     }
 
@@ -3135,7 +3131,7 @@ fn key_input_state_of(input: &mut KeyInput<'_, '_>, handler: EventHandlerRef) ->
     key_input_state(input.main_thread, handler)
 }
 
-fn is_middle_button_scrolling(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
+fn is_middle_button_scrolling(main_thread: &mut MayRunScript<'_>, document: NodeRef) -> bool {
     hooks::event_handler_step(main_thread, document, EventHandlerStep::IsMiddleButtonScrolling, 0)
         == EventResult::Handled
 }
@@ -3159,13 +3155,13 @@ pub fn handle_keydown(
     key: &KeyStroke,
     editing_commands: &[TextEditingCommand],
 ) -> EventResult {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     KeyInput::new(&mut main_thread, handler).handle_keydown(key, editing_commands)
 }
 
 /// Fires keyup for a key that the user released in the navigable of `handler`. Runs script.
 pub fn handle_keyup(cx: impl OnMainThread, handler: EventHandlerRef, key: &KeyStroke) -> EventResult {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     let mut key_input = KeyInput::new(&mut main_thread, handler);
     let event = key_input.key_event(KeyEventName::Keyup, key, None);
     key_input.fire_keyboard_event(handler, &event)
@@ -3175,13 +3171,13 @@ pub fn handle_keyup(cx: impl OnMainThread, handler: EventHandlerRef, key: &KeySt
 /// writing suggestions or similar. Runs script.
 /// https://w3c.github.io/input-events/#interface-InputEvent-Attributes
 pub fn insert_replacement_text(cx: impl OnMainThread, document: &NodeCell, text: &ak::Utf16String) -> EventResult {
-    let (mut main_thread, document) = bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document) = bindings::may_run_script_and_node(cx, document);
     replace_selected_text(&mut main_thread, document, text)
 }
 
 /// See [`insert_replacement_text`].
 pub(crate) fn replace_selected_text(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     text: &ak::Utf16String,
 ) -> EventResult {
@@ -3196,7 +3192,7 @@ pub(crate) fn replace_selected_text(
 /// Performs the clipboard action, copy or cut, in the navigable of `document`, as the trigger asks. Answers what the
 /// action returns, or false where `document` is not the active document of a navigable. Runs script.
 pub(crate) fn perform_clipboard_action(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     action: ClipboardAction,
     trigger: ClipboardActionTrigger,
@@ -3214,14 +3210,14 @@ pub(crate) fn perform_clipboard_action(
 /// Copies or cuts what is selected in the navigable of `document`, as the user does. Runs script.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_copy_or_cut_selection(document: EntryNode<'_>, action: ClipboardAction) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     perform_clipboard_action(&mut main_thread, document, action, ClipboardActionTrigger::User);
 }
 
 /// Selects everything in the navigable of `document`, as the user does. Runs script.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_select_all(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     if let Some(handler) = hooks::event_handler_of_document(&mut main_thread, document).non_null() {
         KeyInput::new(&mut main_thread, handler).select_all(document);
     }
@@ -3241,7 +3237,7 @@ pub fn insert_pasted_content(
     text: &ak::Utf16String,
     html: Option<&ak::Utf16String>,
 ) -> EventResult {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     // NB: The strings outlive the call, which keeps their references.
     let data = InputData {
         string: text.raw_identity(),

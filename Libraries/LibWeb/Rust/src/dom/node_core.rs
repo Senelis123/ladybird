@@ -11,7 +11,6 @@ use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField
 use crate::dom::queries::hovered_element_of;
 use crate::html::available_images::AvailableImagesField;
 use ak::SmallGenerationCounter;
-use ak::time::Duration;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
@@ -49,6 +48,7 @@ use super::trace::WrappableMember;
 use super::trace::{ForeignCellMember, InterfaceObjectMember};
 use super::visual_viewport::VisualViewportState;
 use super::weak_cells::WeakCoreListField;
+use super::weak_node::NodeTimerField;
 use crate::animations::document_animations::DocumentAnimationsField;
 use crate::css::style::document_style::DocumentStyleField;
 use crate::css::style::tree::StyleNodeID;
@@ -66,6 +66,7 @@ use crate::html::session_history_entry::SessionHistoryEntryField;
 use crate::html::the_end::EndStateField;
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
+use crate::stage::TreeChange;
 
 super::trace::member_fields!(NodeMember, DocumentMember, ElementMember, ShadowRootMember);
 super::trace::fields_without_cells!(TreeScopeField, StyleNodeField, CppNodeFlags, NodeType);
@@ -226,6 +227,7 @@ impl<T: Copy> OptionalField<T> {
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     fn web_bindings_policy_container_unref(policy_container: NonNull<c_void>);
 }
 
@@ -502,67 +504,12 @@ pub struct PerformanceNavigationTimingMember(WrappableMember);
 #[repr(transparent)]
 pub struct ParserStartMember(WrappableMember);
 
-/// Laid out as C++'s GC::Member<Platform::Timer>.
-#[derive(Trace)]
-#[repr(transparent)]
-pub struct TimerMember(WrappableMember);
-
-unsafe extern "C" {
-    fn web_platform_timer_start(timer: NonNull<c_void>);
-    fn web_platform_timer_stop(timer: NonNull<c_void>);
-    fn web_platform_timer_restart(timer: NonNull<c_void>, nanoseconds: i64);
-    fn web_platform_timer_is_active(timer: NonNull<c_void>) -> bool;
-}
-
-impl TimerMember {
-    pub(crate) const fn null() -> Self {
-        Self(WrappableMember::null())
-    }
-
-    pub(crate) fn is_set(&self) -> bool {
-        self.0.get().is_some()
-    }
-
-    pub(crate) fn is_active(&self) -> bool {
-        // SAFETY: The field keeps the timer alive.
-        self.0
-            .get()
-            .is_some_and(|timer| unsafe { web_platform_timer_is_active(timer) })
-    }
-
-    pub(crate) fn restart(&self, delay: Duration) {
-        if let Some(timer) = self.0.get() {
-            // SAFETY: The field keeps the timer alive.
-            unsafe { web_platform_timer_restart(timer, delay.to_nanoseconds()) };
-        }
-    }
-
-    pub(crate) fn set(&self, timer: NonNull<c_void>) {
-        self.0.set(timer);
-    }
-
-    pub(crate) fn start(&self) {
-        if let Some(timer) = self.0.get() {
-            // SAFETY: The field keeps the timer alive.
-            unsafe { web_platform_timer_start(timer) };
-        }
-    }
-
-    pub(crate) fn stop_and_clear(&self) {
-        if let Some(timer) = self.0.get() {
-            self.0.clear();
-            // SAFETY: The stack keeps the timer alive.
-            unsafe { web_platform_timer_stop(timer) };
-        }
-    }
-}
-
 /// A field that owns the host of a document's render state, or null until something needs the host, laid out as the
 /// pointer C++ sees it as.
 #[repr(transparent)]
 pub struct RenderHostField(Cell<*const DocumentHost>);
 
-// SAFETY: Visits the cells the host keeps: the nodes its style nodes name, and its timer.
+// SAFETY: Visits the cells the host keeps: the nodes its style nodes name.
 unsafe impl Trace for RenderHostField {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // SAFETY: The field owns the host, which lives until the document is destroyed.
@@ -788,10 +735,10 @@ pub const DOCUMENT_EXTRA_HAD_USER_EDITS: u8 = 1 << 1;
 const DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION: u8 = 1 << 2;
 /// Whether a scroll-state() query asked about a container of the document, which Rust keeps.
 pub const DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS: u8 = 1 << 6;
-/// Whether the document was created by the algorithm for the appropriate template contents owner document of a document,
-/// which C++ sets as it creates it. It never changes.
+/// Whether the document was created by the algorithm for the appropriate template contents owner document of a
+/// document. It never changes.
 /// https://html.spec.whatwg.org/multipage/scripting.html#appropriate-template-contents-owner-document
-pub const DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS: u8 = 1 << 3;
+const DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS: u8 = 1 << 3;
 /// Whether the registered properties of the @property rules of the document's sheets need to be collected again.
 pub const DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE: u8 = 1 << 4;
 /// Whether the counter style registries of the document's style scopes need to be settled again.
@@ -1038,9 +985,6 @@ pub struct DocumentCore {
     /// The script element that the document's currentScript returns, which C++ sets as it runs the element's script.
     /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-currentscript
     current_script: ElementMember,
-    /// How many registered observers were appended to the registered observer lists of nodes whose node document is
-    /// the document, wrapping, in what was padding before the live ranges, see mutation_observers.rs.
-    registered_observer_appends: Cell<u32>,
     /// The live ranges whose start node's node document is the document, see range.rs.
     /// https://dom.spec.whatwg.org/#concept-live-range
     #[gc(untraced = "the document holds its live ranges weakly")]
@@ -1127,6 +1071,8 @@ pub struct DocumentCore {
     pub(crate) changed_by_content_blocker: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
     target_element: NodeMember,
+    /// https://html.spec.whatwg.org/multipage/scripting.html#associated-inert-template-document
+    pub(crate) associated_inert_template_document: NodeMember,
     /// The node that the mouse hovers, as the boundary events of the mouse moved to it.
     hovered_node: NodeMember,
     /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
@@ -1168,8 +1114,6 @@ pub struct DocumentCore {
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
     browsing_context: BrowsingContextMember,
     deferred_parser_start: ParserStartMember,
-    parser_start_hold_cap: TimerMember,
-    active_refresh_timer: TimerMember,
     pub(crate) http_status: Cell<u16>,
     /// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
     #[gc(untraced = "the times hold no cells")]
@@ -1189,6 +1133,10 @@ pub struct DocumentCore {
     /// The Picture-in-Picture element of the document, which C++ sets.
     /// https://w3c.github.io/picture-in-picture/#picture-in-picture-element
     picture_in_picture_element: ElementMember,
+    /// The relevant global object of the document, which never changes: its own Window, that of the document whose
+    /// script made it, or the global object of a worker.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-global
+    relevant_global: EventTargetMember,
     /// See document_load_event_delayer.rs.
     number_of_things_delaying_the_load_event: Cell<u32>,
     number_of_pending_style_sheet_requests: Cell<u32>,
@@ -1323,20 +1271,20 @@ pub struct DocumentCore {
     pub(crate) latest_entry: SessionHistoryEntryField,
     #[gc(untraced)]
     pub(super) shared_element_data: SharedElementDataField,
+    #[gc(untraced = "the timer holds the document weakly")]
+    pub(crate) parser_start_hold_cap: NodeTimerField,
+    #[gc(untraced = "the timer holds the document weakly")]
+    pub(crate) active_refresh_timer: NodeTimerField,
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
 pub const COLLECTION_ATTRIBUTE_TYPE_COUNT: usize = 6;
 
-// NB: The style flags and the count of registered observers appended take what was padding, so the core keeps its size.
+// NB: The style flags take what was padding, so the core keeps its size.
 const _: () = assert!(core::mem::offset_of!(DocumentCore, window) == 4);
-const _: () = assert!(
-    core::mem::offset_of!(DocumentCore, registered_observer_appends) == 12
-        && core::mem::offset_of!(DocumentCore, live_ranges) == 16
-);
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 864);
+const _: () = assert!(size_of::<DocumentCore>() == 872);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -1345,7 +1293,7 @@ impl DocumentCore {
     /// NodeIterators or elements with IDs, and whose tree versions rust_dom_start_tree_versions_of_document() starts, as
     /// the constructor of DOM::Document makes it.
     #[inline(always)]
-    pub(super) fn new(heap: *mut GCHeap, url: Url) -> Self {
+    pub(super) fn new(heap: *mut GCHeap, relevant_global: EventTargetMember, url: Url) -> Self {
         Self {
             flags: Cell::new(0),
             extra_flags: Cell::new(
@@ -1356,7 +1304,6 @@ impl DocumentCore {
             editing_flags: Cell::new(0),
             window: WindowMember(EventTargetMember::null()),
             current_script: ElementMember::new(None),
-            registered_observer_appends: Cell::new(0),
             live_ranges: WeakCoreListField::empty(),
             node_iterators: WeakCoreListField::empty(),
             node_tree_version: Cell::new(0),
@@ -1397,6 +1344,7 @@ impl DocumentCore {
             observes_removals: Cell::new(false),
             changed_by_content_blocker: Cell::new(false),
             target_element: NodeMember::null(),
+            associated_inert_template_document: NodeMember::null(),
             hovered_node: NodeMember::null(),
             pragma_set_default_language: OptionalStringField::none(),
             http_content_language: OptionalStringField::none(),
@@ -1418,8 +1366,8 @@ impl DocumentCore {
             favicons: ForeignCellMember::null(),
             browsing_context: BrowsingContextMember::null(),
             deferred_parser_start: ParserStartMember(WrappableMember::null()),
-            parser_start_hold_cap: TimerMember::null(),
-            active_refresh_timer: TimerMember::null(),
+            parser_start_hold_cap: NodeTimerField::default(),
+            active_refresh_timer: NodeTimerField::default(),
             http_status: Cell::new(0),
             load_timing_info: Cell::default(),
             previous_document_unload_timing: Cell::default(),
@@ -1428,6 +1376,7 @@ impl DocumentCore {
             style_scope: StyleScopeField::new(),
             style: DocumentStyleField::null(),
             picture_in_picture_element: ElementMember::new(None),
+            relevant_global,
             number_of_things_delaying_the_load_event: Cell::new(0),
             number_of_pending_style_sheet_requests: Cell::new(0),
             render_blocking_elements: NodeListField::new(),
@@ -1618,14 +1567,6 @@ impl DocumentCore {
         &self.parser_start_hold
     }
 
-    pub(crate) fn parser_start_hold_cap(&self) -> &TimerMember {
-        &self.parser_start_hold_cap
-    }
-
-    pub(crate) fn active_refresh_timer(&self) -> &TimerMember {
-        &self.active_refresh_timer
-    }
-
     /// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
     pub(crate) fn set_is_ready_for_post_load_tasks(&self, value: bool) {
         self.ready_for_post_load_tasks.set(value);
@@ -1676,6 +1617,10 @@ impl DocumentCore {
         self.has_been_rendered.get()
     }
 
+    pub(crate) fn set_has_been_rendered(&self) {
+        self.has_been_rendered.set(true);
+    }
+
     pub(crate) fn needs_to_call_page_did_load(&self) -> &Cell<bool> {
         &self.needs_to_call_page_did_load
     }
@@ -1717,6 +1662,10 @@ impl DocumentCore {
     pub(crate) fn set_needs_media_query_evaluation(&self) {
         self.set_needs_media_query_list_evaluation();
         self.set_needs_media_rule_evaluation(true);
+    }
+
+    pub(crate) fn needs_media_query_list_evaluation(&self) -> bool {
+        self.needs_media_query_list_evaluation.get()
     }
 
     pub(crate) fn take_needs_media_query_list_evaluation(&self) -> bool {
@@ -2166,21 +2115,6 @@ impl DocumentCore {
         self.set_editing_flag(DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES, has_command_overrides);
     }
 
-    /// How many registered observers were appended to the registered observer lists of nodes whose node document is
-    /// the document, wrapping.
-    #[inline(always)]
-    pub(super) fn registered_observer_appends(&self) -> u32 {
-        self.registered_observer_appends.get()
-    }
-
-    /// Counts a registered observer appended to the registered observer list of a node whose node document is the
-    /// document.
-    #[inline(always)]
-    pub(super) fn count_registered_observer_append(&self) {
-        self.registered_observer_appends
-            .set(self.registered_observer_appends.get().wrapping_add(1));
-    }
-
     pub(crate) fn style_sheet_set_generation(&self) -> u64 {
         self.style_sheet_set_generation.get()
     }
@@ -2365,6 +2299,11 @@ impl DocumentCore {
         self.extra_flags.get() & DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS != 0
     }
 
+    pub(crate) fn set_created_for_appropriate_template_contents(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS);
+    }
+
     /// Whether the document has recorded a user edit, see DOCUMENT_EXTRA_HAD_USER_EDITS.
     #[inline(always)]
     pub(crate) fn had_user_edits(&self) -> bool {
@@ -2454,6 +2393,11 @@ impl DocumentCore {
 
     pub(crate) fn set_window(&self, window: EventTargetRef) {
         self.window.0.set(Some(window));
+    }
+
+    #[inline(always)]
+    pub(super) fn relevant_global(&self) -> &EventTargetMember {
+        &self.relevant_global
     }
 
     /// The document's Window, or none.
@@ -3000,32 +2944,32 @@ impl NodeCore {
     }
 
     #[inline(always)]
-    pub(super) fn set_parent(&self, node: Option<NodePointer>) {
+    pub(super) fn set_parent(&self, _: &TreeChange<'_, '_>, node: Option<NodePointer>) {
         self.parent.set(node);
     }
 
     #[inline(always)]
-    pub(super) fn set_first_child(&self, node: Option<NodePointer>) {
+    pub(super) fn set_first_child(&self, _: &TreeChange<'_, '_>, node: Option<NodePointer>) {
         self.first_child.set(node);
     }
 
     #[inline(always)]
-    pub(super) fn set_last_child(&self, node: Option<NodePointer>) {
+    pub(super) fn set_last_child(&self, _: &TreeChange<'_, '_>, node: Option<NodePointer>) {
         self.last_child.set(node);
     }
 
     #[inline(always)]
-    pub(super) fn set_next_sibling(&self, node: Option<NodePointer>) {
+    pub(super) fn set_next_sibling(&self, _: &TreeChange<'_, '_>, node: Option<NodePointer>) {
         self.next_sibling.set(node);
     }
 
     #[inline(always)]
-    pub(super) fn set_previous_sibling(&self, node: Option<NodePointer>) {
+    pub(super) fn set_previous_sibling(&self, _: &TreeChange<'_, '_>, node: Option<NodePointer>) {
         self.previous_sibling.set(node);
     }
 
     #[inline(always)]
-    pub(super) fn set_root(&self, node: NodePointer) {
+    pub(super) fn set_root(&self, _: &TreeChange<'_, '_>, node: NodePointer) {
         self.root.set(Some(node));
     }
 
@@ -3118,7 +3062,7 @@ impl DocumentFragmentCore {
 impl DocumentCore {
     pub(crate) fn for_test() -> Self {
         let url = basic_parse("about:blank", BasicParseOptions::new()).expect("about:blank parses");
-        Self::new(core::ptr::null_mut(), url)
+        Self::new(core::ptr::null_mut(), EventTargetMember::null(), url)
     }
 
     pub(crate) fn set_flags_for_test(&self, flags: u8) {
@@ -3134,7 +3078,7 @@ impl DocumentCore {
 impl NodeCore {
     /// Sets the node document of the node, as adopting it does.
     #[inline(always)]
-    pub(super) fn set_document(&self, document: NodePointer) {
+    pub(super) fn set_document(&self, _: &TreeChange<'_, '_>, document: NodePointer) {
         // A layout node belongs to its document's layout node arena, so the node let go of any before it moves.
         assert!(!self.cpp_flags.has_layout_box() && !self.cpp_flags.is_rendered());
 

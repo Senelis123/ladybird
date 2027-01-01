@@ -49,10 +49,6 @@ public:
     Page& page() { return m_page; }
     Page const& page() const { return m_page; }
 
-    bool is_ancestor_of(Navigable const&) const;
-
-    GC::Ptr<Navigable> find(CrossProcessId);
-
     template<typename T>
     bool fast_is() const = delete;
 
@@ -97,11 +93,6 @@ public:
     ReferrerPolicy::ReferrerPolicy container_iframe_referrer_policy() const { return container_state().element.iframe_referrer_policy; }
 
     virtual bool delays_the_load_event_of_its_container() const = 0;
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#currently-focused-area-of-a-top-level-traversable
-    virtual GC::Ptr<DOM::Node> currently_focused_area() = 0;
-    GC::Ptr<DOM::Node> currently_focused_area_shown_by_focused_navigable();
-    GC::Ptr<DOM::Node> focused_area_shown_by_focused_navigable_regardless_of_system_focus();
 
     WebIDL::ExceptionOr<void> navigate(NavigateParams);
 

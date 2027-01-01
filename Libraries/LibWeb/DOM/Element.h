@@ -14,7 +14,7 @@
 #include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <LibGC/RootVector.h>
-#include <LibWeb/CSS/Selector.h>
+#include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/DOM/ChildNode.h>
 #include <LibWeb/DOM/ElementData.h>
 #include <LibWeb/DOM/ParentNode.h>
@@ -52,16 +52,6 @@ extern "C" void web_dom_scroll_into_view(Node&, Bindings::ScrollBehavior, Bindin
 // NB: For callers outside LibWeb, which cannot link against an export of the Rust crates directly.
 WEB_API void scroll_element_into_view(Element&, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_);
 
-// https://dom.spec.whatwg.org/#concept-element-custom-element-state
-// An element’s custom element state is one of "undefined", "failed", "uncustomized", "precustomized", or "custom".
-enum class CustomElementState : u8 {
-    Undefined,
-    Failed,
-    Uncustomized,
-    Precustomized,
-    Custom,
-};
-
 // NB: libweb_rust defines, allocates and destroys every element whose class is Element, see
 //     Rust/src/dom/element_objects.rs.
 class WEB_API AK_COMPACT_EMPTY_BASES Element
@@ -86,7 +76,6 @@ public:
     Optional<Utf16FlyString> const& namespace_uri() const { return m_element_core.qualified_name.namespace_(); }
 
     bool has_attribute(Utf16FlyString const& name) const;
-    bool has_attributes() const;
 
     Optional<Utf16String> attribute(Utf16FlyString const& name) const { return get_attribute(name); }
 
@@ -97,13 +86,8 @@ public:
     Utf16String hyperlink_href() const;
     ReferrerPolicy::ReferrerPolicy hyperlink_referrer_policy() const;
 
-    Optional<Utf16String> lang() const;
-
     void set_attribute_value(Utf16FlyString const& local_name, Utf16View value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
     void set_attribute_value(Utf16FlyString const& local_name, Utf16String value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
-
-    void append_attribute(QualifiedName, Utf16String value);
-    void remove_attribute(Utf16FlyString const& name);
 
     size_t attribute_list_size() const;
 
@@ -112,104 +96,38 @@ public:
     // The element's attributes in order, borrowed until they next change.
     ReadonlySpan<Attribute> attribute_list() const;
 
-    GC::Ptr<NamedNodeMap const> attributes() const;
-    GC::Ptr<NamedNodeMap> attributes();
-
     void for_each_attribute(Function<void(QualifiedName, Utf16String)>) const;
     void for_each_attribute(Function<void(Utf16FlyString, Utf16String)>) const;
     void synchronize_all_attributes() const;
 
-    bool has_class(Utf16View, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
-    bool has_class(Utf16FlyString const&, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
-    ReadonlySpan<Utf16FlyString> class_names() const { return m_element_core.data.classes().span(); }
-
     Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element() const;
-
-    // A stamp of the style of the element and its pseudo-elements, which a later read gives again exactly where neither
-    // moved in between.
-    u64 animation_style_generation() const;
-    u64 animation_subtree_style_generation() const { return m_element_core.animation_subtree_style_generation; }
-
-    // NB: Empty if the steps threw.
-    Optional<Utf16String> inner_html() const;
-    // NB: False if the steps threw.
 
     void request_fullscreen_for_webdriver(GC::Ref<WebIDL::Promise>);
 
-    // https://fullscreen.spec.whatwg.org/#fullscreen-flag
-    bool is_fullscreen_element() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN; }
-
-    // NB: Empty if the steps threw.
-    Optional<Utf16String> outer_html() const;
-    // NB: False if the steps threw.
-    bool set_outer_html(Utf16String const& html);
-
-    bool is_document_element() const;
-
-    bool is_shadow_host() const;
     GC::Ptr<ShadowRoot> shadow_root() { return m_element_core.shadow_root; }
     GC::Ptr<ShadowRoot const> shadow_root() const { return m_element_core.shadow_root; }
 
     // https://dom.spec.whatwg.org/#slotable-assigned-slot, which the element keeps in its core.
     Element* assigned_slot_in_core() const { return m_element_core.assigned_slot.ptr(); }
 
-    bool style_depends_on_size_container_query() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY); }
-    bool is_size_query_container() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER); }
-
     HTML::TaskID queue_an_element_task(HTML::Task::Source, GC::Ref<GC::Function<void()>>, GC::Ptr<GC::Function<void()>> discard_steps = {});
-
-    // The name of the role of the element, a static string, if it has one.
-    // https://w3c.github.io/core-aam/#roleMappingComputedRole
-
-    bool is_custom() const;
-
-    // https://dom.spec.whatwg.org/#concept-element-is-value
-    Optional<Utf16FlyString> is_value() const;
-
-    // Whether an intersection observer of any document observes the element.
-    bool is_intersection_observation_target() const;
-    // Whether an intersection observer was made with this element as its root.
-    bool is_intersection_observer_root() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT); }
-
-    enum class Directionality {
-        Ltr,
-        Rtl,
-    };
-    Directionality directionality() const;
 
     Optional<Utf16FlyString> const& id() const { return m_element_core.data.id(); }
     Optional<Utf16FlyString> name() const;
-
-    virtual void initialize_element() { }
 
     // The state the element's class keeps in its core, which libweb_rust reads and writes, see
     // Rust/src/dom/element_core.rs.
     u8 class_state() const { return m_element_core.class_state; }
 
-    // The RustFFI::HTML_ELEMENT_STATE_* bits of an HTML element.
-    u8 html_element_state() const { return m_element_core.html_element_state; }
-
-    bool has_element_style_flag(u16 flag) const { return m_element_core.style_flags & flag; }
-
 protected:
-    explicit Element(VtableProbe);
     explicit Element(RustMadePrefix);
-    GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
-
-    virtual size_t external_memory_size() const override;
-
-    CustomElementState custom_element_state() const { return static_cast<CustomElementState>(m_element_core.custom_element_state); }
-
-    struct RareData;
+    // NB: Never runs: libweb_rust destroys every element.
+    virtual ~Element() override { }
 
 private:
     void synchronize_style_attribute() const;
     Optional<size_t> find_attribute_index(Utf16FlyString const& qualified_name) const;
     Optional<size_t> find_attribute_index_ns(Optional<Utf16FlyString> const&, Utf16FlyString const& local_name) const;
-
-    virtual OwnPtr<Node::RareData> create_rare_data() const override;
-    RareData* element_rare_data();
-    RareData const* element_rare_data() const;
 
     // The element's lists of its animations, or null, which only libweb_rust reads and writes, see
     // Rust/src/animations/element_animations.rs.
@@ -217,50 +135,15 @@ private:
 
     // The state that names the element, whose layout libweb_rust defines (see Rust/src/dom/element_core.rs), which reads
     // it in place.
-    // NB: In a union, so that Element(RustMadePrefix) can leave it as libweb_rust made it. ~Element() destroys it.
+    // NB: In a union, so that Element(RustMadePrefix) can leave it as libweb_rust made it.
     union {
         RustFFI::ElementCore m_element_core;
     };
 
     friend struct RustAttributeHooks;
-    friend struct RustElementObjectHooks;
+    friend struct RustNodeObjectHooks;
     friend class RustDOMHooks;
 };
-
-inline GC::Ptr<Element> Node::parent_element()
-{
-    return as_if<Element>(this->parent());
-}
-
-inline GC::Ptr<Element const> Node::parent_element() const
-{
-    return as_if<Element>(this->parent());
-}
-
-inline bool Element::has_class(Utf16View class_name, CaseSensitivity case_sensitivity) const
-{
-    if (case_sensitivity == CaseSensitivity::CaseSensitive) {
-        return any_of(m_element_core.data.classes().span(), [&](auto& it) {
-            return it == class_name;
-        });
-    }
-    return any_of(m_element_core.data.classes().span(), [&](auto& it) {
-        return it.equals_ignoring_ascii_case(class_name);
-    });
-}
-
-inline bool Element::has_class(Utf16FlyString const& class_name, CaseSensitivity case_sensitivity) const
-{
-    if (case_sensitivity == CaseSensitivity::CaseSensitive) {
-        // NB: Comparing two interned strings is a pointer comparison.
-        return any_of(m_element_core.data.classes().span(), [&](auto& it) {
-            return it == class_name;
-        });
-    }
-    return any_of(m_element_core.data.classes().span(), [&](auto& it) {
-        return it.equals_ignoring_ascii_case(class_name);
-    });
-}
 
 // The callbacks of the attribute algorithms in libweb_rust (see Rust/src/dom/attributes.rs), which DOM::Node registers
 // with the other DOM hooks.

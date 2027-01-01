@@ -7,6 +7,7 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
+use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
@@ -17,6 +18,7 @@ use libgc_api::capi::{GC_PRIMITIVE_STORAGE_NULL_HANDLE, GCPrimitiveStorageHandle
 use num_bigint::BigInt as NumBigInt;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell, downcast_ref};
+use crate::gc::defer_gc::DeferGc;
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::heap::Heap;
@@ -29,6 +31,7 @@ use crate::layout::member::RecordedCell;
 use crate::layout::object::{Object, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID, ViewWindow};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::ordinary_create_from_constructor_of;
+use crate::runtime::array::ArraySearch;
 use crate::runtime::big_int::BigInt;
 use crate::runtime::byte_length::ByteLength;
 use crate::runtime::common_property_names::NAMES;
@@ -42,7 +45,7 @@ use crate::runtime::math_object::round_to_binary16;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
 use crate::runtime::shared_backing_store::SharedBackingStore;
-use crate::runtime::typed_array::typed_array_of_object;
+use crate::runtime::typed_array::{TypedArrayBase, typed_array_of_object};
 use crate::runtime::value::same_value;
 use crate::runtime::value_conversions;
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
@@ -82,6 +85,20 @@ impl ElementType {
             Self::Uint32 | Self::Int32 | Self::Float32 => 4,
             Self::BigUint64 | Self::BigInt64 | Self::Float64 => 8,
         }
+    }
+
+    /// Does converting an element to `target` leave its bytes unchanged?
+    pub(super) fn has_same_bit_encoding_as(self, target: Self) -> bool {
+        use ElementType::*;
+        self == target
+            || matches!(
+                (self, target),
+                (Uint8 | Uint8Clamped, Uint8 | Uint8Clamped | Int8)
+                    | (Int8, Uint8)
+                    | (Int16 | Uint16, Int16 | Uint16)
+                    | (Int32 | Uint32, Int32 | Uint32)
+                    | (BigInt64 | BigUint64, BigInt64 | BigUint64)
+            )
     }
 
     fn is_bigint(self) -> bool {
@@ -316,6 +333,38 @@ unsafe impl Trace for DataBlock {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ByteCopy {
+    Forward,
+    Move,
+}
+
+// Dispatch on the element width once, before accessing a range of shared memory.
+macro_rules! with_atomic_word {
+    ($size:expr, |$word:ident| $body:block) => {
+        match $size {
+            1 => {
+                type $word = AtomicU8;
+                $body
+            }
+            2 => {
+                type $word = AtomicU16;
+                $body
+            }
+            4 => {
+                type $word = AtomicU32;
+                $body
+            }
+            #[allow(clippy::useless_conversion, reason = "only the widest word is already a u64")]
+            8 => {
+                type $word = AtomicU64;
+                $body
+            }
+            _ => unreachable!("atomic accesses are 1, 2, 4 or 8 bytes wide"),
+        }
+    };
+}
+
 impl DataBlock {
     pub fn new(buffer: OwnedBackingStore, is_shared: Shared) -> Self {
         Self {
@@ -389,56 +438,107 @@ impl DataBlock {
         data.wrapping_add(byte_offset)
     }
 
+    /// The start of a checked range. An empty range is valid even in a detached block.
+    #[inline]
+    fn bytes_at(&self, offset: usize, length: usize) -> *mut u8 {
+        assert!(offset.checked_add(length).is_some_and(|end| end <= self.size()));
+        if length == 0 {
+            return core::ptr::null_mut();
+        }
+        let data = self.data_at(offset);
+        assert!(!data.is_null());
+        data
+    }
+
+    /// The caller must keep the block borrowed and exclude conflicting
+    /// accesses for the lifetime of any slice made from this pointer.
+    /// Typed array elements are naturally aligned and the interpreter
+    /// requires a little-endian host, so their native layout matches the bytes.
+    #[inline]
+    pub(super) fn unshared_bytes(&self, offset: usize, size: usize, count: usize) -> *mut [u8] {
+        assert!(self.is_shared == Shared::No);
+        let length = count.checked_mul(size).expect("validated view length");
+        let data = self.bytes_at(offset, length);
+        if length == 0 {
+            return &mut [];
+        }
+        core::ptr::slice_from_raw_parts_mut(data, length)
+    }
+
     /// The aligned bytes at `byte_index` as an atomic, which every access to bytes that are shared goes through.
-    pub(crate) fn atomic_at<A: AtomicWord>(&self, byte_index: usize) -> &A {
-        assert!(
-            byte_index
-                .checked_add(size_of::<A>())
-                .is_some_and(|end| end <= self.size())
-        );
-        let address = self.data_at(byte_index);
+    #[inline]
+    fn atomic_at<A: AtomicWord>(&self, byte_index: usize) -> &A {
+        &self.atomic_slice::<A>(byte_index, 1)[0]
+    }
+
+    fn atomic_slice<A: AtomicWord>(&self, byte_index: usize, count: usize) -> &[A] {
+        let length = count.checked_mul(size_of::<A>()).expect("validated view length");
+        let address = self.bytes_at(byte_index, length);
         assert!(address.addr().is_multiple_of(align_of::<A>()));
-        // SAFETY: The block has the aligned bytes, which are only ever accessed atomically while they are shared, and
-        //         which stay in place for as long as the block is borrowed.
-        unsafe { &*address.cast::<A>() }
+        // SAFETY: The range is aligned, in bounds and stable while the block is borrowed.
+        //         Every bit pattern is valid for an atomic integer. Shared elements use atomic accesses.
+        // FIXME: Rust does not support concurrent overlapping atomic accesses of different
+        //        widths, which views of the same SharedArrayBuffer can perform.
+        unsafe { ak::slice_from_raw_parts(address.cast::<A>(), count) }
     }
 
     #[inline]
     pub fn copy_to(&self, offset: usize, destination: &mut [u8]) {
-        let size = self.size();
-        assert!(offset <= size);
-        assert!(destination.len() <= size - offset);
+        if self.is_shared == Shared::Yes {
+            let bytes = self.atomic_slice::<AtomicU8>(offset, destination.len());
+            for (byte, source) in destination.iter_mut().zip(bytes) {
+                *byte = source.load(Ordering::Relaxed);
+            }
+            return;
+        }
         // SAFETY: The block has the bytes, and the destination is a distinct Rust buffer.
         unsafe {
             move_bytes(
                 destination.as_mut_ptr(),
-                self.data_at_or_null(offset),
+                self.bytes_at(offset, destination.len()),
                 destination.len(),
             );
         };
     }
 
     #[inline]
-    pub fn copy_to_block(
+    fn copy_to_block(
         &self,
         destination: &DataBlock,
         source_offset: usize,
         destination_offset: usize,
         count: usize,
+        mode: ByteCopy,
     ) {
-        let (source_size, destination_size) = (self.size(), destination.size());
-        assert!(source_offset <= source_size);
-        assert!(count <= source_size - source_offset);
-        assert!(destination_offset <= destination_size);
-        assert!(count <= destination_size - destination_offset);
-        // SAFETY: Both blocks have the bytes.
-        unsafe {
-            move_bytes(
-                destination.data_at_or_null(destination_offset),
-                self.data_at_or_null(source_offset),
-                count,
-            );
-        };
+        if count == 0 {
+            return;
+        }
+
+        // NB: copyWithin and set preserve the original bytes. A slice species
+        //     can alias the source, in which case each write precedes the next read.
+        let overlaps_on_right = destination_offset > source_offset
+            && destination_offset - source_offset < count
+            && self.shares_storage_with(destination);
+        if self.is_shared == Shared::No
+            && destination.is_shared == Shared::No
+            && (mode == ByteCopy::Move || !overlaps_on_right)
+        {
+            let source = self.bytes_at(source_offset, count);
+            let target = destination.bytes_at(destination_offset, count);
+            // SAFETY: Both ranges are in bounds, neither is shared and they may overlap.
+            unsafe { move_bytes(target, source, count) };
+            return;
+        }
+
+        let source = self.atomic_slice::<AtomicU8>(source_offset, count);
+        let target = destination.atomic_slice::<AtomicU8>(destination_offset, count);
+        let copy = |(from, to): (&AtomicU8, &AtomicU8)| to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+        let bytes = source.iter().zip(target);
+        if mode == ByteCopy::Move && overlaps_on_right {
+            bytes.rev().for_each(copy);
+        } else {
+            bytes.for_each(copy);
+        }
     }
 
     pub fn copy_to_byte_buffer(&self, offset: usize, count: usize) -> Vec<u8> {
@@ -452,50 +552,14 @@ impl DataBlock {
 
     #[inline]
     pub fn overwrite(&self, offset: usize, source: &[u8]) {
-        let size = self.size();
-        assert!(offset <= size);
-        assert!(source.len() <= size - offset);
-        // SAFETY: The block has the bytes, and the source is a distinct Rust buffer.
-        unsafe { move_bytes(self.data_at_or_null(offset), source.as_ptr(), source.len()) };
-    }
-
-    #[inline]
-    pub fn move_data(&self, destination_offset: usize, source_offset: usize, count: usize) {
-        let size = self.size();
-        assert!(destination_offset <= size);
-        assert!(count <= size - destination_offset);
-        assert!(source_offset <= size);
-        assert!(count <= size - source_offset);
-
-        if count == 0 || destination_offset == source_offset {
+        if self.is_shared == Shared::Yes {
+            for (byte, &value) in self.atomic_slice::<AtomicU8>(offset, source.len()).iter().zip(source) {
+                byte.store(value, Ordering::Relaxed);
+            }
             return;
         }
-
-        let data = self.data_or_null();
-        assert!(!data.is_null(), "a block with bytes to move has storage");
-        // SAFETY: The block has both ranges, which may overlap.
-        unsafe { core::ptr::copy(data.add(source_offset), data.add(destination_offset), count) };
-    }
-
-    /// The first byte, or null for a detached block, whose bytes are never addressed when there are none to copy.
-    #[inline]
-    fn data_or_null(&self) -> *mut u8 {
-        match &self.byte_buffer {
-            DataBlockStorage::Owned(buffer) => buffer.data(),
-            DataBlockStorage::Empty => core::ptr::null_mut(),
-            _ => self.data_of_storage_the_block_does_not_own(),
-        }
-    }
-
-    /// data_at() for the start of a range of bytes, which may be empty, even in a detached block.
-    #[inline]
-    fn data_at_or_null(&self, byte_offset: usize) -> *mut u8 {
-        let data = self.data_or_null();
-        if data.is_null() {
-            return data;
-        }
-        // NB: This only forms the address, which callers that access the bytes check against the block.
-        data.wrapping_add(byte_offset)
+        // SAFETY: The block has the bytes, and the source is a distinct Rust buffer.
+        unsafe { move_bytes(self.bytes_at(offset, source.len()), source.as_ptr(), source.len()) };
     }
 
     pub fn set_size(&mut self, new_size: usize, zero_fill_new_bytes: ZeroFillNewBytes) {
@@ -586,45 +650,41 @@ impl DataBlock {
         core::ptr::eq(self.data(), other.data())
     }
 
-    /// The first byte of the element of `size` bytes at `byte_index`, which the block has all bytes of.
-    fn element_at(&self, byte_index: usize, size: usize) -> *mut u8 {
-        assert!(byte_index <= self.size() && size <= self.size() - byte_index);
-        self.data_at(byte_index)
+    /// The bits of a typed array element, as read by GetValueFromBuffer
+    /// with unordered access and little-endian byte order.
+    pub(super) fn load_typed_element(&self, byte_index: usize, size: usize) -> u64 {
+        if self.is_shared == Shared::Yes {
+            self.atomic_load(byte_index, size, Ordering::Relaxed)
+        } else {
+            self.load(byte_index, size)
+        }
     }
 
     /// Loads the element of `size` bytes at `byte_index`, which needs no alignment, as a little-endian integer.
     fn load(&self, byte_index: usize, size: usize) -> u64 {
         // SAFETY: The block has the element's bytes.
         // FIXME: Another agent may access them at the same time if a DataView of a shared block gets here.
-        unsafe { read_element_bits(self.element_at(byte_index, size), size) }
+        unsafe { read_element_bits(self.bytes_at(byte_index, size), size) }
     }
 
     /// Stores the low `size` bytes of `value`, little-endian, at `byte_index`, which needs no alignment.
     fn store(&self, byte_index: usize, size: usize, value: u64) {
         // SAFETY: The block has the element's bytes.
         // FIXME: Another agent may access them at the same time if a DataView of a shared block gets here.
-        unsafe { write_element_bits(self.element_at(byte_index, size), size, value) };
+        unsafe { write_element_bits(self.bytes_at(byte_index, size), size, value) };
     }
 
     fn atomic_load(&self, byte_index: usize, size: usize, ordering: Ordering) -> u64 {
-        match size {
-            1 => u64::from(self.atomic_at::<AtomicU8>(byte_index).load(ordering)),
-            2 => u64::from(self.atomic_at::<AtomicU16>(byte_index).load(ordering)),
-            4 => u64::from(self.atomic_at::<AtomicU32>(byte_index).load(ordering)),
-            8 => self.atomic_at::<AtomicU64>(byte_index).load(ordering),
-            _ => unreachable!("atomic accesses are 1, 2, 4 or 8 bytes wide"),
-        }
+        with_atomic_word!(size, |Word| {
+            u64::from(self.atomic_at::<Word>(byte_index).load(ordering))
+        })
     }
 
     /// Stores `value`, truncated to the access size.
     fn atomic_store(&self, byte_index: usize, size: usize, value: u64, ordering: Ordering) {
-        match size {
-            1 => self.atomic_at::<AtomicU8>(byte_index).store(value as u8, ordering),
-            2 => self.atomic_at::<AtomicU16>(byte_index).store(value as u16, ordering),
-            4 => self.atomic_at::<AtomicU32>(byte_index).store(value as u32, ordering),
-            8 => self.atomic_at::<AtomicU64>(byte_index).store(value, ordering),
-            _ => unreachable!("atomic accesses are 1, 2, 4 or 8 bytes wide"),
-        }
+        with_atomic_word!(size, |Word| {
+            self.atomic_at::<Word>(byte_index).store(value as _, ordering);
+        });
     }
 
     fn atomic_read_modify_write(
@@ -634,57 +694,33 @@ impl DataBlock {
         operation: ReadWriteModifyOperation,
         operand: u64,
     ) -> u64 {
-        macro_rules! perform {
-            ($atomic:ty, $operand:expr) => {{
-                let atomic = self.atomic_at::<$atomic>(byte_index);
-                let ordering = Ordering::SeqCst;
-                u64::from(match operation {
-                    ReadWriteModifyOperation::Add => atomic.fetch_add($operand, ordering),
-                    ReadWriteModifyOperation::And => atomic.fetch_and($operand, ordering),
-                    ReadWriteModifyOperation::Exchange => atomic.swap($operand, ordering),
-                    ReadWriteModifyOperation::Or => atomic.fetch_or($operand, ordering),
-                    ReadWriteModifyOperation::Sub => atomic.fetch_sub($operand, ordering),
-                    ReadWriteModifyOperation::Xor => atomic.fetch_xor($operand, ordering),
-                })
-            }};
-        }
-
-        match size {
-            1 => perform!(AtomicU8, operand as u8),
-            2 => perform!(AtomicU16, operand as u16),
-            4 => perform!(AtomicU32, operand as u32),
-            8 => perform!(AtomicU64, operand),
-            _ => unreachable!("atomic accesses are 1, 2, 4 or 8 bytes wide"),
-        }
+        with_atomic_word!(size, |Word| {
+            let atomic = self.atomic_at::<Word>(byte_index);
+            let ordering = Ordering::SeqCst;
+            let operand = operand as _;
+            u64::from(match operation {
+                ReadWriteModifyOperation::Add => atomic.fetch_add(operand, ordering),
+                ReadWriteModifyOperation::And => atomic.fetch_and(operand, ordering),
+                ReadWriteModifyOperation::Exchange => atomic.swap(operand, ordering),
+                ReadWriteModifyOperation::Or => atomic.fetch_or(operand, ordering),
+                ReadWriteModifyOperation::Sub => atomic.fetch_sub(operand, ordering),
+                ReadWriteModifyOperation::Xor => atomic.fetch_xor(operand, ordering),
+            })
+        })
     }
 
     fn atomic_compare_exchange(&self, byte_index: usize, size: usize, expected: u64, replacement: u64) -> u64 {
-        macro_rules! perform {
-            ($atomic:ty, $type:ty) => {{
-                let atomic = self.atomic_at::<$atomic>(byte_index);
-                let observed = atomic.compare_exchange(
-                    expected as $type,
-                    replacement as $type,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
-                u64::from(observed.unwrap_or_else(|observed| observed))
-            }};
-        }
-
-        match size {
-            1 => perform!(AtomicU8, u8),
-            2 => perform!(AtomicU16, u16),
-            4 => perform!(AtomicU32, u32),
-            8 => perform!(AtomicU64, u64),
-            _ => unreachable!("atomic accesses are 1, 2, 4 or 8 bytes wide"),
-        }
+        with_atomic_word!(size, |Word| {
+            let atomic = self.atomic_at::<Word>(byte_index);
+            let observed = atomic.compare_exchange(expected as _, replacement as _, Ordering::SeqCst, Ordering::SeqCst);
+            u64::from(observed.unwrap_or_else(|observed| observed))
+        })
     }
 }
 
 /// The atomic integer types, the only types DataBlock::atomic_at() hands out, as every bit pattern is one of their
 /// values.
-pub(crate) trait AtomicWord {}
+trait AtomicWord {}
 impl AtomicWord for AtomicU8 {}
 impl AtomicWord for AtomicU16 {}
 impl AtomicWord for AtomicU32 {}
@@ -1029,15 +1065,18 @@ impl ArrayBuffer {
     ) {
         let source_block = self.data_block.borrow();
         let destination_block = destination.data_block.borrow();
-        source_block.copy_to_block(&destination_block, source_offset, destination_offset, count);
+        source_block.copy_to_block(
+            &destination_block,
+            source_offset,
+            destination_offset,
+            count,
+            ByteCopy::Forward,
+        );
     }
 
-    /// GetValueFromBuffer of `count` elements of `source_type` from `source_offset` of this buffer, each followed by
-    /// SetValueInBuffer of the value as `destination_type` into `destination` from `destination_offset`, unordered and
-    /// little-endian, as typed arrays of different element types copy between each other.
-    /// OPTIMIZATION: For buffers that are neither shared nor the same, this is one pass over both blocks, without the
-    ///               checks and borrows of an access to each element.
-    pub fn convert_elements_to(
+    /// Copy typed array elements in ascending order. Equal types use byte
+    /// accesses. Conversions on shared buffers use atomic element accesses.
+    pub(super) fn copy_elements_to(
         &self,
         destination: &ArrayBuffer,
         source_offset: usize,
@@ -1046,41 +1085,81 @@ impl ArrayBuffer {
         destination_type: ElementType,
         count: usize,
     ) {
-        assert!(!core::ptr::eq(self, destination));
         assert!(source_type.is_bigint() == destination_type.is_bigint());
         if count == 0 {
             return;
         }
+
         let source_block = self.data_block.borrow();
         let destination_block = destination.data_block.borrow();
-        assert!(source_block.is_shared == Shared::No && destination_block.is_shared == Shared::No);
+        let shared = source_block.is_shared == Shared::Yes || destination_block.is_shared == Shared::Yes;
+        if source_type == destination_type || (!shared && source_type.has_same_bit_encoding_as(destination_type)) {
+            let bytes = count.checked_mul(source_type.size()).expect("validated view length");
+            source_block.copy_to_block(
+                &destination_block,
+                source_offset,
+                destination_offset,
+                bytes,
+                ByteCopy::Forward,
+            );
+            return;
+        }
+
         let (source_size, destination_size) = (source_type.size(), destination_type.size());
-        let in_bounds = |block: &DataBlock, offset: usize, element_size: usize| {
-            count
-                .checked_mul(element_size)
-                .and_then(|length| length.checked_add(offset))
-                .is_some_and(|end| end <= block.size())
-        };
-        assert!(in_bounds(&source_block, source_offset, source_size));
-        assert!(in_bounds(&destination_block, destination_offset, destination_size));
-        let source = source_block.data_at(source_offset);
-        let target = destination_block.data_at(destination_offset);
-        for index in 0..count {
-            // NB: The blocks of two buffers can still be the same external storage, as the buffers of a wasm memory in
-            //     two realms are. Each element is read before it is written, in the order of the spec's steps, so
-            //     such blocks end up as they would element by element.
-            // SAFETY: The blocks have the elements' bytes, which only this thread accesses, and nothing makes a
-            //         reference to them.
-            unsafe {
-                let bits = read_element_bits(source.add(index * source_size), source_size);
-                // NB: BigInt64 and BigUint64 elements of the same BigInt have the same bits.
-                let bits = if source_type.is_bigint() {
+        // NB: A species constructor can return an overlapping view. In that case
+        //     read each element immediately before writing its converted value.
+        if shared || source_block.shares_storage_with(&destination_block) {
+            for index in 0..count {
+                let bits =
+                    source_block.atomic_load(source_offset + index * source_size, source_size, Ordering::Relaxed);
+                let converted = if source_type.is_bigint() {
                     bits
                 } else {
                     number_to_element_bits(destination_type, number_from_element_bits(source_type, bits))
                 };
-                write_element_bits(target.add(index * destination_size), destination_size, bits);
+                destination_block.atomic_store(
+                    destination_offset + index * destination_size,
+                    destination_size,
+                    converted,
+                    Ordering::Relaxed,
+                );
             }
+            return;
+        }
+
+        // SAFETY: The checked ranges are in distinct, unshared backing stores.
+        //         No conversion runs script or accesses either range indirectly.
+        let (source, target) = unsafe {
+            (
+                &*source_block.unshared_bytes(source_offset, source_size, count),
+                &mut *destination_block.unshared_bytes(destination_offset, destination_size, count),
+            )
+        };
+
+        // OPTIMIZATION: Dispatch on both element types outside the copy loop.
+        use ElementType::*;
+        macro_rules! convert {
+            ($word:ty, $kind:ident) => {{
+                let values = bytemuck::cast_slice::<u8, $word>(source);
+                let number = |bits| number_from_element_bits($kind, bits as u64);
+                let integer = |bits| match $kind {
+                    Float16 | Float32 | Float64 => value_conversions::to_i32(number(bits)),
+                    _ => bits as i32,
+                };
+                write_numbers(target, destination_type, values, number, integer);
+            }};
+        }
+        match source_type {
+            Uint8 | Uint8Clamped => convert!(u8, Uint8),
+            Int8 => convert!(i8, Int8),
+            Int16 => convert!(i16, Int16),
+            Uint16 => convert!(u16, Uint16),
+            Int32 => convert!(i32, Int32),
+            Uint32 => convert!(u32, Uint32),
+            Float16 => convert!(u16, Float16),
+            Float32 => convert!(u32, Float32),
+            Float64 => convert!(u64, Float64),
+            BigInt64 | BigUint64 => unreachable!("BigInt arrays have the same bit encoding"),
         }
     }
 
@@ -1091,9 +1170,13 @@ impl ArrayBuffer {
         destination_offset: usize,
         count: usize,
     ) {
-        self.data_block
-            .borrow()
-            .copy_to_block(destination, source_offset, destination_offset, count);
+        self.data_block.borrow().copy_to_block(
+            destination,
+            source_offset,
+            destination_offset,
+            count,
+            ByteCopy::Forward,
+        );
     }
 
     pub fn overwrite(&self, offset: usize, source: &[u8]) {
@@ -1101,74 +1184,327 @@ impl ArrayBuffer {
     }
 
     pub fn move_data(&self, destination_offset: usize, source_offset: usize, count: usize) {
-        self.data_block
-            .borrow()
-            .move_data(destination_offset, source_offset, count);
+        let block = self.data_block.borrow();
+        block.copy_to_block(&block, source_offset, destination_offset, count, ByteCopy::Move);
     }
 
-    /// The first byte of `count` elements of `size` bytes from `offset` of `block`, which is not shared, for writing
-    /// them all.
-    pub(super) fn unshared_elements(block: &DataBlock, offset: usize, size: usize, count: usize) -> *mut u8 {
-        assert!(block.is_shared == Shared::No);
-        assert!(
-            count
-                .checked_mul(size)
-                .and_then(|length| length.checked_add(offset))
-                .is_some_and(|end| end <= block.size())
-        );
-        block.data_at(offset)
+    pub(super) fn sort_elements(&self, offset: usize, element_type: ElementType, count: usize) {
+        use ElementType::*;
+        if count < 2 {
+            return;
+        }
+
+        // NB: CompareTypedArrayElements orders -0 before +0 and all NaNs last.
+        //     Treat the bits as signed integers, reversing the magnitude of
+        //     negative numbers and clearing the sign of negative NaNs.
+        fn sort_floats<T: num_traits::PrimInt + num_traits::Signed>(values: &mut [T], infinity: T) {
+            let magnitude_mask = T::max_value();
+            for bits in &mut *values {
+                if *bits < T::zero() {
+                    let magnitude = *bits & magnitude_mask;
+                    *bits = if magnitude > infinity {
+                        magnitude
+                    } else {
+                        *bits ^ magnitude_mask
+                    };
+                }
+            }
+            values.sort_unstable();
+            for bits in values {
+                if *bits < T::zero() {
+                    *bits = *bits ^ magnitude_mask;
+                }
+            }
+        }
+
+        let block = self.data_block.borrow();
+        let size = element_type.size();
+        // SAFETY: The range is checked and only this thread accesses it.
+        //         Sorting primitive values cannot re-enter the VM.
+        let bytes = unsafe { &mut *block.unshared_bytes(offset, size, count) };
+        match element_type {
+            // OPTIMIZATION: Once there are at least as many bytes as possible
+            //               values, count each value instead of comparing pairs.
+            Int8 | Uint8 | Uint8Clamped if bytes.len() > usize::from(u8::MAX) => {
+                let mut counts = [0usize; 256];
+                for &byte in bytes.iter() {
+                    counts[usize::from(byte)] += 1;
+                }
+                let first = if element_type == Int8 { i8::MIN as u8 } else { 0 };
+                let mut start = 0;
+                for rank in 0..=u8::MAX {
+                    let byte = first.wrapping_add(rank);
+                    let end = start + counts[usize::from(byte)];
+                    bytes[start..end].fill(byte);
+                    start = end;
+                }
+            }
+            Uint8 | Uint8Clamped => bytes.sort_unstable(),
+            Int8 => bytemuck::cast_slice_mut::<_, i8>(bytes).sort_unstable(),
+            Int16 => bytemuck::cast_slice_mut::<_, i16>(bytes).sort_unstable(),
+            Uint16 => bytemuck::cast_slice_mut::<_, u16>(bytes).sort_unstable(),
+            Int32 => bytemuck::cast_slice_mut::<_, i32>(bytes).sort_unstable(),
+            Uint32 => bytemuck::cast_slice_mut::<_, u32>(bytes).sort_unstable(),
+            BigInt64 => bytemuck::cast_slice_mut::<_, i64>(bytes).sort_unstable(),
+            BigUint64 => bytemuck::cast_slice_mut::<_, u64>(bytes).sort_unstable(),
+            Float16 => sort_floats(
+                bytemuck::cast_slice_mut(bytes),
+                f64_to_binary16_bits(f64::INFINITY) as i16,
+            ),
+            Float32 => sort_floats(bytemuck::cast_slice_mut(bytes), f32::INFINITY.to_bits() as i32),
+            Float64 => sort_floats(bytemuck::cast_slice_mut(bytes), f64::INFINITY.to_bits() as i64),
+        }
     }
 
-    /// Writes the low `size` bytes of `bits` little-endian to each of `count` elements of `size` bytes from `offset` of
-    /// this buffer, which is not shared: SetValueInBuffer of one value to each of them, unordered, as the fill() of a
-    /// typed array does it.
-    pub fn fill_elements(&self, offset: usize, size: usize, bits: u64, count: usize) {
+    pub(super) fn reverse_elements(&self, offset: usize, size: usize, count: usize) {
+        if count < 2 {
+            return;
+        }
+        let block = self.data_block.borrow();
+        if block.is_shared == Shared::Yes {
+            with_atomic_word!(size, |Word| {
+                let elements = block.atomic_slice::<Word>(offset, count);
+                for (left, right) in elements.iter().zip(elements.iter().rev()).take(count / 2) {
+                    let lower = left.load(Ordering::Relaxed);
+                    let upper = right.load(Ordering::Relaxed);
+                    left.store(upper, Ordering::Relaxed);
+                    right.store(lower, Ordering::Relaxed);
+                }
+            });
+            return;
+        }
+
+        // SAFETY: The range is checked and only this thread accesses the bytes.
+        //         Reversing the slice cannot re-enter the VM or move the storage.
+        let bytes = unsafe { &mut *block.unshared_bytes(offset, size, count) };
+        match size {
+            1 => bytes.reverse(),
+            2 => bytemuck::cast_slice_mut::<_, u16>(bytes).reverse(),
+            4 => bytemuck::cast_slice_mut::<_, u32>(bytes).reverse(),
+            8 => bytemuck::cast_slice_mut::<_, u64>(bytes).reverse(),
+            _ => unreachable!("elements have 1, 2, 4 or 8 bytes"),
+        }
+    }
+
+    /// Search a validated range without converting each element to a JS value.
+    pub(super) fn find_element(
+        &self,
+        search: ArraySearch,
+        offset: usize,
+        element_type: ElementType,
+        count: usize,
+        needle: Value,
+    ) -> Option<usize> {
+        use ElementType::*;
+        use wide::{u8x64, u16x32, u32x16, u64x8};
+
+        // NB: Neither equality operation coerces the needle. Rounding, truncating or
+        //     wrapping a value to fit would produce a false match.
+        let size = element_type.size();
+        let mut mask = u64::MAX;
+        let bits = match element_type {
+            BigInt64 if needle.is_bigint() => i64::try_from(needle.as_bigint().big_integer()).ok()? as u64,
+            BigUint64 if needle.is_bigint() => needle.as_bigint().to_u64_if_exact()?,
+            BigInt64 | BigUint64 => return None,
+            _ if !needle.is_number() => return None,
+            Float16 | Float32 | Float64 if needle.is_nan() || needle.as_f64() == 0.0 => {
+                // NB: Both signs of zero compare equal. NaNs have a magnitude greater
+                //     than infinity, and only SameValueZero can match them.
+                mask = (1 << (size * 8 - 1)) - 1;
+                if needle.is_nan() {
+                    if search != ArraySearch::Includes {
+                        return None;
+                    }
+                    number_to_element_bits(element_type, f64::INFINITY)
+                } else {
+                    0
+                }
+            }
+            _ => {
+                let number = needle.as_f64();
+                let bits = number_to_element_bits(element_type, number);
+                if number_from_element_bits(element_type, bits) != number {
+                    return None;
+                }
+                bits
+            }
+        };
+
+        let matches = |element: u64| {
+            if needle.is_nan() {
+                element & mask > bits
+            } else {
+                element & mask == bits
+            }
+        };
+        let block = self.data_block.borrow();
+        if block.is_shared == Shared::Yes {
+            return with_atomic_word!(size, |Word| {
+                let elements = block.atomic_slice::<Word>(offset, count);
+                search.position(elements, |element| matches(u64::from(element.load(Ordering::Relaxed))))
+            });
+        }
+
+        // SAFETY: The block has these bytes, is not shared and cannot change during the search.
+        let bytes = unsafe { &*block.unshared_bytes(offset, size, count) };
+        macro_rules! find {
+            ($word:ty, $vector:ty) => {{
+                let elements = bytemuck::cast_slice::<u8, $word>(bytes);
+                let scalar = |&element: &$word| matches(u64::from(element));
+                let mask = <$vector>::splat(mask as $word);
+                let target = <$vector>::splat(bits as $word);
+                let words = |chunk: &[$word; <$vector>::LANES as usize]| <$vector>::from_array(*chunk) & mask;
+                if needle.is_nan() {
+                    search.find_in_chunks(elements, scalar, |chunk| {
+                        words(chunk).simd_gt(target).to_bitmask()
+                    })
+                } else {
+                    search.find_in_chunks(elements, scalar, |chunk| {
+                        words(chunk).simd_eq(target).to_bitmask()
+                    })
+                }
+            }};
+        }
+        match size {
+            1 => find!(u8, u8x64),
+            2 => find!(u16, u16x32),
+            4 => find!(u32, u32x16),
+            8 => find!(u64, u64x8),
+            _ => unreachable!("elements have 1, 2, 4 or 8 bytes"),
+        }
+    }
+
+    /// GetValueFromBuffer for consecutive elements of a view. Borrow and
+    /// check the buffer once. The caller defers collection while we create BigInts.
+    pub(super) fn read_elements(
+        &self,
+        vm: &Vm,
+        _defer_gc: &DeferGc<'_>,
+        offset: usize,
+        element_type: ElementType,
+        values: &mut [Value],
+    ) {
+        use ElementType::*;
+        if values.is_empty() {
+            return;
+        }
+        let block = self.data_block.borrow();
+        if block.is_shared == Shared::Yes {
+            with_atomic_word!(element_type.size(), |Word| {
+                let elements = block.atomic_slice::<Word>(offset, values.len());
+                for (element, value) in elements.iter().zip(values) {
+                    *value = raw_bytes_to_numeric(vm, element_type, u64::from(element.load(Ordering::Relaxed)), true);
+                }
+            });
+            return;
+        }
+        // SAFETY: The block stays borrowed, GC is deferred, and the conversion cannot run script.
+        let bytes = unsafe { &*block.unshared_bytes(offset, element_type.size(), values.len()) };
+        macro_rules! read {
+            ($word:ty, $kind:ident) => {
+                for (&bits, value) in bytemuck::cast_slice::<u8, $word>(bytes).iter().zip(values) {
+                    *value = raw_bytes_to_numeric(vm, $kind, u64::from(bits), true);
+                }
+            };
+        }
+        match element_type {
+            Uint8 | Uint8Clamped => read!(u8, Uint8),
+            Int8 => read!(u8, Int8),
+            Int16 => read!(u16, Int16),
+            Uint16 => read!(u16, Uint16),
+            Int32 => read!(u32, Int32),
+            Uint32 => read!(u32, Uint32),
+            Float16 => read!(u16, Float16),
+            Float32 => read!(u32, Float32),
+            Float64 => read!(u64, Float64),
+            BigInt64 => read!(u64, BigInt64),
+            BigUint64 => read!(u64, BigUint64),
+        }
+    }
+
+    /// Write the low `size` bytes of `bits` to each element, as repeated
+    /// SetValueInBuffer with unordered, little-endian stores would.
+    pub(super) fn fill_elements(&self, offset: usize, size: usize, bits: u64, count: usize) {
         if count == 0 {
             return;
         }
         let block = self.data_block.borrow();
-        let data = Self::unshared_elements(&block, offset, size, count);
-        // SAFETY: The block has the elements' bytes, which only this thread accesses, and nothing makes a reference to
-        //         them.
-        unsafe {
-            match size {
-                1 => core::ptr::write_bytes(data, bits as u8, count),
-                2 => (0..count)
-                    .for_each(|index| data.add(index * 2).cast::<u16>().write_unaligned((bits as u16).to_le())),
-                4 => (0..count)
-                    .for_each(|index| data.add(index * 4).cast::<u32>().write_unaligned((bits as u32).to_le())),
-                8 => (0..count).for_each(|index| data.add(index * 8).cast::<u64>().write_unaligned(bits.to_le())),
-                _ => unreachable!("elements have 1, 2, 4 or 8 bytes"),
-            }
+        if block.is_shared == Shared::Yes {
+            with_atomic_word!(size, |Word| {
+                for element in block.atomic_slice::<Word>(offset, count) {
+                    element.store(bits as _, Ordering::Relaxed);
+                }
+            });
+            return;
+        }
+        // SAFETY: Filling the checked range cannot access the backing store indirectly.
+        let bytes = unsafe { &mut *block.unshared_bytes(offset, size, count) };
+        match size {
+            1 => bytes.fill(bits as u8),
+            2 => bytemuck::cast_slice_mut(bytes).fill(bits as u16),
+            4 => bytemuck::cast_slice_mut(bytes).fill(bits as u32),
+            8 => bytemuck::cast_slice_mut(bytes).fill(bits),
+            _ => unreachable!("elements have 1, 2, 4 or 8 bytes"),
         }
     }
 
-    /// SetValueInBuffer of each of `numbers` as an element of `element_type`, unordered and little-endian, one after
-    /// the other from `offset` of this buffer, which is not shared.
-    pub fn write_number_elements(
+    /// Convert a list of primitive values directly into the destination.
+    /// No stores take place if any conversion needs the ordinary path.
+    pub(super) fn try_write_elements(
         &self,
+        vm: &Vm,
         offset: usize,
         element_type: ElementType,
-        numbers: impl ExactSizeIterator<Item = f64>,
-    ) {
-        let count = numbers.len();
-        if count == 0 {
-            return;
+        values: &[Value],
+    ) -> bool {
+        if values.is_empty() {
+            return true;
         }
         let size = element_type.size();
         let block = self.data_block.borrow();
-        let data = Self::unshared_elements(&block, offset, size, count);
-        for (index, number) in numbers.enumerate() {
-            // SAFETY: The block has the elements' bytes, which only this thread accesses, and nothing makes a
-            //         reference to them.
-            unsafe {
-                write_element_bits(
-                    data.add(index * size),
-                    size,
-                    number_to_element_bits(element_type, number),
-                );
-            }
+        if block.is_shared == Shared::Yes {
+            return false;
         }
+
+        // OPTIMIZATION: Check the entire slice so the compiler can test
+        //               several tags per instruction.
+        if element_type.is_bigint() {
+            if !values.iter().all(|value| value.is_bigint()) {
+                return false;
+            }
+        } else if !values.iter().fold(true, |valid, value| valid & value.is_number()) {
+            // NB: Other primitive values can be converted without running
+            //     script, except for BigInts and Symbols which would throw.
+            if !values
+                .iter()
+                .all(|value| value.is_number() || value.is_boolean() || value.is_nullish() || value.is_string())
+            {
+                return false;
+            }
+            for (index, value) in values.iter().enumerate() {
+                let bits = numeric_to_raw_bytes(vm, element_type, value.to_number(vm).must(), true);
+                block.store(offset + index * size, size, bits);
+            }
+            return true;
+        }
+
+        // SAFETY: This thread owns the checked target range and the conversions
+        //         below cannot run script or access the same buffer.
+        let bytes = unsafe { &mut *block.unshared_bytes(offset, size, values.len()) };
+        if element_type.is_bigint() {
+            for (slot, &value) in bytemuck::cast_slice_mut(bytes).iter_mut().zip(values) {
+                *slot = crate::runtime::big_int_algorithms::to_u64(value.as_bigint().big_integer());
+            }
+        } else {
+            write_numbers(bytes, element_type, values, Value::as_f64, |value| {
+                if value.is_int32() {
+                    value.as_i32()
+                } else {
+                    value_conversions::to_i32(value.as_f64())
+                }
+            });
+        }
+        true
     }
 
     pub fn is_external(&self) -> bool {
@@ -1650,6 +1986,51 @@ impl ArrayBuffer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ElementOrder {
+    Forward,
+    Reversed,
+}
+
+/// Copy the given indices between two distinct arrays of the same type.
+/// On shared storage each read and write must access a whole element.
+pub(super) fn copy_typed_array_values(
+    source: &TypedArrayBase,
+    target: &TypedArrayBase,
+    indices: Range<usize>,
+    order: ElementOrder,
+) {
+    debug_assert_eq!(source.kind(), target.kind());
+    if indices.is_empty() {
+        return;
+    }
+    let size = source.element_size();
+    let count = indices.len();
+    let source_offset = source.byte_offset() + indices.start * size;
+    let target_offset = target.byte_offset() + indices.start * size;
+    let source = source.viewed_array_buffer();
+    let target = target.viewed_array_buffer();
+    if !source.is_shared_array_buffer() && !target.is_shared_array_buffer() {
+        source.copy_data_to(&target, source_offset, target_offset, count * size);
+        if order == ElementOrder::Reversed {
+            target.reverse_elements(target_offset, size, count);
+        }
+        return;
+    }
+
+    let source = source.data_block.borrow();
+    let target = target.data_block.borrow();
+    with_atomic_word!(size, |Word| {
+        let from = source.atomic_slice::<Word>(source_offset, count);
+        let to = target.atomic_slice::<Word>(target_offset, count);
+        let copy = |(from, to): (&Word, &Word)| to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+        match order {
+            ElementOrder::Forward => from.iter().zip(to).for_each(copy),
+            ElementOrder::Reversed => from.iter().rev().zip(to).for_each(copy),
+        }
+    });
+}
+
 /// The largest byte length of a buffer. Every byte of a buffer this long can be indexed by a Uint8Array, whose element
 /// indices are u32s.
 pub const MAX_ARRAY_BUFFER_BYTE_LENGTH: usize = 1 << 32;
@@ -2114,16 +2495,48 @@ pub fn f64_to_binary16_bits(value: f64) -> u16 {
 }
 
 pub fn binary16_bits_to_f64(bits: u16) -> f64 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = i32::from((bits >> 10) & 0x1f);
-    let significand = f64::from(bits & 0x3ff);
+    let exponent = (bits >> 10) & 0x1f;
+    let significand = bits & 0x3ff;
     let magnitude = match exponent {
-        0 => significand * 2f64.powi(-24),
-        0x1f if significand == 0.0 => f64::INFINITY,
+        0 => f64::from(significand) * 2f64.powi(-24),
+        0x1f if significand == 0 => f64::INFINITY,
         0x1f => f64::NAN,
-        _ => (1.0 + significand / 1024.0) * 2f64.powi(exponent - 15),
+        _ => {
+            // NB: Rebase the exponent from binary16 to binary64 and left-align
+            //     the ten fraction bits in the 52-bit binary64 fraction.
+            let biased_exponent = u64::from(exponent) + 1023 - 15;
+            f64::from_bits((biased_exponent << 52) | (u64::from(significand) << 42))
+        }
     };
-    sign * magnitude
+    if bits & 0x8000 == 0 { magnitude } else { -magnitude }
+}
+
+/// Write a list of numeric values to an unshared typed array. Integer
+/// inputs can skip the round trip through f64 for integer destinations.
+fn write_numbers<S: Copy>(
+    bytes: &mut [u8],
+    element_type: ElementType,
+    values: &[S],
+    number: impl Fn(S) -> f64,
+    integer: impl Fn(S) -> i32,
+) {
+    use ElementType::*;
+
+    fn write<S: Copy, T: bytemuck::Pod>(bytes: &mut [u8], values: &[S], convert: impl Fn(S) -> T) {
+        for (slot, &value) in bytemuck::cast_slice_mut(bytes).iter_mut().zip(values) {
+            *slot = convert(value);
+        }
+    }
+    match element_type {
+        Int8 | Uint8 => write(bytes, values, |value| integer(value) as u8),
+        Uint8Clamped => write(bytes, values, |value| value_conversions::to_u8_clamp(number(value))),
+        Int16 | Uint16 => write(bytes, values, |value| integer(value) as u16),
+        Int32 | Uint32 => write(bytes, values, integer),
+        Float16 => write(bytes, values, |value| f64_to_binary16_bits(number(value))),
+        Float32 => write(bytes, values, |value| number(value) as f32),
+        Float64 => write(bytes, values, number),
+        BigInt64 | BigUint64 => unreachable!("BigInt elements are not Numbers"),
+    }
 }
 
 /// NumericToRawBytes of the Number `number` as an element of the Number element type `element_type`, as a
@@ -2182,6 +2595,7 @@ unsafe fn write_element_bits(address: *mut u8, size: usize, bits: u64) {
 
 // 25.1.3.14 RawBytesToNumeric ( type, rawBytes, isLittleEndian ), https://tc39.es/ecma262/#sec-rawbytestonumeric
 /// `raw_bytes` holds the raw bytes as a little-endian integer.
+#[inline]
 pub fn raw_bytes_to_numeric(vm: &Vm, element_type: ElementType, raw_bytes: u64, is_little_endian: bool) -> Value {
     // 1. Let elementSize be the Element Size value specified in Table 70 for Element Type type.
     //    NOTE: Used in step 7, but not needed with our implementation of that step.
@@ -2211,7 +2625,8 @@ pub fn raw_bytes_to_numeric(vm: &Vm, element_type: ElementType, raw_bytes: u64, 
 
 /// Steps 3 to 7 and 9 of RawBytesToNumeric, for a Number element type and the element's bytes concatenated as a
 /// little-endian bit string.
-fn number_from_element_bits(element_type: ElementType, little_endian_value: u64) -> f64 {
+#[inline]
+pub(super) fn number_from_element_bits(element_type: ElementType, little_endian_value: u64) -> f64 {
     match element_type {
         // 3. If type is Float16, then
         ElementType::Float16 => {

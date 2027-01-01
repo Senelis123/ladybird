@@ -42,7 +42,7 @@ pub(super) enum AllocationCall {
     /// to make room for.
     Object(CellId, u32),
     /// `ArrayAllocationInfo::slow_path` with the element count.
-    Array(u32),
+    Array(u32, Option<CellId>),
     /// `FunctionAllocationInfo::slow_path` with the sample slot and
     /// the environments in the node's inputs.
     Function(SampleSlot),
@@ -60,9 +60,9 @@ pub(super) struct DeferredAllocation<'a> {
     call: AllocationCall,
     entry: Label,
     resume: Label,
-    /// Constants the fast path stores into the new object's inline named
-    /// properties for `InitializeNamed` nodes, which emit nothing then, as
-    /// (byte offset in the cell, value).
+    /// Constants the allocation stores for initialization nodes, which emit
+    /// nothing then, as (byte offset, value). Offsets are relative to the
+    /// object for named properties and to the first element for arrays.
     constant_fields: &'a [(u32, u64)],
 }
 
@@ -235,10 +235,23 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     self.masm.move_imm32(arguments[2], reserve);
                     self.masm.call_absolute(self.runtime.object_allocation.slow_path);
                 }
-                AllocationCall::Array(count) => {
+                AllocationCall::Array(count, shared) => {
                     self.masm.move64(arguments[0], self.pinned.vm);
-                    self.masm.move_imm32(arguments[1], count);
+                    self.masm
+                        .move_imm32(arguments[1], if shared.is_some() { 0 } else { count });
                     self.masm.call_absolute(self.runtime.array_allocation.slow_path);
+                    if let Some(storage) = shared {
+                        // The embedded cell was live across the allocation.
+                        let array = self.masm.new_cell(M::RETURN_GPRS[0]);
+                        let layout = self.runtime.layout;
+                        self.masm.store_imm8(
+                            &array.at(layout.object_indexed_storage_kind as i32),
+                            layout.indexed_storage_kind_shared,
+                        );
+                        self.masm
+                            .store_imm32(&array.at(layout.object_indexed_array_like_size as i32), count);
+                        self.set_shared_elements(array, arguments[1], storage);
+                    }
                 }
                 AllocationCall::Function(sample_slot) => {
                     // NB: The inputs may be in any argument register but
@@ -278,7 +291,13 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             }
             // NB: These constants were live before the allocation. If it collected, they are old too.
             //     No collection can intervene before the stores.
-            let new_cell = self.masm.new_cell(M::RETURN_GPRS[0]);
+            let mut base = M::RETURN_GPRS[0];
+            if matches!(allocation.call, AllocationCall::Array(_, None)) && !allocation.constant_fields.is_empty() {
+                let storage = Address::new(base, self.runtime.layout.object_indexed_elements as i32);
+                base = arguments[1];
+                self.masm.load64(base, &storage);
+            }
+            let new_cell = self.masm.new_cell(base);
             for (offset, bits) in allocation.constant_fields {
                 self.store_value(&new_cell.at(*offset as i32), *bits);
             }
@@ -443,14 +462,31 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch64_memory(Condition::BelowOrEqual, &end, temp, slow);
     }
 
+    /// Store the interior pointer computed from the relocatable cell
+    /// address. A moving collection can update the embedded address.
+    fn set_shared_elements(&mut self, array: NewCell, temp: Gpr, storage: CellId) {
+        self.move_cell(temp, storage);
+        self.masm.load_effective_address(
+            temp,
+            &Address::new(temp, self.runtime.array_allocation.storage_values_offset as i32),
+        );
+        self.masm
+            .store64(&array.at(self.runtime.layout.object_indexed_elements as i32), temp);
+    }
+
     /// The array of `count` packed elements, all undefined (see
     /// `ArrayAllocationInfo`).
-    pub(super) fn emit_allocate_array(&mut self, node: NodeId, count: u32) -> Result<(), CompileFailure> {
+    pub(super) fn emit_allocate_array(
+        &mut self,
+        node: NodeId,
+        count: u32,
+        shared: Option<CellId>,
+    ) -> Result<(), CompileFailure> {
         // Larger arrays are rare, and filling their storage takes longer
         // than the runtime call.
         const MAX_INLINE_ELEMENTS: u32 = 64;
         let info = self.runtime.array_allocation;
-        let (entry, resume) = self.defer_allocation(node, AllocationCall::Array(count));
+        let (entry, resume) = self.defer_allocation(node, AllocationCall::Array(count, shared));
         // NB: The fallback to the runtime call takes no temps, but the lowering declares them for the fast path.
         let (storage, temp) = (self.temp(node, 0), self.temp(node, 1));
         let storage_size_class = self.snapshot[info.storage_size_classes]
@@ -467,8 +503,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             layout.object_indexed_array_like_size,
         ];
         let fits = info.allocator != 0
-            && count <= MAX_INLINE_ELEMENTS
-            && (count == 0 || storage_size_class.is_some())
+            && (shared.is_some() || (count <= MAX_INLINE_ELEMENTS && (count == 0 || storage_size_class.is_some())))
             && template_bytes <= u64::from(info.cell_size)
             && array_fields
                 .iter()
@@ -487,21 +522,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         let at = |base: Gpr, offset: u32| Address::new(base, offset as i32);
 
-        // NB: The values of the stores that directly follow the allocation need no write barrier, as in
-        //     emit_allocate_object().
-        self.fresh_initializations
-            .extend(
-                nodes_after(self.graph, self.block, node)
-                    .iter()
-                    .copied()
-                    .take_while(|&id| {
-                        let next = self.graph.node(id);
-                        matches!(next.op, Op::InitializeElement { .. }) && next.inputs[0] == node
-                    }),
-            );
-
         // NB: Both allocators must have a free cell before either gives one.
-        let storage_size_class = storage_size_class.filter(|_| count != 0);
+        let storage_size_class = storage_size_class.filter(|_| count != 0 && shared.is_none());
         let storage_cell_size = storage_size_class.map_or(0, |size_class| size_class.cell_size);
         self.emit_check_heap_threshold(info.cell_size + storage_cell_size, array, temp, entry);
         if let Some(size_class) = storage_size_class {
@@ -528,7 +550,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             set_field_bytes(
                 &mut fields,
                 layout.object_indexed_storage_kind as usize,
-                &[layout.indexed_storage_kind_packed],
+                &[if shared.is_some() {
+                    layout.indexed_storage_kind_shared
+                } else {
+                    layout.indexed_storage_kind_packed
+                }],
             );
             set_field_bytes(
                 &mut fields,
@@ -546,7 +572,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .store64(&new_array.at(objects.named_properties_offset as i32), temp);
 
-        if let Some((size_class, new_storage)) = new_storage {
+        if let Some(storage) = shared {
+            self.set_shared_elements(new_array, temp, storage);
+        } else if let Some((size_class, new_storage)) = new_storage {
             fields.clear();
             // NB: The header of value storage holds no cells.
             fields.extend(
@@ -554,8 +582,42 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     .zip(&self.snapshot[info.storage_template])
                     .map(|(index, word)| (8 * index, 8, Field::Bits(*word))),
             );
+            // The literal initializes consecutive elements right after
+            // allocating. Store constants here and leave the other slots
+            // for the stores that follow before anything can collect.
+            let initializations = nodes_after(self.graph, self.block, node)
+                .iter()
+                .take(count as usize)
+                .enumerate()
+                .map_while(|(index, &id)| {
+                    let next = self.graph.node(id);
+                    let index = index as u32;
+                    (next.op == Op::InitializeElement { index } && next.inputs[0] == node)
+                        .then(|| (index, id, self.graph.constant_value(next.inputs[1])))
+                });
+            let constant_fields = self.work.alloc_slice_from_iter(
+                initializations
+                    .clone()
+                    .filter_map(|(index, _, bits)| Some((8 * index, bits?))),
+            );
+            self.deferred_allocations
+                .last_mut()
+                .expect("the allocation's slow path was deferred")
+                .constant_fields = constant_fields;
+            let mut initializations = initializations.fuse();
             for index in 0..size_class.capacity {
-                let element = if index < count { value::UNDEFINED } else { value::EMPTY };
+                let element = match initializations.next() {
+                    Some((_, id, Some(bits))) => {
+                        self.absorbed_initializations.push(id);
+                        bits
+                    }
+                    Some((_, id, None)) => {
+                        self.fresh_initializations.insert(id);
+                        continue;
+                    }
+                    None if index < count => value::UNDEFINED,
+                    None => value::EMPTY,
+                };
                 fields.push((info.storage_values_offset + 8 * index, 8, Field::Value(element)));
             }
             self.emit_constant_fields(NewMemory::Cell(new_storage), temp, &mut fields)?;
@@ -577,6 +639,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// `Op::InitializeElement`).
     pub(super) fn emit_initialize_element(&mut self, node: NodeId, index: u32) -> Result<(), CompileFailure> {
         let elements = self.temp(node, 0);
+        if self.absorbed_initializations.contains(&node) {
+            return Ok(());
+        }
         let slot = self.named_property_address(elements, index)?;
         self.emit_unbox_cell(elements, self.input(node, 0));
         let elements_field = Address::new(elements, self.runtime.layout.object_indexed_elements as i32);

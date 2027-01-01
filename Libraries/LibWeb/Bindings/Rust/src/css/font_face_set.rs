@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use ak::Utf16String;
 use libjs_rust::api::{Array, Gc, GcRefCell, MarkedVec, Object, Realm, RecordedCell, Set, Trace, Value, Vm};
 use libweb_rust::dom::bindings::OnMainThread;
+use libweb_rust::dom::rendering_pending::{fonts_are_pending_on_the_environment, number_of_loading_fonts_changed};
 use libweb_rust::dom::strings::equals_ignoring_ascii_case;
 use libweb_rust::fonts::font_face_rules_of_document;
 use libweb_rust::typed_om::font_family_names;
@@ -27,8 +28,7 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
-    Ref, Wrappable, allocate, implementation_of, with_temporary_execution_context,
-    with_temporary_execution_context_and_callbacks,
+    Ref, Wrappable, allocate, implementation_of, with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::{TaskSource, get_promise_for_wait_for_all, queue_a_task};
 use crate::bindings::setlike::with_context_of_set;
@@ -38,13 +38,6 @@ use crate::bindings::world::{self, BrandedCallContext, StoredPromise, on_main_th
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::CppDocument;
 use crate::dom::event::EventInit;
-
-unsafe extern "C" {
-    /// Records with the rendering statistics of `document`, where they are kept, that it waits for `count` fonts.
-    fn web_css_record_loading_fonts(document: *mut c_void, count: usize);
-    /// Whether `document` keeps its fonts pending on the environment, given if it did at its last rendering update.
-    fn web_css_fonts_are_pending_on_the_environment(document: *const c_void, was_pending: bool) -> bool;
-}
 
 /// The enumeration FontFaceSetLoadStatus of CSS/FontFaceSet.idl.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -113,11 +106,7 @@ impl FontFaceSet {
         });
         object.this.set(Some(object));
         object.event_target.set_owner(object);
-        object
-            .ready_promise
-            .set(Some(with_temporary_execution_context(realm, || {
-                StoredPromise::create(vm, realm)
-            })));
+        object.ready_promise.set(Some(StoredPromise::create(vm, realm)));
         object
     }
 
@@ -128,6 +117,13 @@ impl FontFaceSet {
     /// The document whose fonts these are, if they are those of one.
     fn document(&self) -> Option<CppDocument> {
         Some(window_from_global_object(self.environment.global_object())?.associated_document())
+    }
+
+    /// Settles a style change that a geometry read put off, before script changes the fonts.
+    fn flush_deferred_style_change_event(&self, vm: &Vm) {
+        if let Some(document) = self.document() {
+            document.font_computer().flush_deferred_style_change_event(vm);
+        }
     }
 
     fn ready_promise(&self) -> StoredPromise {
@@ -146,12 +142,12 @@ impl FontFaceSet {
             .count()
     }
 
-    fn did_change_loading_fonts(&self) {
+    fn did_change_loading_fonts(&self, vm: &Vm) {
         if let Some(document) = self.document()
             && document.font_computer().fonts() == self.this()
         {
-            // SAFETY: The document is live.
-            unsafe { web_css_record_loading_fonts(document.as_ptr(), self.loading_fonts.borrow().len()) };
+            let count = self.loading_fonts.borrow().len();
+            number_of_loading_fonts_changed(on_main_thread(vm), document.cell(), count);
         }
     }
 
@@ -161,11 +157,10 @@ impl FontFaceSet {
         }
     }
 
-    fn is_still_pending_on_the_environment(&self) -> bool {
+    fn is_still_pending_on_the_environment(&self, vm: &Vm) -> bool {
         let was_pending = self.is_pending_on_the_environment.get();
-        // SAFETY: The document is live.
-        self.document().map_or(was_pending, |document| unsafe {
-            web_css_fonts_are_pending_on_the_environment(document.as_ptr(), was_pending)
+        self.document().map_or(was_pending, |document| {
+            fonts_are_pending_on_the_environment(on_main_thread(vm), document.cell(), was_pending)
         })
     }
 
@@ -189,6 +184,8 @@ impl FontFaceSet {
                 "Cannot add a CSS-connected FontFace to a FontFaceSet",
             ));
         }
+
+        self.flush_deferred_style_change_event(cx.vm());
 
         // NB: This method implements steps 3 and 4.
         self.add_css_connected_font(cx.vm(), font);
@@ -238,7 +235,7 @@ impl FontFaceSet {
 
         // 2. Append font to the FontFaceSet’s [[LoadingFonts]] list.
         self.loading_fonts.borrow_mut(vm).push(font);
-        self.did_change_loading_fonts();
+        self.did_change_loading_fonts(vm);
     }
 
     /// What every FontFaceSet does when a font in it loaded, or failed to.
@@ -258,7 +255,7 @@ impl FontFaceSet {
         // 2. Remove font face from the FontFaceSet’s [[LoadingFonts]] list. If font was the last item in that list
         //    (and so the list is now empty), switch the FontFaceSet to loaded.
         self.loading_fonts.borrow_mut(vm).retain(|entry| *entry != font);
-        self.did_change_loading_fonts();
+        self.did_change_loading_fonts(vm);
         if self.loading_fonts.borrow().is_empty() {
             self.switch_to_loaded(vm);
         }
@@ -354,6 +351,7 @@ impl FontFaceSet {
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-delete
     pub(crate) fn delete(&self, cx: &BrandedCallContext<'_>, font: Ref<FontFace>) -> WebIdlResult<bool> {
+        self.flush_deferred_style_change_event(cx.vm());
         Ok(self.remove_font_face(cx.vm(), font, AllowCSSConnected::No))
     }
 
@@ -378,7 +376,7 @@ impl FontFaceSet {
         //    If font was the last item in that list (and so the list is now empty), switch the FontFaceSet to loaded.
         let was_in_loading_fonts = self.loading_fonts.borrow().contains(&font);
         self.loading_fonts.borrow_mut(vm).retain(|entry| *entry != font);
-        self.did_change_loading_fonts();
+        self.did_change_loading_fonts(vm);
         if was_in_loading_fonts && self.loading_fonts.borrow().is_empty() {
             match allow_css_connected {
                 AllowCSSConnected::No => self.switch_to_loaded(vm),
@@ -405,6 +403,7 @@ impl FontFaceSet {
     // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-clear
     pub(crate) fn clear(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         let vm = cx.vm();
+        self.flush_deferred_style_change_event(vm);
 
         // 1. Remove all non-CSS-connected items from the FontFaceSet's set entries,
         //    its [[LoadedFonts]] list, and its [[FailedFonts]] list.
@@ -430,7 +429,7 @@ impl FontFaceSet {
         //    then switch the FontFaceSet to loaded.
         if !self.loading_fonts.borrow().is_empty() {
             self.loading_fonts.borrow_mut(vm).clear();
-            self.did_change_loading_fonts();
+            self.did_change_loading_fonts(vm);
             self.switch_to_loaded(vm);
         }
         Ok(())
@@ -658,10 +657,7 @@ impl FontFaceSet {
         // AD-HOC: A promise that was resolved with a set whose "then" lookup may run script is fulfilled later, so
         //         we check whether the promise was resolved instead.
         if self.ready_promise_is_resolved.replace(false) {
-            let realm = self.realm;
-            self.ready_promise.set(Some(with_temporary_execution_context(realm, || {
-                StoredPromise::create(vm, realm)
-            })));
+            self.ready_promise.set(Some(StoredPromise::create(vm, self.realm)));
         }
 
         // 4. Queue a task to fire a font load event named loading at font face set.
@@ -696,7 +692,7 @@ impl FontFaceSet {
         // 1. Let font face set be the given FontFaceSet.
         // 2. If font face set is pending on the environment, mark it as stuck on the environment, and exit this
         //    algorithm.
-        if self.is_still_pending_on_the_environment() {
+        if self.is_still_pending_on_the_environment(vm) {
             return;
         }
 

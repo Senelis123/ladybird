@@ -17,8 +17,8 @@ use crate::css::property_metadata::property_name;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::animations::AppliedAnimationDefinition;
 use crate::css::style::effect_descriptions::{EffectAnimation, TransitionReversing};
-use crate::css::style_value::{RetainedStyleValueData, optional_style_values_equal};
-use libgc_api::{Trace, Visitor};
+use crate::css::style_value::RetainedStyleValueData;
+use libgc_api::{Trace, Visitor, WeakImpl};
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ffi::c_void;
@@ -47,7 +47,7 @@ pub(crate) struct HostTaskId(pub(crate) NonZeroU64);
 /// The offset of one edge of an attachment range from the start of its named timeline range: a length plus a
 /// percentage of the range, or a calculation only the size of the range resolves.
 /// https://drafts.csswg.org/scroll-animations-1/#animation-range-start
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct AttachmentRangeEdgeOffset {
     pub(crate) px: f64,
     pub(crate) percentage: f64,
@@ -56,22 +56,14 @@ pub(crate) struct AttachmentRangeEdgeOffset {
     pub(crate) calculated: RetainedStyleValueData,
 }
 
-impl AttachmentRangeEdgeOffset {
-    fn equals(&self, other: &Self) -> bool {
-        self.px == other.px
-            && self.percentage == other.percentage
-            && optional_style_values_equal(self.calculated.optional_data(), other.calculated.optional_data())
-    }
-}
-
 /// The edge of an attachment range: the host's `TimelineRangeName` it is measured from, and its offset.
 pub(crate) struct AttachmentRangeEdge {
     pub(crate) name: u8,
     pub(crate) offset: AttachmentRangeEdgeOffset,
 }
 
-/// The owning element of a CSS animation or transition: the host's `DOM::Element`, which the host's animation keeps
-/// alive, and the host's `PseudoElement` where the owner is one of its pseudo-elements.
+/// The owning element of a CSS animation or transition: the host's `DOM::Element`, and the host's `PseudoElement` where
+/// the owner is one of its pseudo-elements.
 /// https://www.w3.org/TR/css-animations-2/#owning-element-section
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OwningElement {
@@ -276,7 +268,8 @@ pub(crate) struct AnimationRecord {
     range_offsets: [AttachmentRangeEdgeOffset; 2],
     range_names: [u8; 2],
     /// https://www.w3.org/TR/css-animations-2/#owning-element-section
-    owning_element: Option<NonNull<c_void>>,
+    /// The record can outlive the element, and then names none.
+    owning_element: Option<WeakImpl>,
     owning_pseudo_element: Option<u8>,
     /// The task the host last queued to run the finish notification steps of the animation, or to dispatch its finish
     /// event, if any.
@@ -415,9 +408,10 @@ impl AnimationRecord {
 
     /// Sets the attachment range to the start and the end edge `range`, answering whether that changed it.
     pub(crate) fn set_range(&mut self, range: [AttachmentRangeEdge; 2]) -> bool {
-        let changed = range.iter().enumerate().any(|(index, edge)| {
-            edge.name != self.range_names[index] || !edge.offset.equals(&self.range_offsets[index])
-        });
+        let changed = range
+            .iter()
+            .enumerate()
+            .any(|(index, edge)| edge.name != self.range_names[index] || edge.offset != self.range_offsets[index]);
         if changed {
             for (index, edge) in range.into_iter().enumerate() {
                 self.range_names[index] = edge.name;
@@ -429,10 +423,13 @@ impl AnimationRecord {
 
     #[must_use]
     pub(crate) fn owning_element(&self) -> Option<OwningElement> {
-        self.owning_element.map(|element| OwningElement {
-            element,
-            pseudo_element: self.owning_pseudo_element,
-        })
+        self.owning_element
+            .as_ref()
+            .and_then(WeakImpl::cell)
+            .map(|element| OwningElement {
+                element,
+                pseudo_element: self.owning_pseudo_element,
+            })
     }
 
     /// Whether the style of the owning element no longer has the CSS animation or transition. It still names the element
@@ -478,7 +475,8 @@ impl AnimationRecord {
     }
 
     pub(crate) fn set_owning_element(&mut self, owning_element: Option<OwningElement>) {
-        self.owning_element = owning_element.map(|owner| owner.element);
+        // SAFETY: An owning element is a live cell, and only the main thread, which owns its heap, sets one.
+        self.owning_element = owning_element.map(|owner| unsafe { WeakImpl::for_cell(owner.element) });
         self.owning_pseudo_element = owning_element.and_then(|owner| owner.pseudo_element);
     }
 
@@ -563,10 +561,9 @@ impl AnimationCell {
     /// Whether the host may reach the animation and the elements its record names. One with an object script sees is
     /// alive until the host finalizes that object. Something that holds the record of a dead animation lets go of it
     /// only as the host sweeps it.
-    /// NB: A CSS animation or transition gets an object only once script asks for one. Until then it is alive while it
-    ///     has its owning element, which whatever holds the record keeps alive. The animation of an SVG animation
-    ///     element never has an object. It is alive while a holder its record notes holds it, each of which keeps what
-    ///     the record names alive while it does.
+    /// NB: A CSS animation or transition gets an object only once script asks for one. Until then it is alive while its
+    ///     owning element is. The animation of an SVG animation element never has an object. It is alive while a holder
+    ///     its record notes holds it, each of which keeps what the record names alive while it does.
     pub(crate) fn is_alive(&self) -> bool {
         if self.object_cell().is_some() {
             return true;
@@ -574,7 +571,7 @@ impl AnimationCell {
         let record = self.borrow();
         match record.kind() {
             AnimationKind::Smil { holders, .. } => *holders != 0,
-            AnimationKind::CssAnimation(_) | AnimationKind::CssTransition(_) => record.owning_element.is_some(),
+            AnimationKind::CssAnimation(_) | AnimationKind::CssTransition(_) => record.owning_element().is_some(),
             AnimationKind::Script => false,
         }
     }
@@ -608,8 +605,8 @@ impl AnimationCell {
     /// its timeline.
     pub(crate) fn for_each_named_cell(&self, mut visit: impl FnMut(NonNull<c_void>)) {
         let record = self.borrow();
-        if let Some(owner) = record.owning_element {
-            visit(owner);
+        if let Some(owner) = record.owning_element() {
+            visit(owner.element);
         }
         if let Some(effect) = record.effect() {
             match effect.object_cell() {
@@ -798,5 +795,31 @@ impl std::ops::Deref for AnimationHandle {
 
     fn deref(&self) -> &AnimationCell {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gc_test_stubs::leaked_weak_impl;
+
+    #[test]
+    fn an_animation_names_no_owning_element_once_that_was_collected() {
+        let mut element = 0u8;
+        let owner = OwningElement {
+            element: NonNull::from(&mut element).cast(),
+            pseudo_element: None,
+        };
+        let animation = crate::animations::ffi::new_css_animation(RetainedUtf16FlyString::none());
+        animation.borrow_mut().set_owning_element(Some(owner));
+        assert!(animation.borrow().owning_element() == Some(owner));
+        assert!(animation.is_alive());
+
+        let collected = NonNull::new(leaked_weak_impl(std::ptr::null_mut())).unwrap();
+        // SAFETY: Nothing else owns the reference of the impl.
+        animation.borrow_mut().owning_element = Some(unsafe { WeakImpl::from_raw(collected) });
+        assert!(animation.borrow().owning_element().is_none());
+        assert!(!animation.is_alive());
+        animation.for_each_named_cell(|_| panic!("the animation names nothing"));
     }
 }

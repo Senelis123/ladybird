@@ -23,6 +23,7 @@ use libjs_rust::api::{
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
 use libweb_rust::dom::bindings::{self as dom_bindings, HookException, OnMainThreadByContract};
+use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_directory::unique_id_of;
 use libweb_rust::html::navigable::is_document_too_deeply_nested_to_load;
 pub(crate) use libweb_rust::html::navigable::{NavigationHistoryBehavior, UserNavigationInvolvement};
@@ -33,13 +34,13 @@ use libwebcommon_rust::html::serialization_records::{
 use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 
 use crate::bindings::conversions::UsvString;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::hook_exception_in_realm;
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::CppEventTarget;
-use crate::bindings::global_object::CppWindow;
+use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{
-    InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context,
+    InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, realm_of_node_document, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks, wrap,
 };
 use crate::bindings::promise::{TaskSource, create_promise, exception_value, queue_a_global_task, wait_for_all};
@@ -95,7 +96,6 @@ unsafe extern "C" {
         namespace_id: &mut u64,
         local_id: &mut u64,
     );
-    fn web_html_navigation_navigable_is_top_level_traversable(window: *mut c_void) -> bool;
     #[expect(improper_ctypes, reason = "C++ reads the entry through its own declaration")]
     fn web_html_navigation_report_navigation_api_state_update(
         document: *mut c_void,
@@ -275,6 +275,24 @@ pub(crate) fn navigation_of_window(vm: &Vm, window: &CppWindow) -> Ref<Navigatio
     window.state().navigation(vm)
 }
 
+/// The navigation API of the relevant global object of the node, a Window.
+pub(crate) fn navigation_of_node(vm: &Vm, node: &NodeCell) -> Ref<Navigation> {
+    let window = window_from_global_object(realm_of_node_document(node).global_object())
+        .expect("the relevant global object of the node is a Window");
+    navigation_of_window(vm, &window)
+}
+
+/// Sets the focus changed during ongoing navigation flag of the navigation API of the relevant global object of the node.
+pub(crate) fn set_focus_changed_during_ongoing_navigation_of_node(node: &NodeCell, value: bool) {
+    // NB: Each navigation starts by setting it to false, so there is nothing to set before there is a Navigation. This
+    //     runs as the tree changes, so it creates none.
+    let window = window_from_global_object(realm_of_node_document(node).global_object())
+        .expect("the relevant global object of the node is a Window");
+    if let Some(navigation) = window.state().navigation_if_created() {
+        navigation.set_focus_changed_during_ongoing_navigation(value);
+    }
+}
+
 /// Whether the document can have its URL rewritten to the URL,
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten
 pub(crate) fn can_have_its_url_rewritten(document: &CppDocument, target_url: &Url) -> bool {
@@ -362,8 +380,17 @@ impl Navigation {
         self.activation.set(Some(activation));
     }
 
+    pub(crate) fn suppress_normal_scroll_restoration_during_ongoing_navigation(&self) -> bool {
+        self.suppress_normal_scroll_restoration_during_ongoing_navigation.get()
+    }
+
     pub(crate) fn focus_changed_during_ongoing_navigation(&self) -> bool {
         self.focus_changed_during_ongoing_navigation.get()
+    }
+
+    /// Notes that document.open() cleared the initial about:blank flag of the Document.
+    pub(crate) fn set_was_initial_about_blank_opened(&self) {
+        self.was_initial_about_blank_opened.set(true);
     }
 
     pub(crate) fn set_focus_changed_during_ongoing_navigation(&self, value: bool) {
@@ -420,6 +447,20 @@ impl Navigation {
         Ok(self.current_entry_of())
     }
 
+    // NB: Canonical session history needs to observe state changes of an entry that stays so replacement WebContent
+    //     processes can reconstruct Navigation API state.
+    fn report_navigation_api_state_to_the_browser_process(&self, nhe: Ref<NavigationHistoryEntry>) {
+        let entry = nhe.session_history_entry();
+        // SAFETY: The Document and the entry are live.
+        unsafe {
+            web_html_navigation_report_navigation_api_state_update(
+                self.document().as_ptr(),
+                Rc::as_ptr(entry),
+                ak::Span::new(&entry.navigation_api_state()),
+            );
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-updatecurrententry
     pub(crate) fn update_current_entry(
         &self,
@@ -445,16 +486,7 @@ impl Navigation {
             .session_history_entry()
             .set_navigation_api_state(serialized_state);
 
-        // NB: Canonical session history needs to observe updateCurrentEntry() state changes so replacement WebContent
-        //     processes can reconstruct Navigation API state.
-        // SAFETY: The Document and the entry are live.
-        unsafe {
-            web_html_navigation_report_navigation_api_state_update(
-                self.document().as_ptr(),
-                Rc::as_ptr(current.session_history_entry()),
-                ak::Span::new(&current.session_history_entry().navigation_api_state()),
-            );
-        }
+        self.report_navigation_api_state_to_the_browser_process(current);
 
         // 5. Fire an event named currententrychange at this using NavigationCurrentEntryChangeEvent,
         //    with its navigationType attribute initialized to null and its from initialized to current.
@@ -1451,12 +1483,12 @@ impl Navigation {
         //      - destination's is same document is true; and
         //      - either userInvolvement is not "browser UI", or navigation's relevant global object has history-action activation.
         //     Otherwise, let it be false.
-        // SAFETY: The Window is live.
-        let traverse_can_be_canceled =
-            unsafe { web_html_navigation_navigable_is_top_level_traversable(window.as_ptr()) }
-                && destination.is_same_document()
-                && (user_involvement != UserNavigationInvolvement::BrowserUI
-                    || window.state().has_history_action_activation());
+        let traverse_can_be_canceled = document
+            .navigable()
+            .is_some_and(|navigable| navigable.is_top_level_traversable())
+            && destination.is_same_document()
+            && (user_involvement != UserNavigationInvolvement::BrowserUI
+                || window.state().has_history_action_activation());
 
         // 9. If either:
         //      - navigationType is not "traverse"; or
@@ -1828,7 +1860,7 @@ impl Navigation {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#fire-a-traverse-navigate-event
-    fn fire_a_traverse_navigate_event(
+    pub(crate) fn fire_a_traverse_navigate_event(
         &self,
         vm: &Vm,
         destination_she: Rc<SessionHistoryEntry>,
@@ -1966,7 +1998,7 @@ impl Navigation {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#fire-a-download-request-navigate-event
-    fn fire_a_download_request_navigate_event(
+    pub(crate) fn fire_a_download_request_navigate_event(
         &self,
         vm: &Vm,
         destination_url: Url,
@@ -2139,6 +2171,10 @@ impl Navigation {
                     .current_entry_of()
                     .expect("a navigation with entries has a current entry");
                 self.notify_about_the_committed_to_entry(vm, tracker, current_entry);
+                // NB: The entry of a push or replace is reported with its state once it is finalized.
+                if navigation_type == NavigationType::Reload {
+                    self.report_navigation_api_state_to_the_browser_process(current_entry);
+                }
             }
 
             // 9. Let navigateEvent be navigation's ongoing navigate event.
@@ -2159,12 +2195,8 @@ impl Navigation {
             );
 
             // 13. For each disposedNHE of disposedNHEs:
-            for index in 0..disposed_nhes.len() {
-                let disposed_nhe = disposed_nhes.get(index).expect("the index is in bounds");
-                // 1. Fire an event named dispose at disposedNHE.
-                let dispose = Event::create("dispose", false, false, false);
-                disposed_nhe.event_target().dispatch_event(dispose);
-            }
+            //     1. Fire an event named dispose at disposedNHE.
+            fire_dispose_at_each(&disposed_nhes);
 
             // 14. Run the navigate event intercept commit handler steps given navigation, navigateEvent, and apiMethodTracker.
             if let Some(navigate_event) = navigate_event
@@ -2177,6 +2209,34 @@ impl Navigation {
             // 15. Clean up after running script given navigation's relevant settings object.
             // NB: Done when the temporary execution context from step 11 goes.
         });
+    }
+
+    /// Removes the entries before the one for `oldest_she`, as the session history has none of them anymore.
+    pub(crate) fn dispose_entries_before(&self, vm: &Vm, oldest_she: &Rc<SessionHistoryEntry>) {
+        let oldest_index = self.get_the_navigation_api_entry_index(oldest_she);
+        if oldest_index <= 0 || oldest_index > self.current_entry_index.get() {
+            return;
+        }
+
+        let disposed_nhes = MarkedVec::new(vm);
+        {
+            let disposed = ..usize::try_from(oldest_index).expect("the index is positive");
+            let mut entry_list = self.entry_list.borrow_mut(vm);
+            disposed_nhes.extend_from_slice(&entry_list[disposed]);
+            entry_list.drain(disposed);
+        }
+        self.current_entry_index
+            .set(self.current_entry_index.get() - oldest_index);
+
+        with_temporary_execution_context_and_callbacks(self.realm(), || fire_dispose_at_each(&disposed_nhes));
+    }
+}
+
+fn fire_dispose_at_each(disposed_nhes: &MarkedVec<'_, Ref<NavigationHistoryEntry>>) {
+    for index in 0..disposed_nhes.len() {
+        let disposed_nhe = disposed_nhes.get(index).expect("the index is in bounds");
+        let dispose = Event::create("dispose", false, false, false);
+        disposed_nhe.event_target().dispatch_event(dispose);
     }
 }
 
@@ -2220,74 +2280,17 @@ pub extern "C" fn web_rust_navigation_clear_ongoing_navigation(navigation: &Inte
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_navigation_suppress_normal_scroll_restoration_during_ongoing_navigation(
-    navigation: &InterfaceCell,
-) -> bool {
-    navigation
-        .object::<Navigation>()
-        .suppress_normal_scroll_restoration_during_ongoing_navigation
-        .get()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_navigation_set_focus_changed_during_ongoing_navigation(
-    navigation: &InterfaceCell,
-    value: bool,
-) {
-    navigation
-        .object::<Navigation>()
-        .set_focus_changed_during_ongoing_navigation(value);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_navigation_set_was_initial_about_blank_opened(navigation: &InterfaceCell) {
-    navigation
-        .object::<Navigation>()
-        .was_initial_about_blank_opened
-        .set(true);
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_fire_a_traverse_navigate_event(
     navigation: &InterfaceCell,
     destination_she: *const SessionHistoryEntry,
     user_involvement: UserNavigationInvolvement,
-    has_paused_traversal_check_id: bool,
-    check_namespace_id: u64,
-    check_local_id: u64,
 ) -> bool {
     let vm = navigation.vm();
     // SAFETY: LibWeb passes a live session history entry.
     let destination_she = unsafe { SessionHistoryEntry::from_raw(destination_she) };
-    let paused_traversal_check_id = has_paused_traversal_check_id.then_some((check_namespace_id, check_local_id));
-    navigation.object::<Navigation>().fire_a_traverse_navigate_event(
-        vm,
-        destination_she,
-        user_involvement,
-        paused_traversal_check_id,
-    )
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_navigation_fire_a_download_request_navigate_event(
-    navigation: &InterfaceCell,
-    destination_url: &RustUrl,
-    user_involvement: UserNavigationInvolvement,
-    source_element: Option<&LentCppCell<cpp_class::Element>>,
-    filename: crate::bindings::lent_string::LentUtf16String<'_>,
-) -> bool {
-    let vm = navigation.vm();
-    // SAFETY: LibWeb lends a URL for the call.
-    let destination_url = unsafe { destination_url.to_url() };
     navigation
         .object::<Navigation>()
-        .fire_a_download_request_navigate_event(
-            vm,
-            destination_url,
-            user_involvement,
-            source_element.map(CppCell::from_lent),
-            filename.to_utf16_string(),
-        )
+        .fire_a_traverse_navigate_event(vm, destination_she, user_involvement, None)
 }
 
 #[unsafe(no_mangle)]
@@ -2303,6 +2306,18 @@ pub extern "C" fn web_rust_navigation_initialize_the_navigation_api_entries_for_
     // SAFETY: LibWeb passes a live session history entry.
     let initial_she = unsafe { SessionHistoryEntry::from_raw(initial_she) };
     navigation.initialize_the_navigation_api_entries_for_a_new_document(vm, new_shes.as_slice(), &initial_she);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_navigation_dispose_entries_before(
+    navigation: &InterfaceCell,
+    oldest_she: *const SessionHistoryEntry,
+) {
+    // SAFETY: LibWeb passes a live session history entry.
+    let oldest_she = unsafe { SessionHistoryEntry::from_raw(oldest_she) };
+    navigation
+        .object::<Navigation>()
+        .dispose_entries_before(navigation.vm(), &oldest_she);
 }
 
 /// Queues a global task on the navigation and traversal task source given navigation's relevant global object to reject

@@ -28,11 +28,14 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::range::{
     RangeCell, RangeException, RelativeBoundaryPointPosition, StartOrEnd, position_of_boundary_point,
-    range_boundary_points, set_is_composed_range_of_selection, start_and_end_after_setting,
+    range_boundary_points, set_is_associated_with_selection, set_is_composed_range_of_selection,
+    start_and_end_after_setting,
 };
 use crate::dom::trace::{InterfaceObjectRef, WrappableMember};
+use crate::editing::document_editing::host_outside_user_agent_shadow_trees;
 use crate::html::text_control::selected_text_of_active_text_control;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -51,15 +54,6 @@ pub enum SelectionDirection {
     Forwards,
     Backwards,
     Directionless,
-}
-
-/// Which points of a selection to tell, which differ where its anchor and focus are in different trees.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SelectionPoints {
-    /// Those of the range of the selection, which script sees.
-    OfRange,
-    /// Those of what the user selected.
-    Composed,
 }
 
 /// An exception that a method of a selection throws.
@@ -92,9 +86,13 @@ pub struct SelectionCore {
     // Each selection can be associated with a single range. The DOM::Range, or none.
     range: WrappableMember,
 
+    // NB: The Range that script sees in place of the one above where that is in a shadow tree of the user agent, such as
+    //     that of a form control, or none. It is collapsed in front of the host of the tree.
+    range_for_script: WrappableMember,
+
     // NB: A Range from the anchor to the focus, or the other way around, where they are in different trees, or none.
-    //     A Range that script sees can't span trees, so the range above is collapsed then, and this one says what the
-    //     user selected.
+    //     A Range that script sees can't span trees, so `range` is collapsed then, and this one says what the user
+    //     selected.
     composed_range: WrappableMember,
 
     // NB: The document that the selection is associated with.
@@ -218,6 +216,24 @@ fn new_range_points(
     ))
 }
 
+/// The point in front of the host of the shadow trees of the user agent that `point` is in, or none if it is in none.
+fn point_in_front_of_user_agent_shadow_host(
+    main_thread: &MainThread<'_>,
+    (node, _): BoundaryPoint,
+) -> Option<BoundaryPoint> {
+    let host = host_outside_user_agent_shadow_trees(node);
+    if host == node {
+        return None;
+    }
+    Some((host.parent()?, host.read(main_thread).index() as u32))
+}
+
+/// The range that script sees where the range of a selection starts at `start`, or none if it sees that one.
+fn create_range_for_script(main_thread: &mut MainThread<'_>, start: BoundaryPoint) -> Option<NonNull<RangeCell>> {
+    let (node, offset) = point_in_front_of_user_agent_shadow_host(main_thread, start)?;
+    Some(hooks::create_range(main_thread, node, offset, node, offset))
+}
+
 impl SelectionCore {
     /// The core of a new, empty selection of `document`.
     pub fn new(document: &NodeCell) -> Self {
@@ -225,6 +241,7 @@ impl SelectionCore {
         let (_, document) = unsafe { main_thread_and_node(document) };
         Self {
             range: WrappableMember::null(),
+            range_for_script: WrappableMember::null(),
             composed_range: WrappableMember::null(),
             document: NodeMember::new(document.pointer()),
             direction: Cell::new(SelectionDirection::Directionless),
@@ -243,6 +260,14 @@ impl SelectionCore {
     /// The range of the selection, if any.
     pub fn range(&self) -> Option<NonNull<RangeCell>> {
         self.range.get().map(NonNull::cast)
+    }
+
+    /// The range of the selection as script sees it, if any, which is another one where the user selected something in a
+    /// shadow tree of the user agent.
+    pub fn range_for_script(&self) -> Option<NonNull<RangeCell>> {
+        self.range_for_script
+            .get()
+            .map_or_else(|| self.range(), |range| Some(range.cast()))
     }
 
     pub fn direction(&self) -> SelectionDirection {
@@ -313,12 +338,69 @@ impl SelectionCore {
         range_of_member(&self.composed_range)
     }
 
-    /// Has the selection be what its range holds.
-    pub(crate) fn forget_composed_range(&self) {
+    /// Has the selection be what the range that script sees holds.
+    pub(crate) fn follow_range_for_script(&self) {
+        self.forget_composed_range();
+        if let Some(range_for_script) = self.range_for_script.get() {
+            if let Some(range) = range_of_member(&self.range) {
+                set_is_associated_with_selection(range, false);
+            }
+            self.range.set(range_for_script);
+            self.range_for_script.clear();
+        }
+    }
+
+    fn forget_composed_range(&self) {
         if let Some(range) = range_of_member(&self.composed_range) {
             set_is_composed_range_of_selection(range, false);
             self.composed_range.clear();
         }
+    }
+
+    fn set_range_for_script(&self, range: Option<NonNull<RangeCell>>) {
+        if let Some(old_range) = range_of_member(&self.range_for_script) {
+            set_is_associated_with_selection(old_range, false);
+        }
+        match range {
+            Some(range) => self.range_for_script.set(range.cast()),
+            None => self.range_for_script.clear(),
+        }
+        if let Some(range) = range_of_member(&self.range_for_script) {
+            set_is_associated_with_selection(range, true);
+        }
+    }
+
+    /// The start and the end of range_for_script().
+    fn points_for_script(&self, main_thread: &MainThread<'_>) -> Option<(BoundaryPoint, BoundaryPoint)> {
+        range_of_member(&self.range_for_script)
+            .or_else(|| range_of_member(&self.range))
+            .map(|range| points_of_range(main_thread, range))
+    }
+
+    fn anchor_point_for_script(&self, main_thread: &MainThread<'_>) -> Option<BoundaryPoint> {
+        let (start, end) = self.points_for_script(main_thread)?;
+        Some(match self.direction.get() {
+            SelectionDirection::Forwards => start,
+            _ => end,
+        })
+    }
+
+    fn focus_point_for_script(&self, main_thread: &MainThread<'_>) -> Option<BoundaryPoint> {
+        let (start, end) = self.points_for_script(main_thread)?;
+        Some(match self.direction.get() {
+            SelectionDirection::Forwards => end,
+            _ => start,
+        })
+    }
+
+    /// The anchor of what the user selected, or the point in front of the element in whose shadow tree of the user agent
+    /// it is.
+    fn composed_anchor_point_for_script(&self, main_thread: &MainThread<'_>) -> Option<BoundaryPoint> {
+        if self.composed_range().is_none() {
+            return self.anchor_point_for_script(main_thread);
+        }
+        let anchor = self.composed_anchor_point(main_thread)?;
+        Some(point_in_front_of_user_agent_shadow_host(main_thread, anchor).unwrap_or(anchor))
     }
 
     fn start(&self, main_thread: &MainThread<'_>) -> Option<BoundaryPoint> {
@@ -359,15 +441,17 @@ impl SelectionCore {
 
     /// Sets the range of the selection to a new range whose start and end are `start` and `end`, as the methods do once
     /// they set the start and the end of their new range.
-    fn set_new_range(&self, main_thread: &mut MainThread<'_>, (start, end): (BoundaryPoint, BoundaryPoint)) {
+    fn set_new_range(&self, main_thread: &mut MayRunScript<'_>, (start, end): (BoundaryPoint, BoundaryPoint)) {
+        // NB: The ranges stay alive on the stack, where the conservative scan finds them.
         let range = hooks::create_range(main_thread, start.0, start.1, end.0, end.1);
-        self.set_range(main_thread, Some(range), None);
+        let range_for_script = create_range_for_script(main_thread, start);
+        self.set_range(main_thread, Some(range), range_for_script, None);
     }
 
     /// As set_new_range(), for a selection of `start` to `end`, which are in the same shadow-including tree.
     fn set_new_range_between(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         points: (BoundaryPoint, BoundaryPoint),
         (start, end): (BoundaryPoint, BoundaryPoint),
     ) {
@@ -376,16 +460,18 @@ impl SelectionCore {
             return;
         }
         let (range_start, range_end) = points;
-        // NB: The ranges stay alive on the stack, where the conservative scan finds them.
+        // NB: As in set_new_range().
         let range = hooks::create_range(main_thread, range_start.0, range_start.1, range_end.0, range_end.1);
+        let range_for_script = create_range_for_script(main_thread, range_start);
         let composed_range = hooks::create_range(main_thread, start.0, start.1, end.0, end.1);
-        self.set_range(main_thread, Some(range), Some(composed_range));
+        self.set_range(main_thread, Some(range), range_for_script, Some(composed_range));
     }
 
     fn set_range(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         range: Option<NonNull<RangeCell>>,
+        range_for_script: Option<NonNull<RangeCell>>,
         composed_range: Option<NonNull<RangeCell>>,
     ) {
         let old_range = self.range();
@@ -400,6 +486,7 @@ impl SelectionCore {
             Some(range) => self.range.set(range.cast()),
             None => self.range.clear(),
         }
+        self.set_range_for_script(range_for_script);
         if let Some(composed_range) = composed_range {
             self.composed_range.set(composed_range.cast());
         }
@@ -433,7 +520,7 @@ impl SelectionCore {
         anchor.0 == focus.0 && start.1 == end.1
     }
 
-    fn add_range_steps(&self, main_thread: &mut MainThread<'_>, range: NonNull<RangeCell>) {
+    fn add_range_steps(&self, main_thread: &mut MayRunScript<'_>, range: NonNull<RangeCell>) {
         // 1. If the root of the range's boundary points are not the document associated with this, abort these steps.
         // SAFETY: The caller holds the live range.
         let ((start_container, _), _) = range_boundary_points(main_thread, unsafe { range.as_ref() });
@@ -449,16 +536,16 @@ impl SelectionCore {
         }
 
         // 3. Set this's range to range by a strong reference (not by making a copy).
-        self.set_range(main_thread, Some(range), None);
+        self.set_range(main_thread, Some(range), None, None);
 
         // AD-HOC: WPT selection/removeAllRanges.html and selection/addRange.htm expect this
         self.direction.set(SelectionDirection::Forwards);
     }
 
-    fn remove_range_steps(&self, main_thread: &mut MainThread<'_>, range: NonNull<RangeCell>) -> bool {
+    fn remove_range_steps(&self, main_thread: &mut MayRunScript<'_>, range: NonNull<RangeCell>) -> bool {
         // The method must make this empty by disassociating its range if this's range is range.
-        if self.range() == Some(range) {
-            self.set_range(main_thread, None, None);
+        if self.range_for_script() == Some(range) {
+            self.set_range(main_thread, None, None, None);
             return true;
         }
 
@@ -467,9 +554,9 @@ impl SelectionCore {
     }
 
     /// https://w3c.github.io/selection-api/#dom-selection-removeallranges
-    pub(crate) fn remove_all_ranges(&self, main_thread: &mut MainThread<'_>) {
+    pub(crate) fn remove_all_ranges(&self, main_thread: &mut MayRunScript<'_>) {
         // The method must make this empty by disassociating its range if this has an associated range.
-        self.set_range(main_thread, None, None);
+        self.set_range(main_thread, None, None, None);
     }
 
     /// The start and the end of the static range that getComposedRanges() returns, or none where it returns an empty
@@ -480,13 +567,13 @@ impl SelectionCore {
         main_thread: &MainThread<'_>,
         shadow_roots: &[NodeRef],
     ) -> Option<(BoundaryPoint, BoundaryPoint)> {
-        let host_of_shadow_tree_to_leave = |node: NodeRef| {
+        let shadow_root_to_leave = |node: NodeRef| {
             let root = node.root();
             let may_stay_in_tree = !root.is_shadow_root()
                 || shadow_roots
                     .iter()
                     .any(|&shadow_root| is_shadow_including_inclusive_descendant_of(shadow_root, root));
-            (!may_stay_in_tree).then(|| root.host().expect("a shadow root has a host"))
+            (!may_stay_in_tree).then_some(root)
         };
 
         // 1. If this is empty, return an empty array.
@@ -498,8 +585,10 @@ impl SelectionCore {
 
         // 3. While startNode is a node, startNode's root is a shadow root, and startNode's root is not a
         //    shadow-including inclusive ancestor of any of options["shadowRoots"], repeat these steps:
-        while let Some(host) = host_of_shadow_tree_to_leave(start_node) {
+        while let Some(shadow_root) = shadow_root_to_leave(start_node) {
             // 1. Set startOffset to index of startNode's root's host.
+            // NB: A shadow tree of the user agent that its host dropped leaves no node for the static range to start in.
+            let host = shadow_root.host()?;
             start_offset = host.read(main_thread).index() as u32;
 
             // 2. Set startNode to startNode's root's host's parent.
@@ -509,8 +598,9 @@ impl SelectionCore {
 
         // 5. While endNode is a node, endNode's root is a shadow root, and endNode's root is not a shadow-including
         //    inclusive ancestor of any of options["shadowRoots"], repeat these steps:
-        while let Some(host) = host_of_shadow_tree_to_leave(end_node) {
+        while let Some(shadow_root) = shadow_root_to_leave(end_node) {
             // 1. Set endOffset to index of endNode's root's host plus 1.
+            let host = shadow_root.host()?;
             end_offset = host.read(main_thread).index() as u32 + 1;
 
             // 2. Set endNode to endNode's root's host's parent.
@@ -525,7 +615,7 @@ impl SelectionCore {
     /// https://w3c.github.io/selection-api/#dom-selection-collapse
     pub(crate) fn collapse(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         node: Option<NodeRef>,
         offset: u32,
     ) -> SelectionResult {
@@ -564,9 +654,21 @@ impl SelectionCore {
     /// collapseToStart() if `to_start`, otherwise collapseToEnd().
     /// https://w3c.github.io/selection-api/#dom-selection-collapsetostart
     /// https://w3c.github.io/selection-api/#dom-selection-collapsetoend
-    pub(crate) fn collapse_to(&self, main_thread: &mut MainThread<'_>, to_start: bool) -> SelectionResult {
+    pub(crate) fn collapse_to(&self, main_thread: &mut MayRunScript<'_>, to_start: bool) -> SelectionResult {
+        let old_points = self.points(main_thread);
+        self.collapse_to_start_or_end_of(main_thread, old_points, to_start)
+    }
+
+    /// As collapseToStart() and collapseToEnd(), for a selection whose start and end are `old_points`, or none where it
+    /// is empty.
+    fn collapse_to_start_or_end_of(
+        &self,
+        main_thread: &mut MayRunScript<'_>,
+        old_points: Option<(BoundaryPoint, BoundaryPoint)>,
+        to_start: bool,
+    ) -> SelectionResult {
         // 1. The method must throw InvalidStateError exception if the this is empty.
-        let Some((start, end)) = self.points(main_thread) else {
+        let Some((start, end)) = old_points else {
             return Err(SelectionError::Selection(match to_start {
                 true => SelectionException::CollapseToStartOfEmpty,
                 false => SelectionException::CollapseToEndOfEmpty,
@@ -584,7 +686,19 @@ impl SelectionCore {
     }
 
     /// https://w3c.github.io/selection-api/#dom-selection-extend
-    pub(crate) fn extend(&self, main_thread: &mut MainThread<'_>, node: NodeRef, offset: u32) -> SelectionResult {
+    pub(crate) fn extend(&self, main_thread: &mut MayRunScript<'_>, node: NodeRef, offset: u32) -> SelectionResult {
+        let anchor = self.composed_anchor_point(main_thread);
+        self.extend_from(main_thread, anchor, node, offset)
+    }
+
+    /// As extend(), for a selection whose anchor is `old_anchor`, or none where it is empty.
+    fn extend_from(
+        &self,
+        main_thread: &mut MayRunScript<'_>,
+        old_anchor: Option<BoundaryPoint>,
+        node: NodeRef,
+        offset: u32,
+    ) -> SelectionResult {
         // 1. If the document associated with this is not a shadow-including inclusive ancestor of node, abort these
         //    steps.
         if !self.is_shadow_including_inclusive_ancestor_of_document(node) {
@@ -592,7 +706,7 @@ impl SelectionCore {
         }
 
         // 2. If this is empty, throw an InvalidStateError exception and abort these steps.
-        let Some(old_anchor) = self.composed_anchor_point(main_thread) else {
+        let Some(old_anchor) = old_anchor else {
             return Err(SelectionError::Selection(SelectionException::ExtendEmpty));
         };
 
@@ -652,7 +766,7 @@ impl SelectionCore {
     /// https://w3c.github.io/selection-api/#dom-selection-setbaseandextent
     pub(crate) fn set_base_and_extent(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         anchor: BoundaryPoint,
         focus: BoundaryPoint,
     ) -> SelectionResult {
@@ -703,7 +817,7 @@ impl SelectionCore {
     }
 
     /// https://w3c.github.io/selection-api/#dom-selection-selectallchildren
-    pub(crate) fn select_all_children(&self, main_thread: &mut MainThread<'_>, node: NodeRef) -> SelectionResult {
+    pub(crate) fn select_all_children(&self, main_thread: &mut MayRunScript<'_>, node: NodeRef) -> SelectionResult {
         // 1. If node is a DocumentType, throw an InvalidNodeTypeError exception and abort these steps.
         if is_document_type(main_thread, node) {
             return Err(SelectionError::Selection(
@@ -740,7 +854,7 @@ impl SelectionCore {
         allow_partial_containment: bool,
     ) -> bool {
         // The method must return false if this is empty or if node's root is not the document associated with this.
-        let Some((start, end)) = self.points(main_thread) else {
+        let Some((start, end)) = self.points_for_script(main_thread) else {
             return false;
         };
         // NB: The range's boundary points can be in a tree that's not connected to the document (for example, inside
@@ -793,31 +907,23 @@ fn node_of(main_thread: &MainThread<'_>, node: &NodeCell) -> NodeRef {
     NodeRef::from_cell(node, main_thread)
 }
 
-/// The anchor of the selection, https://w3c.github.io/selection-api/#dfn-anchor
+/// The anchor of the selection, as script sees it, https://w3c.github.io/selection-api/#dfn-anchor
 ///
 /// # Safety
 ///
 /// See above.
-pub unsafe fn anchor(cx: impl OnMainThread, core: &SelectionCore, points: SelectionPoints) -> Option<(&NodeCell, u32)> {
-    let main_thread = MainThread::of(cx);
-    let anchor = match points {
-        SelectionPoints::OfRange => core.anchor_point(&main_thread),
-        SelectionPoints::Composed => core.composed_anchor_point(&main_thread),
-    };
+pub unsafe fn anchor(cx: impl OnMainThread, core: &SelectionCore) -> Option<(&NodeCell, u32)> {
+    let anchor = core.anchor_point_for_script(&MainThread::of(cx));
     anchor.map(|(node, offset)| (unsafe { &*core::ptr::from_ref(node.cell()) }, offset))
 }
 
-/// The focus of the selection, https://w3c.github.io/selection-api/#dfn-focus
+/// The focus of the selection, as script sees it, https://w3c.github.io/selection-api/#dfn-focus
 ///
 /// # Safety
 ///
 /// See above.
-pub unsafe fn focus(cx: impl OnMainThread, core: &SelectionCore, points: SelectionPoints) -> Option<(&NodeCell, u32)> {
-    let main_thread = MainThread::of(cx);
-    let focus = match points {
-        SelectionPoints::OfRange => core.focus_point(&main_thread),
-        SelectionPoints::Composed => core.composed_focus_point(&main_thread),
-    };
+pub unsafe fn focus(cx: impl OnMainThread, core: &SelectionCore) -> Option<(&NodeCell, u32)> {
+    let focus = core.focus_point_for_script(&MainThread::of(cx));
     focus.map(|(node, offset)| (unsafe { &*core::ptr::from_ref(node.cell()) }, offset))
 }
 
@@ -844,11 +950,11 @@ pub unsafe fn composed_range_points<'a>(
 
 /// https://w3c.github.io/selection-api/#dom-selection-stringifier
 pub fn stringify(cx: impl OnMainThread, core: &SelectionCore) -> ak::Utf16String {
-    selected_string(&mut MainThread::of(cx), core)
+    selected_string(&mut MayRunScript::of(cx), core)
 }
 
 /// See [`stringify`].
-pub(crate) fn selected_string(main_thread: &mut MainThread<'_>, core: &SelectionCore) -> ak::Utf16String {
+pub(crate) fn selected_string(main_thread: &mut MayRunScript<'_>, core: &SelectionCore) -> ak::Utf16String {
     let document = core.document();
     // If the selection is within a textarea or input element, it must return the selected substring in its value.
     if let Some(text) = selected_text_of_active_text_control(main_thread, document) {
@@ -869,46 +975,46 @@ pub fn document_cell(core: &SelectionCore) -> NonNull<c_void> {
     NonNull::from(core.document().cell()).cast()
 }
 
-pub fn is_collapsed(cx: impl OnMainThread, core: &SelectionCore, points: SelectionPoints) -> bool {
-    let main_thread = MainThread::of(cx);
-    match points {
-        SelectionPoints::OfRange => core.is_collapsed_steps(&main_thread),
-        SelectionPoints::Composed => core.is_composed_collapsed(&main_thread),
-    }
+/// Whether the selection is collapsed, as script sees it.
+pub fn is_collapsed(cx: impl OnMainThread, core: &SelectionCore) -> bool {
+    core.points_for_script(&MainThread::of(cx))
+        .is_none_or(|(start, end)| start == end)
 }
 
 pub fn add_range(cx: impl OnMainThread, core: &SelectionCore, range: &RangeCell) {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     core.add_range_steps(&mut main_thread, NonNull::from(range));
 }
 
 /// Whether the range was the selection's, which removeRange() then disassociates.
 pub fn remove_range(cx: impl OnMainThread, core: &SelectionCore, range: &RangeCell) -> bool {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     core.remove_range_steps(&mut main_thread, NonNull::from(range))
 }
 
 pub fn remove_all_ranges(cx: impl OnMainThread, core: &SelectionCore) {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     core.remove_all_ranges(&mut main_thread);
 }
 
 pub fn collapse(cx: impl OnMainThread, core: &SelectionCore, node: Option<&NodeCell>, offset: u32) -> SelectionResult {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     let node = node.map(|node| node_of(&main_thread, node));
     core.collapse(&mut main_thread, node, offset)
 }
 
 /// collapseToStart() if `to_start`, otherwise collapseToEnd().
 pub fn collapse_to(cx: impl OnMainThread, core: &SelectionCore, to_start: bool) -> SelectionResult {
-    let mut main_thread = MainThread::of(cx);
-    core.collapse_to(&mut main_thread, to_start)
+    let mut main_thread = MayRunScript::of(cx);
+    let points = core.points_for_script(&main_thread);
+    core.collapse_to_start_or_end_of(&mut main_thread, points, to_start)
 }
 
 pub fn extend(cx: impl OnMainThread, core: &SelectionCore, node: &NodeCell, offset: u32) -> SelectionResult {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     let node = node_of(&main_thread, node);
-    core.extend(&mut main_thread, node, offset)
+    let anchor = core.composed_anchor_point_for_script(&main_thread);
+    core.extend_from(&mut main_thread, anchor, node, offset)
 }
 
 pub fn set_base_and_extent(
@@ -917,14 +1023,14 @@ pub fn set_base_and_extent(
     anchor: (&NodeCell, u32),
     focus: (&NodeCell, u32),
 ) -> SelectionResult {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     let anchor = (node_of(&main_thread, anchor.0), anchor.1);
     let focus = (node_of(&main_thread, focus.0), focus.1);
     core.set_base_and_extent(&mut main_thread, anchor, focus)
 }
 
 pub fn select_all_children(cx: impl OnMainThread, core: &SelectionCore, node: &NodeCell) -> SelectionResult {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     let node = node_of(&main_thread, node);
     core.select_all_children(&mut main_thread, node)
 }
@@ -946,7 +1052,8 @@ pub fn anchor_and_focus_are_in_document_tree(cx: impl OnMainThread, core: &Selec
     let main_thread = MainThread::of(cx);
     let document = core.document();
     let is_in_document_tree = |point: Option<BoundaryPoint>| point.is_some_and(|(node, _)| node.document() == document);
-    is_in_document_tree(core.focus_point(&main_thread)) && is_in_document_tree(core.anchor_point(&main_thread))
+    is_in_document_tree(core.focus_point_for_script(&main_thread))
+        && is_in_document_tree(core.anchor_point_for_script(&main_thread))
 }
 
 // What the editing algorithms do to the selection of a document. They call these with a selection that has a range,
@@ -956,7 +1063,7 @@ pub fn anchor_and_focus_are_in_document_tree(cx: impl OnMainThread, core: &Selec
 
 /// Calls collapse(`point`) on the selection of `document`, and answers false where it throws.
 pub(crate) fn collapse_selection(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     (node, offset): BoundaryPoint,
 ) -> bool {
@@ -965,7 +1072,7 @@ pub(crate) fn collapse_selection(
 
 /// Calls extend(`point`) on the selection of `document`, and answers false where it throws.
 pub(crate) fn extend_selection(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     (node, offset): BoundaryPoint,
 ) -> bool {
@@ -973,21 +1080,21 @@ pub(crate) fn extend_selection(
 }
 
 /// Calls collapseToStart() on the selection of `document` if `to_start`, otherwise collapseToEnd().
-pub(crate) fn collapse_selection_to(main_thread: &mut MainThread<'_>, document: NodeRef, to_start: bool) {
+pub(crate) fn collapse_selection_to(main_thread: &mut MayRunScript<'_>, document: NodeRef, to_start: bool) {
     if let Some(selection) = get_selection(document) {
         let _ = selection.collapse_to(main_thread, to_start);
     }
 }
 
 /// Calls selectAllChildren(`node`) on the selection of `document`.
-pub(crate) fn select_all_children_of(main_thread: &mut MainThread<'_>, document: NodeRef, node: NodeRef) {
+pub(crate) fn select_all_children_of(main_thread: &mut MayRunScript<'_>, document: NodeRef, node: NodeRef) {
     if let Some(selection) = get_selection(document) {
         let _ = selection.select_all_children(main_thread, node);
     }
 }
 
 /// Calls removeAllRanges() on the selection of `document`.
-pub(crate) fn remove_all_ranges_of(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn remove_all_ranges_of(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     if let Some(selection) = get_selection(document) {
         selection.remove_all_ranges(main_thread);
     }

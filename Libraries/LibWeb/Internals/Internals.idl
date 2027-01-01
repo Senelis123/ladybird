@@ -45,6 +45,10 @@ interface Internals {
     [CreatesPromise] Promise<undefined> gcAsync(optional boolean moveCells = false);
     // Lets go of the image decoder of this process, as if it had crashed.
     undefined disconnectImageDecoder();
+    // Closes the connections of this process to the compositor, those of its workers included, as the compositor does
+    // where it refuses what it was sent. Each thread hears of it on a turn of its event loop. Without the workers, the
+    // page hears of it at once, as where it fails to send a message.
+    undefined disconnectCompositor(optional boolean includingWorkers = true);
     // Discards every decoded image frame that can be decoded again, and returns how many were discarded.
     unsigned long long discardDecodedImageFrames();
     // Discards the decoded image frames that can be decoded again and that nothing needs, as happens to idle ones, and
@@ -131,6 +135,8 @@ interface Internals {
     undefined grantTransientActivation();
     // Whether this page blocks popups that script opens without the user's activation. Tests run with it off.
     undefined setBlocksPopUps(boolean blocks);
+    // Turns the same on or off for this tab as the browser's menu does for all tabs.
+    undefined setBlocksPopUpsThroughUIProcess(boolean blocks);
     // These send input as the UI process would send the user's, after the compositor has every frame rendered so far,
     // and resolve once the UI process reports that the input has been handled.
     [CreatesPromise] Promise<undefined> clickThroughUIProcess(double x, double y);
@@ -275,6 +281,8 @@ interface Internals {
     // Whether a classic script from the given URL is in the compiled script cache for this window's partition.
     boolean compiledScriptCacheContains(DOMString url);
     boolean setDiskCacheEnabledForNavigations(boolean enabled);
+    // Closes the connections of this agent to RequestServer, which simulateRequestServerConnectionLoss() replaces.
+    undefined disconnectFromRequestServer();
     undefined simulateRequestServerConnectionLoss();
     undefined simulateWorkerRequestServerConnectionLoss();
     undefined terminateServiceWorker(ServiceWorker worker);
@@ -375,6 +383,7 @@ interface Internals {
     boolean hasPopulatedDocument(HTMLIFrameElement iframe);
     // Whether the canvas drew content that it has not presented to the compositor yet.
     boolean canvasHasUnpresentedContent(HTMLCanvasElement canvas);
+    // Also crashes the processes with a document that the tab or a frame is about to go on to.
     undefined crashRemoteFrameProcesses();
     long webContentProcessId();
     boolean isWindowInThisProcess(WindowProxy window);
@@ -382,8 +391,9 @@ interface Internals {
     sequence<USVString> documentsInThisProcess();
     // Whether the object lives in the realm of a window whose document has been destroyed, which the object keeps alive.
     boolean isInRealmOfDestroyedDocument(object _object);
-    // Closes this tab as the browser's close button does when it has no beforeunload check to run.
-    undefined closeTabThroughUIProcess();
+    // Closes this tab as the browser's close button does, which takes the tab away at once unless it has a beforeunload
+    // check to run.
+    undefined closeTabThroughUIProcess(optional boolean promptToUnload = false);
     // Stops loading and reloads as the browser's Stop and Reload buttons do.
     undefined stopLoadingThroughUIProcess();
     undefined reloadThroughUIProcess();
@@ -545,8 +555,9 @@ interface Internals {
     // Sends the browser a report of a window, as a UI would, as JSON: {window, tabs, current, focused, closing, popup,
     // state, moved, close}, where a window of null is a new one, a tab of "new" is a new tab and "this" the tab of this
     // page, and close names tabs that close before the report. Set handleDiscards to true to have this test's UI
-    // answer requests to discard tabs in its windows. Resolves with the window and the tabs of the report as JSON,
-    // or with why it was not sent.
+    // answer requests to discard tabs in its windows, and ignoreTabActivations to true to have it never show a tab of
+    // the report that the browser asks it to show. Resolves with the window and the tabs of the report as JSON, or with
+    // why it was not sent.
     Promise<DOMString> reportWindowForTesting(DOMString report);
     // Resolves with the JSON of the next request of extensions for the windows that this page reported, as the UI gets
     // it: {id, kind, moves, tab, window, pinned, urls, focused, state, popup, left, top, width, height, drawAttention}.

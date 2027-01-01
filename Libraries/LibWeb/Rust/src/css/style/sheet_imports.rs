@@ -9,14 +9,16 @@
 use super::sheet_input;
 use crate::bindings_hooks::bindings_hooks;
 use crate::css::rule::NativeRule;
+use crate::css::style::sheet_input::flush_deferred_style_change_event;
 use crate::css::style_sheet::NativeStyleSheet;
-use crate::dom::bindings::{OnMainThread, main_thread};
+use crate::dom::bindings::OnMainThread;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::trace::InterfaceObjectRef;
 use crate::html::{link, style_element};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use libgc_api::{Trace, Visitor, WeakImpl};
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
@@ -189,7 +191,10 @@ impl StyleSheetImport {
 
     /// Gives the import the style sheet it loaded, whose own imports start to load.
     pub fn set_style_sheet(&self, cx: impl OnMainThread, sheet: &NativeStyleSheet) {
-        let main_thread = &mut main_thread(cx);
+        let main_thread = &mut MayRunScript::of(cx);
+        if let Some(document) = self.document() {
+            flush_deferred_style_change_event(main_thread, document);
+        }
         let identity = self.0.rule.identity;
         let parent = self.parent();
         // NB: The sheet has its parent before its own imports start to load, which must not import one that imports
@@ -202,15 +207,11 @@ impl StyleSheetImport {
             .set(Some(ScopeSheet::for_document(main_thread, sheet, self.document())));
         sheet.owner_import.set(Rc::downgrade(&self.0));
         if let Some(parent) = &parent {
-            sheet
-                .engine
-                .owner_node
-                .set(parent.engine.owner_node().map(NodeRef::pointer));
-            for_each_owner(parent, |owner| sheet_input::add_owner(sheet, owner));
+            for_each_owner(parent, |owner| sheet_input::add_owner(main_thread, sheet, owner));
             // The rules the import brings in arrive now, at the position the import already holds.
-            sheet_input::import_loaded(parent, self.rule());
+            sheet_input::import_loaded(main_thread, parent, self.rule());
         }
-        sheet_input::invalidate_owners(sheet);
+        sheet_input::invalidate_owners(main_thread, sheet);
     }
 
     /// Reports that the import loaded its style sheet, or failed to if it has none.
@@ -220,7 +221,7 @@ impl StyleSheetImport {
             .style_sheet()
             .map_or(LoadingState::Error, |sheet| loading_state(&sheet));
         if state.is_over() {
-            self.set_loading_state(&mut main_thread(cx), state);
+            self.set_loading_state(&mut MainThread::of(cx), state);
         }
     }
 
@@ -228,10 +229,13 @@ impl StyleSheetImport {
     fn detach(&self, main_thread: &mut MainThread<'_>, parent: &NativeStyleSheet) {
         parent.set_import(self.0.rule.identity, None);
         if let Some(sheet) = self.style_sheet() {
-            for_each_owner(parent, |owner| sheet_input::remove_owner(&sheet, owner));
+            for_each_owner(parent, |owner| sheet_input::remove_owner(main_thread, &sheet, owner));
         }
         self.0.parent.take();
-        report_loading_if_over(main_thread, parent);
+        // NB: Once the import is over, it no longer keeps its parent waiting, which can have reported that it loaded.
+        if !self.0.loading_state.get().is_over() {
+            report_loading_if_over(main_thread, parent);
+        }
     }
 }
 
@@ -268,6 +272,9 @@ fn report_loading_if_over(main_thread: &mut MainThread<'_>, sheet: &NativeStyleS
     if !state.is_over() {
         return;
     }
+    if let Some(import) = sheet.owner_import() {
+        return import.set_loading_state(main_thread, state);
+    }
     let any_failed = state == LoadingState::Error;
     match sheet.engine.owner_node() {
         Some(owner) if style_element::is_style_element_class(owner.class_id()) => {
@@ -276,11 +283,7 @@ fn report_loading_if_over(main_thread: &mut MainThread<'_>, sheet: &NativeStyleS
         Some(owner) if owner.class_id() == NodeClassId::HTMLLinkElement => {
             link::finished_loading_critical_subresources(main_thread, owner, any_failed);
         }
-        _ => {
-            if let Some(import) = sheet.owner_import() {
-                import.set_loading_state(main_thread, state);
-            }
-        }
+        _ => {}
     }
 }
 
@@ -318,6 +321,15 @@ impl NativeStyleSheet {
         let import = self.owner_import.take();
         self.owner_import.set(import.clone());
         import.upgrade().map(StyleSheetImport)
+    }
+
+    /// The owner node of this sheet or, for an imported sheet, which has none, of the sheet at the head of the chain of
+    /// sheets that import it.
+    pub(super) fn owner_node_of_import_chain(&self) -> Option<NodeRef> {
+        match self.parent() {
+            Some(parent) => parent.owner_node_of_import_chain(),
+            None => self.engine.owner_node(),
+        }
     }
 
     /// Calls `callback` with the import that loaded this sheet.

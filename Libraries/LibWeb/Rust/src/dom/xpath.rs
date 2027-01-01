@@ -33,7 +33,6 @@ use smallvec::SmallVec;
 use super::attr::ensure_attribute_node_at;
 use super::attributes::HTML_NAMESPACE;
 use super::attributes::synchronize_attribute;
-use super::hooks;
 use super::id_map::get_an_element_by_id;
 use super::node::NodeCell;
 use super::node_core::NodeType;
@@ -52,8 +51,11 @@ use super::strings::units_equal;
 use super::strings::units_equal_ascii;
 use super::strings::units_slice;
 use super::tree_version;
+use crate::bindings_hooks::bindings_hooks;
 use crate::editing::algorithms::{next_in_pre_order, previous_in_pre_order};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::OnMainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -210,17 +212,20 @@ impl Expression {
     ///
     /// # Safety
     ///
-    /// The node must be live, the caller must keep it alive for as long as it holds the nodes of the outcome, and the
-    /// call must be made on the main thread.
-    pub unsafe fn evaluate(&self, context: &NodeCell, result_type: u16) -> Result<Outcome, EvaluateError> {
-        // SAFETY: Guaranteed by the caller.
-        let (mut main_thread, context) = unsafe { main_thread_and_node(context) };
+    /// The caller must keep the node alive for as long as it holds the nodes of the outcome.
+    pub unsafe fn evaluate(
+        &self,
+        cx: impl OnMainThread,
+        context: &NodeCell,
+        result_type: u16,
+    ) -> Result<Outcome, EvaluateError> {
+        let (mut main_thread, context) = crate::dom::bindings::may_run_script_and_node(cx, context);
         self.evaluate_with(&mut main_thread, context, result_type)
     }
 
     fn evaluate_with(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         context: NodeRef,
         result_type: u16,
     ) -> Result<Outcome, EvaluateError> {
@@ -720,7 +725,7 @@ fn for_each_attribute_node(main_thread: &mut MainThread<'_>, element: NodeRef, m
         return;
     }
     if element.attribute_map_core().is_none() {
-        hooks::ensure_attribute_map(main_thread, element);
+        (bindings_hooks().make_attribute_map)(element.cell());
     }
     let mut index = 0;
     while index < attribute_count(element) {
@@ -820,7 +825,7 @@ fn node_matches(step: &Step, name: &Name, node: NodeRef) -> bool {
 }
 
 struct Evaluator<'a, 'm> {
-    main_thread: &'a mut MainThread<'m>,
+    main_thread: &'a mut MayRunScript<'m>,
     expression: &'a Expression,
     /// Whether a value that isn't a node-set was used where only a node-set makes sense.
     had_type_error: bool,

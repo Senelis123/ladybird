@@ -35,28 +35,17 @@ use crate::css::selector::PseudoElementType;
 use crate::css::style::arrivals::request_frame_for_first_recorded_input;
 use crate::css::transition::{FfiTransitionAction, FfiTransitionInput, TransitionDecision};
 use crate::dom::cssom_view::forced_read;
-use crate::dom::node::NodeCell;
-use crate::dom::node_core::{DocumentLifecycleFlag, TimerMember};
+use crate::dom::node_core::DocumentLifecycleFlag;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::weak_node::{NodeTimer, Repeats};
 use crate::fast_hash::FastSet;
 use crate::platform::font_plugin::FontPlugin;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use ak::time::{Duration, MonotonicTime};
-use libgc_api::Trace;
 use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::Arc;
-
-unsafe extern "C" {
-    /// A timer, not started yet, that calls `steps` with `cell`, which it keeps alive, and `data`.
-    fn web_platform_timer_create_restartable(
-        cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, usize),
-        data: usize,
-        repeating: bool,
-    ) -> NonNull<c_void>;
-}
 
 /// One hand-written write of the host to a document's style engine.
 pub(crate) enum EngineWrite {
@@ -474,9 +463,9 @@ pub extern "C" fn style_engine_has_recorded_input(host: &DocumentHost) -> bool {
 }
 
 /// Publishes the rule caches of the document's style scopes that changed since they were last published.
-pub(super) fn publish_stale_rule_caches(document: NodeRef) {
+pub(super) fn publish_stale_rule_caches(main_thread: &mut MainThread<'_>, document: NodeRef) {
     if host_of(document).engine_memo().has_sheet_input.get() {
-        super::scope_sheets::publish_rule_caches_of_document(document);
+        super::scope_sheets::publish_rule_caches_of_document(main_thread, document);
     }
 }
 
@@ -495,11 +484,6 @@ pub(super) fn record_deferred_validity_states(main_thread: &mut MainThread<'_>, 
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_css_transitions_may_observe_style_changes(host: &DocumentHost) -> bool {
     host.engine_memo().css_transitions_may_observe_style_changes.get()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_style_may_follow_scrolling(host: &DocumentHost) -> bool {
-    host.engine_memo().style_may_follow_scrolling.get()
 }
 
 /// The document host `host` names.
@@ -665,7 +649,7 @@ pub(crate) struct EngineMemo {
     // A read may be the first use of a font or viewport size that no installed style depends on.
     pub(crate) needs_pass_for_read: std::cell::Cell<bool>,
     pub(super) published_font_environment_generation: std::cell::Cell<u64>,
-    scratch_trim_timer: TimerMember,
+    scratch_trim_timer: std::cell::OnceCell<NodeTimer>,
     last_style_update_time: std::cell::Cell<MonotonicTime>,
     /// The transaction that flew counted the children of these as they were when it was sealed. A child whose style it
     /// found to read their count is known to only once the drain installs that style, so the drain's end recounts them.
@@ -693,13 +677,12 @@ impl EngineMemo {
         if self.has_sheet_input.get() {
             return;
         }
-        request_frame_for_first_recorded_input(host_of(document), document, false);
+        request_frame_for_first_recorded_input(host_of(document), document);
         self.has_sheet_input.set(true);
     }
 
     pub(crate) fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
         self.style_nodes.trace(visitor);
-        self.scratch_trim_timer.trace(visitor);
     }
 
     /// Forgets the atoms the engine reclaimed, whose numbers may name other names from now on: those the host interned,
@@ -838,7 +821,7 @@ impl Default for EngineMemo {
             document_has_size_dependent_starting_style: Default::default(),
             needs_pass_for_read: Default::default(),
             published_font_environment_generation: Default::default(),
-            scratch_trim_timer: TimerMember::null(),
+            scratch_trim_timer: std::cell::OnceCell::new(),
             last_style_update_time: std::cell::Cell::new(MonotonicTime::now()),
             parents_whose_children_changed_beside_flown_transaction: Default::default(),
             changes_wait_for_writes_set_aside: Default::default(),
@@ -1149,6 +1132,7 @@ pub(crate) fn has_deferred_element_style_input(host: &DocumentHost, read: &Begun
 /// Has the style engine record the dependents of the size containers that waited for a layout to commit their boxes, if
 /// any did.
 pub(crate) fn evaluate_size_containers_needing_evaluation_after_layout(
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     host: &DocumentHost,
     read: &BegunRead,
@@ -1156,7 +1140,8 @@ pub(crate) fn evaluate_size_containers_needing_evaluation_after_layout(
     if !has_size_containers_needing_evaluation_after_layout(host, read) {
         return;
     }
-    request_frame_for_first_recorded_input(host, document, true);
+    super::sheet_input::flush_deferred_style_change_event(main_thread, document);
+    request_frame_for_first_recorded_input(host, document);
     // NB: The change reads the projection rows as the host wrote them.
     host.publish_element_writes();
     host.queue_change(ArenaChange::Style(
@@ -1173,14 +1158,6 @@ pub(crate) fn has_size_containers_needing_evaluation_after_layout(host: &Documen
             engine.has_size_containers_needing_evaluation_after_layout()
         }),
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_size_containers_needing_evaluation_after_layout(
-    host: &DocumentHost,
-    read: &BegunRead,
-) -> bool {
-    has_size_containers_needing_evaluation_after_layout(host, read)
 }
 
 /// Whether an element of the document of `host` may remember its size.
@@ -1230,23 +1207,18 @@ pub(crate) fn memory_report(
 const SCRATCH_TRIM_DELAY: Duration = Duration::from_seconds(1);
 
 pub(super) fn note_style_update_for_scratch_trim(document: NodeRef) {
-    unsafe extern "C" fn trim(document: *mut c_void, _: usize) {
-        // SAFETY: The timer, which runs on the main thread, keeps the document alive.
-        trim_scratch_if_due(unsafe { super::sheet_input::node(&*document.cast::<NodeCell>()) });
-    }
-
     let memo = host_of(document).engine_memo();
     // NB: An update only notes its time, so that a document styling every frame does not move the timer each frame.
     //     The timer, once it fires, waits again for what is left of the delay after the last update.
     memo.last_style_update_time.set(MonotonicTime::now());
-    if !memo.scratch_trim_timer.is_set() {
-        // SAFETY: The document is live, and the memo keeps the timer alive.
-        memo.scratch_trim_timer.set(unsafe {
-            web_platform_timer_create_restartable(std::ptr::from_ref(document.cell()).cast_mut().cast(), trim, 0, false)
-        });
-    }
-    if !memo.scratch_trim_timer.is_active() {
-        memo.scratch_trim_timer.restart(SCRATCH_TRIM_DELAY);
+    let timer = memo.scratch_trim_timer.get_or_init(|| {
+        let delay = SCRATCH_TRIM_DELAY.to_milliseconds();
+        NodeTimer::new(document, delay, Repeats::No, |_, document| {
+            trim_scratch_if_due(document);
+        })
+    });
+    if !timer.timer.is_active() {
+        timer.timer.restart_with_interval(SCRATCH_TRIM_DELAY);
     }
 }
 
@@ -1262,14 +1234,19 @@ fn trim_scratch_if_due(document: NodeRef) {
     }
     let host = host_of(document);
     let memo = host.engine_memo();
+    let wait_again = |delay| {
+        if let Some(timer) = memo.scratch_trim_timer.get() {
+            timer.timer.restart_with_interval(delay);
+        }
+    };
     let since_last_update = MonotonicTime::now() - memo.last_style_update_time.get();
     if since_last_update < SCRATCH_TRIM_DELAY {
-        memo.scratch_trim_timer.restart(SCRATCH_TRIM_DELAY - since_last_update);
+        wait_again(SCRATCH_TRIM_DELAY - since_last_update);
         return;
     }
     // NB: An update that still flies is a document that is still styling.
     if super::style_job::style_engine_style_update_flies(host) {
-        memo.scratch_trim_timer.restart(SCRATCH_TRIM_DELAY);
+        wait_again(SCRATCH_TRIM_DELAY);
         return;
     }
     let read = host.begun_read_of_script_call(forced_read());

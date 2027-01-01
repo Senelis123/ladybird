@@ -23,13 +23,12 @@ use core::cell::UnsafeCell;
 
 use libgc_api::Trace;
 
-use super::bindings::{OnMainThread, main_thread_and_node, node};
+use super::bindings::{OnMainThread, may_run_script_and_node, node};
 use super::dispatch;
 use super::dispatch::EVENT_INIT_BUBBLES;
 use super::dispatch::EVENT_INIT_COMPOSED;
 use super::element_core::ELEMENT_EXTRA_FULLSCREEN;
 use super::element_core::ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST;
-use super::hooks;
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
 use super::node_ref::RawNullableNodeRef;
@@ -42,7 +41,8 @@ use super::top_layer;
 use super::tree::for_each_shadow_including_inclusive_descendant;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
-use crate::dom::document::is_fully_active;
+use crate::dom::bindings::main_thread_and_node;
+use crate::dom::document::{is_fully_active, request_rendering_update};
 use crate::dom::node_class::NodeClassId;
 use crate::html::dialog;
 use crate::html::iframe;
@@ -51,6 +51,7 @@ use crate::html::navigable_container::{container_of_node_navigable, top_level_do
 use crate::html::popover;
 use crate::page;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// How fullscreen was requested, laid out as C++'s Fullscreen::RequestType.
 #[repr(u8)]
@@ -131,7 +132,7 @@ pub(crate) fn fullscreen_flag(element: NodeRef) -> bool {
 }
 
 /// Sets or unsets the fullscreen flag of `element`.
-fn set_fullscreen_flag(main_thread: &mut MainThread<'_>, element: NodeRef, value: bool) {
+fn set_fullscreen_flag(main_thread: &mut MayRunScript<'_>, element: NodeRef, value: bool) {
     if fullscreen_flag(element) == value {
         return;
     }
@@ -148,7 +149,7 @@ fn set_fullscreen_flag(main_thread: &mut MainThread<'_>, element: NodeRef, value
         // 1. Let doc be the Picture-in-Picture element's node document.
         // 2. Enqueue the following steps to doc's picture-in-picture parallel queue:
         //    1. Run the exit Picture-in-Picture algorithm given doc and null.
-        (page::hooks().exit_picture_in_picture)(element.document().cell());
+        (page::hooks().exit_picture_in_picture.get(main_thread))(element.document().cell());
     }
     if element.class_id().is_a(NodeClassId::HTMLMediaElement) {
         media_controls::fullscreen_flag_changed(main_thread, element);
@@ -194,7 +195,7 @@ fn is_simple_fullscreen_document(document: NodeRef) -> bool {
 }
 
 /// https://fullscreen.spec.whatwg.org/#unfullscreen-an-element
-fn unfullscreen_an_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
+fn unfullscreen_an_element(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     // To unfullscreen an element, unset element’s fullscreen flag and iframe fullscreen flag (if any), and remove from
     // the top layer immediately given element.
     set_fullscreen_flag(main_thread, element, false);
@@ -204,7 +205,7 @@ fn unfullscreen_an_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
 /// Unfullscreens the elements of the top layer of `document` whose fullscreen flag is set, but for `except`.
 fn unfullscreen_elements_within_top_layer(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     except: Option<NodeRef>,
 ) {
@@ -225,13 +226,13 @@ fn unfullscreen_elements_within_top_layer(
 }
 
 /// https://fullscreen.spec.whatwg.org/#unfullscreen-a-document
-fn unfullscreen_a_document(main_thread: &mut MainThread<'_>, document: NodeRef) {
+fn unfullscreen_a_document(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     // To unfullscreen a document, unfullscreen all elements, within document’s top layer, whose fullscreen flag is set.
     unfullscreen_elements_within_top_layer(main_thread, document, None);
 }
 
 /// https://fullscreen.spec.whatwg.org/#fullscreen-an-element
-fn fullscreen_an_element(main_thread: &mut MainThread<'_>, element: NodeRef, request_type: FullscreenRequestType) {
+fn fullscreen_an_element(main_thread: &mut MayRunScript<'_>, element: NodeRef, request_type: FullscreenRequestType) {
     // FIXME: Spec issue: HTML replaced hide all popovers until with hide popovers until, which takes the document and
     //        an endpoint that may be null. This runs that, as the show() and showModal() methods of dialog elements do.
     //        See: https://github.com/whatwg/fullscreen/issues/245
@@ -291,11 +292,11 @@ fn append_pending_fullscreen_event(
     events.elements.push(element);
     // SAFETY: Nothing borrows the kinds across a call out of this module.
     unsafe { &mut *events.kinds.get() }.push((event_type, request_type));
-    hooks::request_rendering_update(main_thread, document);
+    request_rendering_update(document);
 }
 
 /// https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
-fn run_the_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn run_the_fullscreen_steps(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     let Some(events) = pending_fullscreen_events(document) else {
         return;
     };
@@ -398,7 +399,7 @@ fn collect_documents_to_unfullscreen(
 /// Steps 2 to 7 of exiting fullscreen `document`, which answer the document whose exit the steps that run in parallel
 /// finish, and whether they resize, or none where the promise is rejected.
 /// https://fullscreen.spec.whatwg.org/#exit-fullscreen
-fn run_exit_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef) -> Option<(NodeRef, bool)> {
+fn run_exit_fullscreen_steps(main_thread: &mut MayRunScript<'_>, document: NodeRef) -> Option<(NodeRef, bool)> {
     // 2. If doc is not fully active or doc’s fullscreen element is null, then reject promise with a TypeError exception
     //    and return promise.
     if !is_fully_active(document) || fullscreen_element(document).is_none() {
@@ -452,25 +453,25 @@ fn run_exit_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef
 
 /// Exits fullscreen `document` without a promise.
 /// https://fullscreen.spec.whatwg.org/#exit-fullscreen
-fn exit_fullscreen_without_promise(main_thread: &mut MainThread<'_>, document: NodeRef) {
+fn exit_fullscreen_without_promise(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     if let Some((doc, resize)) = run_exit_fullscreen_steps(main_thread, document) {
-        (page::hooks().run_remaining_exit_fullscreen_steps)(doc.cell(), resize);
+        (page::hooks().run_remaining_exit_fullscreen_steps.get(main_thread))(doc.cell(), resize);
     }
 }
 
 /// Makes `element` fullscreen, or exits fullscreen if it is the fullscreen element of its document, as the user asked
 /// for it.
-pub(crate) fn toggle_fullscreen(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn toggle_fullscreen(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     let document = element.document();
     if fullscreen_element(document) == Some(element) {
         exit_fullscreen_without_promise(main_thread, document);
     } else {
-        (page::hooks().request_fullscreen)(element.cell());
+        (page::hooks().request_fullscreen.get(main_thread))(element.cell());
     }
 }
 
 /// https://fullscreen.spec.whatwg.org/#fully-exit-fullscreen
-fn fully_exit_fullscreen(main_thread: &mut MainThread<'_>, document: NodeRef) {
+fn fully_exit_fullscreen(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     // 1. If document’s fullscreen element is null, terminate these steps.
     let Some(fullscreen_element) = fullscreen_element(document) else {
         return;
@@ -486,13 +487,13 @@ fn fully_exit_fullscreen(main_thread: &mut MainThread<'_>, document: NodeRef) {
 
 /// https://fullscreen.spec.whatwg.org/#fully-exit-fullscreen
 pub fn fully_exit_fullscreen_of_document(cx: impl OnMainThread, document: &NodeCell) {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     fully_exit_fullscreen(&mut main_thread, document);
 }
 
 /// Fully exits fullscreen the node document of `element` if the element is its fullscreen element.
 pub fn fully_exit_fullscreen_of_element(cx: impl OnMainThread, element: &NodeCell) {
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let (mut main_thread, element) = may_run_script_and_node(cx, element);
     if fullscreen_element(element.document()) == Some(element) {
         fully_exit_fullscreen(&mut main_thread, element.document());
     }
@@ -500,7 +501,7 @@ pub fn fully_exit_fullscreen_of_element(cx: impl OnMainThread, element: &NodeCel
 
 /// The fullscreen part of the removing steps of `removed_node`, an element.
 /// https://fullscreen.spec.whatwg.org/#removing-steps
-pub(super) fn removing_steps(main_thread: &mut MainThread<'_>, removed_node: NodeRef) {
+pub(super) fn removing_steps(main_thread: &mut MayRunScript<'_>, removed_node: NodeRef) {
     // 1. Let document be removedNode’s node document.
     let document = removed_node.document();
 
@@ -547,7 +548,7 @@ pub(super) fn removing_steps(main_thread: &mut MainThread<'_>, removed_node: Nod
 
 /// See [`toggle_fullscreen`].
 pub fn toggle_fullscreen_of(cx: impl OnMainThread, element: &NodeCell) {
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let (mut main_thread, element) = may_run_script_and_node(cx, element);
     toggle_fullscreen(&mut main_thread, element);
 }
 
@@ -599,7 +600,7 @@ pub fn fullscreen_element_and_its_containers(
     request_type: FullscreenRequestType,
     is_requested_element: bool,
 ) -> NodeRef {
-    let (mut main_thread, this) = main_thread_and_node(cx, element);
+    let (mut main_thread, this) = may_run_script_and_node(cx, element);
     // SAFETY: The call is made on the main thread.
     unsafe {
         with_rooted_node_list(|fullscreen_elements| {
@@ -647,7 +648,7 @@ pub fn fullscreen_element_and_its_containers(
 
 /// See [`run_exit_fullscreen_steps`].
 pub fn exit_fullscreen(cx: impl OnMainThread, document: &NodeCell) -> Option<(NodeRef, bool)> {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     run_exit_fullscreen_steps(&mut main_thread, document)
 }
 
@@ -672,7 +673,7 @@ pub fn last_document_to_unfullscreen(cx: impl OnMainThread, document: &NodeCell)
 }
 
 /// Has `document` leave fullscreen, or only its fullscreen element, if it has one.
-fn unfullscreen_with_event(main_thread: &mut MainThread<'_>, document: NodeRef, whole_document: bool) {
+fn unfullscreen_with_event(main_thread: &mut MayRunScript<'_>, document: NodeRef, whole_document: bool) {
     let Some(element) = fullscreen_element(document) else {
         return;
     };
@@ -693,7 +694,7 @@ fn unfullscreen_with_event(main_thread: &mut MainThread<'_>, document: NodeRef, 
 /// Steps 12 and 14 of exiting fullscreen the document.
 /// https://fullscreen.spec.whatwg.org/#exit-fullscreen
 pub fn unfullscreen_documents(cx: impl OnMainThread, document: &NodeCell, resize: bool) {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     // SAFETY: The call is made on the main thread.
     unsafe {
         with_rooted_node_list(|exit_docs| {
@@ -709,7 +710,7 @@ pub fn unfullscreen_documents(cx: impl OnMainThread, document: &NodeCell, resize
 /// https://fullscreen.spec.whatwg.org/#exit-fullscreen
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_unfullscreen_a_descendant_document(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     unfullscreen_with_event(&mut main_thread, document, true);
 }
 
@@ -721,18 +722,10 @@ pub extern "C" fn rust_dom_fullscreen_element(document: EntryNode<'_>) -> RawNul
     fullscreen_element(document).into()
 }
 
-/// Runs the fullscreen steps for `document`.
-/// https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_run_the_fullscreen_steps(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
-    run_the_fullscreen_steps(&mut main_thread, document);
-}
-
 /// Fully exits fullscreen `document`.
 /// https://fullscreen.spec.whatwg.org/#fully-exit-fullscreen
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_fully_exit_fullscreen(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     fully_exit_fullscreen(&mut main_thread, document);
 }

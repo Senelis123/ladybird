@@ -16,12 +16,16 @@ use crate::bindings_hooks::bindings_hooks;
 use crate::css::css_pixels::{CssPixelFraction, CssPixelRect, CssPixels};
 use crate::css::parser::value_parser::IntersectionObserverMargin;
 use crate::dom::cssom_view::{forced_read, host_of, layout_node, principal_box};
+use crate::dom::element::is_intersection_observation_target;
+use crate::dom::element_core::ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks::{self, IntersectionObservationFacts};
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::NodePointer;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rooted_nodes::RootedNodes;
+use crate::dom::tree::shadow_including_inclusive_descendants;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::layout::is_in_skipped_contents;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
@@ -33,7 +37,7 @@ use crate::painting::viewport_mapping::{
     LiveViewportMapping, ResolvedViewportMapping, resolved_viewport_mapping_sampled_at,
 };
 use crate::render_state::DocumentHost;
-use crate::stage::{MainThread, OnMainThread};
+use crate::stage::{MainThread, OnMainThread, ScriptHook};
 
 /// What the geometry of an observer's root and targets is computed from.
 #[derive(Clone, Copy)]
@@ -361,7 +365,7 @@ impl ObserverGeometry {
         view: &ObserverView<'_>,
         visual_animation_sample_time_ns: i64,
     ) -> Option<Self> {
-        let mut main_thread = crate::dom::bindings::main_thread(cx);
+        let mut main_thread = crate::dom::bindings::may_run_script(cx);
         let observer = Observer::of(view, &main_thread);
         let root_node = intersection_root_node(&mut main_thread, facts, &observer)?;
         // NB: The root and the targets may each be in another document than this one, and their boxes are reads of
@@ -804,19 +808,31 @@ impl<'l> CompositorObservations<'l> {
     }
 }
 
+/// Whether `predicate` holds for any of some nodes that the intersection observers of `document` observe with.
+type AnyNodeObservedWith = fn(document: &NodeCell, predicate: &dyn Fn(&NodeCell) -> bool) -> bool;
+
 /// What the bindings do with the IntersectionObserver objects that a document creates for itself. Runs no script.
+///
+/// Only a ScriptHook can run script, or update style or layout.
 pub struct IntersectionObserverHooks {
     /// Start intersection-observing a lazy loading element.
-    pub observe_a_lazy_loading_element: fn(document: &NodeCell, element: &NodeCell),
+    pub observe_a_lazy_loading_element: ScriptHook<fn(document: &NodeCell, element: &NodeCell)>,
     /// Stop intersection-observing a lazy loading element. The document must have observed one.
     pub unobserve_a_lazy_loading_element: fn(document: &NodeCell, element: &NodeCell),
     /// Has the document observe whether the video is in or near the viewport.
-    pub observe_a_video: fn(document: &NodeCell, video: &NodeCell),
+    pub observe_a_video: ScriptHook<fn(document: &NodeCell, video: &NodeCell)>,
     pub unobserve_a_video: fn(document: &NodeCell, video: &NodeCell),
     /// Whether the video is in or near the viewport, or none if no rendering update has observed it yet.
     pub video_is_near_the_viewport: fn(document: &NodeCell, video: &NodeCell) -> Option<bool>,
     /// Whether an intersection observer observes the element.
     pub is_intersection_observation_target: fn(element: &NodeCell) -> bool,
+    /// Whether an intersection observer of the document has targets.
+    pub has_observation_targets: fn(document: &NodeCell) -> bool,
+    pub has_observers: fn(document: &NodeCell) -> bool,
+    /// Whether the predicate holds for a target of an intersection observer of the document.
+    pub any_target: AnyNodeObservedWith,
+    /// Whether the predicate holds for the root of an intersection observer of the document that has targets.
+    pub any_root_of_targets: AnyNodeObservedWith,
     /// Hands each observer of the document that has observation targets, and then each of its live targets, to the
     /// collector. Runs no script.
     pub collect_observers: fn(document: &NodeCell, collector: &mut IntersectionObserverCollector<'_, '_, '_>),
@@ -824,4 +840,45 @@ pub struct IntersectionObserverHooks {
 
 pub(crate) fn intersection_observer_hooks(_: &mut MainThread<'_>) -> &'static IntersectionObserverHooks {
     &bindings_hooks().intersection_observers
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_has_intersection_observation_targets(document: EntryNode<'_>) -> bool {
+    let (mut main_thread, document) = document.enter();
+    has_intersection_observation_targets(&mut main_thread, document)
+}
+
+pub(crate) fn has_intersection_observation_targets(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
+    (intersection_observer_hooks(main_thread).has_observation_targets)(document.cell())
+}
+
+pub(crate) fn observes_intersections_in_other_documents(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
+    (intersection_observer_hooks(main_thread).any_target)(document.cell(), &|target| {
+        NodeRef::from_cell(target, main_thread).document() != document
+    })
+}
+
+/// Whether a target or a root of an intersection observation of the document of `node` is in the subtree of `node`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_observes_intersections_within(node: EntryNode<'_>) -> bool {
+    let (mut main_thread, node) = node.enter();
+    if !(intersection_observer_hooks(&mut main_thread).has_observers)(node.document().cell()) {
+        return false;
+    }
+    // NB: Script may remove many nodes in a row, so this looks for targets and roots in what it removes, not through
+    //     all of them.
+    let mut has_root = false;
+    for descendant in shadow_including_inclusive_descendants(node) {
+        let Some(core) = descendant.element_core() else {
+            continue;
+        };
+        if is_intersection_observation_target(descendant) {
+            return true;
+        }
+        has_root |= core.style_flags() & ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT != 0;
+    }
+    has_root
+        && (intersection_observer_hooks(&mut main_thread).any_root_of_targets)(node.document().cell(), &|root| {
+            is_shadow_including_inclusive_descendant_of(NodeRef::from_cell(root, &main_thread), node)
+        })
 }

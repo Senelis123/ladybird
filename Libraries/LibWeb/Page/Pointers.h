@@ -163,7 +163,8 @@ struct ContextMenuTarget {
 struct ContextMenuText {
     // The raw misspelled word at the mouse, whose reference this holds, or 0 for none.
     FlatPtr misspelled_word { 0 };
-    GC::Ptr<DOM::Range> selected_range;
+    // A range of its own of what is selected where the menu opens, if a text fragment can be generated for it.
+    GC::Ptr<DOM::Range> range_for_text_fragment;
     // Whether something is selected where the menu opens, which has no range where it spans shadow roots.
     bool has_selection { false };
 };
@@ -181,7 +182,6 @@ enum class PressEvent : u8 {
     GoesToContent,
     IsTracked,
     TakesFocus,
-    ChangesKeyboardScrollTarget,
 };
 
 enum class MouseRelease : u8 {
@@ -235,7 +235,7 @@ void web_page_pointers_update_hover(GC::ForeignCell&, MouseContext const&, Hover
 DOM::RustFFI::EventResult web_page_pointers_handle_drag_and_drop(GC::ForeignCell&, MouseContext const&, DragEvent::Type, MouseInput const&, DraggedFile* files, size_t file_count);
 void web_page_pointers_record_mouse_position(GC::ForeignCell&, MouseInput const&, bool handles_outdated_input);
 void web_page_pointers_mouse_state(GC::ForeignCell const&, MouseState&);
-DOM::Node* web_page_pointers_node_at(GC::ForeignCell&, CSSPixelPoint visual_viewport_position);
+i64 web_page_pointers_element_id_at(GC::ForeignCell&, CSSPixelPoint visual_viewport_position);
 DOM::Range* web_page_pointers_dictionary_lookup_range_at(GC::ForeignCell&, CSSPixelPoint visual_viewport_position);
 bool web_page_find_context_menu_target(ContextMenu const&, ContextMenuTarget&);
 void web_page_pointers_select_text_for_context_menu(GC::ForeignCell&, ContextMenu const&, DOM::Node const* link, ContextMenuText&);

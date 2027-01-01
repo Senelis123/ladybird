@@ -9,15 +9,18 @@
 
 use super::LayoutNodeArena;
 use super::math_formatting_context::MathAttributeFacts;
-use super::node_data::{NodeFlag, NodeSlotId};
+use super::node_data::{LayoutStyleRef, NodeFlag, NodeSlotId};
 use super::svg_formatting_context::{FfiFloatPoint, FfiSvgTextPosition, SvgAttributeFacts};
 use super::tree_mutation::{HostCalls, HostWorkDue, OwedHostWork};
 use crate::css::css_pixels::CssPixelPoint;
 use crate::css::style::NaturalSize;
+use crate::css::style::bridge::host_record_identity;
+use crate::css::style::pipeline::Record;
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::host::FfiNaturalSize;
 use crate::render_state::{ArenaChange, DocumentHost, RenderWait};
 use smallvec::SmallVec;
+use std::sync::Arc;
 
 /// One write of the host to a document's layout marks or layout facts, which the render state applies to the arena
 /// before anything that reads it.
@@ -42,6 +45,8 @@ pub(crate) enum LayoutChange {
     },
     /// See [`LayoutNodeArena::mark_boxes_with_position_options_for_layout`].
     RelayoutBoxesWithPositionOptions,
+    /// Whether the default anchor box of each positioned box is clipped by intervening boxes.
+    SetDefaultAnchorsClipped(Box<[(NodeSlotId, bool)]>),
     /// The box takes `marks`.
     MarkBox {
         target: super::tree_update_marks::MarkedBox,
@@ -72,6 +77,10 @@ pub(crate) enum LayoutChange {
         scope_host: Option<StyleNodeID>,
         anchor_name: usize,
         elements: Box<[StyleNodeID]>,
+    },
+    SetAnchorTreeScopes {
+        element: StyleNodeID,
+        scopes: super::AnchorTreeScopes,
     },
     SetImplicitAnchorElement {
         element: StyleNodeID,
@@ -168,21 +177,16 @@ pub(crate) enum LayoutChange {
         kind: super::node_data::CompositorAnimationFrameKind,
         value: bool,
     },
-    /// The row takes the style record `record`, whose payloads `payloads` holds. Where the move changes what layout reads
-    /// of the row's style, the sizes the row and its ancestors cached are measured again.
+    /// The row takes the style `style`. Where the move changes what layout reads of the row's style, the sizes the row
+    /// and its ancestors cached are measured again.
     SetNodeStyle {
         node: NodeSlotId,
-        record: u64,
-        payloads: Option<super::node_data::LayoutStyleRef>,
+        style: Arc<Record>,
     },
-    /// The host's readers of the row hold the style record `record` until the host releases it or the row is freed.
-    PinNodeStyleRecordForHost {
+    /// Whether the row keeps the style it shows, whatever its element holds, until the host gives it another.
+    SetNodeKeepsStyle {
         node: NodeSlotId,
-        record: u64,
-    },
-    /// The host's readers of the row let go of the style record they held.
-    ReleaseNodeStyleRecordPinForHost {
-        node: NodeSlotId,
+        keeps_style: bool,
     },
     /// The document's layout passes, and its layout tree builds where asked, are traced from now on.
     BeginLayoutTrace {
@@ -218,10 +222,12 @@ impl LayoutChange {
             | Self::SetNeedsFullLayoutTreeUpdate
             | Self::RelayoutUsersOfFontLists { .. }
             | Self::RelayoutBoxesWithPositionOptions
+            | Self::SetDefaultAnchorsClipped(_)
             | Self::MarkBox { .. }
             | Self::ApplyLayoutTreeUpdateMark { .. }
             | Self::RecordPartialRelayoutEscape
             | Self::SetAnchorNameElements { .. }
+            | Self::SetAnchorTreeScopes { .. }
             | Self::SetImplicitAnchorElement { .. }
             | Self::SetElementsRelevantToTheUser(_)
             | Self::LayOutSkippedContentsAround { .. }
@@ -242,8 +248,7 @@ impl LayoutChange {
             | Self::RestampTableSpans { .. }
             | Self::RestampFrameSetLayout { .. }
             | Self::SetNodeNeedsCompositorAnimationFrame { .. }
-            | Self::PinNodeStyleRecordForHost { .. }
-            | Self::ReleaseNodeStyleRecordPinForHost { .. }
+            | Self::SetNodeKeepsStyle { .. }
             | Self::BeginLayoutTrace { .. }
             | Self::NameLayoutTraceOwners(_)
             | Self::CounterStyles { .. } => RowWrite::Rows,
@@ -251,8 +256,8 @@ impl LayoutChange {
     }
 
     /// Whether the change may move a fact the host knows of the render state (see
-    /// [`crate::render_state::StateFacts`]). Noting which nodes sit in a focused text control, pinning a row's style
-    /// record and tracing the layout never do.
+    /// [`crate::render_state::StateFacts`]). Noting which nodes sit in a focused text control, having a row keep
+    /// its style and tracing the layout never do.
     pub(crate) fn may_move_facts(&self) -> bool {
         match self {
             Self::MarkBox { marks, .. } => marks.may_lay_out(),
@@ -261,8 +266,7 @@ impl LayoutChange {
             | Self::RecordLastSuccessfulPositionOptions
             | Self::RecordLastRememberedSizes { .. }
             | Self::ForgetRowsEnrolledToRememberTheirSize
-            | Self::PinNodeStyleRecordForHost { .. }
-            | Self::ReleaseNodeStyleRecordPinForHost { .. }
+            | Self::SetNodeKeepsStyle { .. }
             | Self::BeginLayoutTrace { .. }
             | Self::NameLayoutTraceOwners(_) => false,
             _ => true,
@@ -297,6 +301,11 @@ impl LayoutChange {
             Self::VerifyReusedLayouts => arena.verify_reused_layouts(),
             Self::RelayoutUsersOfFontLists { font_lists } => arena.relayout_users_of_font_lists(&font_lists),
             Self::RelayoutBoxesWithPositionOptions => arena.mark_boxes_with_position_options_for_layout(),
+            Self::SetDefaultAnchorsClipped(boxes) => {
+                for (positioned, is_clipped) in boxes {
+                    arena.set_default_anchor_is_clipped(positioned, is_clipped);
+                }
+            }
             Self::MarkBox { target, marks } => marks.apply(arena, target),
             Self::ApplyLayoutTreeUpdateMark { node, mark } => arena.apply_layout_tree_update_mark(node, mark),
             Self::RecordPartialRelayoutEscape => arena.record_partial_relayout_escape(),
@@ -315,6 +324,7 @@ impl LayoutChange {
                 anchor_name,
                 elements,
             } => arena.set_anchor_name_elements(scope_host, anchor_name, elements.iter().copied()),
+            Self::SetAnchorTreeScopes { element, scopes } => arena.set_anchor_tree_scopes(element, scopes),
             Self::SetImplicitAnchorElement { element, anchor } => arena.set_implicit_anchor_element(element, anchor),
             Self::LayOutSkippedContentsAround { node } => {
                 if arena.slot_is_live(node) {
@@ -382,7 +392,10 @@ impl LayoutChange {
             Self::SetNodeNeedsCompositorAnimationFrame { node, kind, value } => {
                 arena.set_node_needs_compositor_animation_frame(node, kind, value);
             }
-            Self::SetNodeStyle { node, record, payloads } => {
+            Self::SetNodeStyle { node, style } => {
+                let record = host_record_identity(&style);
+                debug_assert_ne!(record, 0, "a record that is held keeps its slot");
+                let payloads = Some(LayoutStyleRef::of(style.computed_values().record_groups()));
                 let previous_record = arena.slot_is_live(node).then(|| arena.node_style_record(node));
                 if arena.slot_is_live(node) && arena.node_style_record_is_derived(node) {
                     arena.install_style_record_in_place_of_derived_style(node, record, payloads);
@@ -405,8 +418,7 @@ impl LayoutChange {
                     );
                 }
             }
-            Self::PinNodeStyleRecordForHost { node, record } => arena.pin_node_style_record_for_host(node, record),
-            Self::ReleaseNodeStyleRecordPinForHost { node } => arena.release_node_style_record_pin_for_host(node),
+            Self::SetNodeKeepsStyle { node, keeps_style } => arena.set_node_keeps_style(node, keeps_style),
             Self::BeginLayoutTrace { tree_builds } => arena.layout_trace.begin(tree_builds),
             Self::NameLayoutTraceOwners(names) => arena.name_layout_trace_owners(names),
             Self::CounterStyles { tree_scope, scope } => arena.publish_counter_styles(tree_scope, scope),
@@ -558,8 +570,7 @@ pub(crate) fn relayout_users_of_font_lists(host: &DocumentHost, font_lists: Box<
     queue(host, LayoutChange::RelayoutUsersOfFontLists { font_lists });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_needs_full_layout_tree_update(host: &DocumentHost) {
+pub(crate) fn set_needs_full_layout_tree_update(host: &DocumentHost) {
     queue(host, LayoutChange::SetNeedsFullLayoutTreeUpdate);
 }
 
@@ -654,6 +665,10 @@ pub(crate) fn discard_layout_of_skipped_contents(host: &DocumentHost) {
     }
 }
 
+pub(crate) fn set_default_anchors_clipped(host: &DocumentHost, boxes: Vec<(NodeSlotId, bool)>) {
+    queue(host, LayoutChange::SetDefaultAnchorsClipped(boxes.into_boxed_slice()));
+}
+
 pub(crate) fn set_elements_relevant_to_the_user(host: &DocumentHost, elements: Vec<(StyleNodeID, bool)>) {
     if !elements.is_empty() {
         queue(
@@ -661,6 +676,10 @@ pub(crate) fn set_elements_relevant_to_the_user(host: &DocumentHost, elements: V
             LayoutChange::SetElementsRelevantToTheUser(elements.into_boxed_slice()),
         );
     }
+}
+
+pub(crate) fn set_anchor_tree_scopes(host: &DocumentHost, element: StyleNodeID, scopes: super::AnchorTreeScopes) {
+    queue(host, LayoutChange::SetAnchorTreeScopes { element, scopes });
 }
 
 pub(crate) fn set_implicit_anchor_element(host: &DocumentHost, element: StyleNodeID, anchor: Option<StyleNodeID>) {

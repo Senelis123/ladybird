@@ -21,23 +21,15 @@
 #include <LibGC/DeferGC.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/DOM/EventTarget.h>
-#include <LibWeb/DOM/FragmentSerializationMode.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/TraversalDecision.h>
-#include <LibWeb/TreeNode.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/DOM/NodeType.h>
 
 namespace Web::DOM {
 
 class Document;
-
-}
-
-namespace Web::CSS {
-
-enum class UserSelect : u8;
 
 }
 
@@ -49,31 +41,16 @@ struct SetHTMLOptions;
 
 namespace Web::DOM {
 
-// What the constructors of the classes of nodes whose objects libweb_rust defines (see Rust/src/dom/node_objects.rs)
-// take: C++ only ever constructs a probe of such a class, from which it reads the vtable pointers that Rust writes into
-// every object of the class.
-struct VtableProbe { };
-
-// What the constructors take that construct an element over the prefix libweb_rust made for it (see
-// Rust/src/dom/element_objects.rs): libweb_rust allocated the element, made the part of it that the prefix of its
-// layout class lays out, and C++ constructs the members that come after that, its payload, in place. The constructors
-// of the classes of the prefix leave what libweb_rust owns as it is, and give C++'s own members in the prefix the
-// values libweb_rust gave them.
+// What the constructors of the classes of nodes take, which construct a node over the prefix libweb_rust made for it
+// (see Rust/src/dom/node_objects.rs): they leave what libweb_rust owns as it is, and give C++'s own members in the
+// prefix the values libweb_rust gave them. C++ only constructs the payload of a document this way.
 struct RustMadePrefix { };
 
-// The C++ half of the elements whose objects libweb_rust defines (see DOM/ElementObjects.cpp), which the shells of
-// their classes befriend.
-struct RustElementObjectHooks;
-
-// The same for the nodes other than elements (see DOM/NodeObjects.cpp).
 struct RustNodeObjectHooks;
 
-// Whether T is the C++ shell of a class of nodes whose objects libweb_rust defines whole, as RustObject: it adds no
-// member to the object Rust lays out, has no allocator of its own, so that C++ cannot allocate one, and no destructor
-// that C++ can call, as Rust destroys every one.
-template<typename T, typename RustObject>
-inline constexpr bool is_shell_of_rust_object = sizeof(T) == sizeof(RustObject) && alignof(T) == alignof(RustObject)
-    && !requires { requires IsSame<typename T::gc_allocator_marker, T>; } && !IsDestructible<T>;
+// Registers the hooks of the nodes, for Node.cpp to call at startup. A static object in NodeObjects.cpp can't do it:
+// Nothing else refers to that file, so the linker would leave it out of a program that links LibWeb statically.
+void register_rust_node_object_hooks();
 
 // The DOMException that libweb_rust's answer `validity` says to throw, if any.
 WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity);
@@ -102,14 +79,10 @@ bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T
     return completed_normally(exception, result);
 }
 
-class WEB_API Node : public EventTarget
-    , public TreeNode<Node> {
+class WEB_API Node : public EventTarget {
     GC_CELL(Node, EventTarget);
 
 public:
-    ParentNode* parent_or_shadow_host();
-    ParentNode const* parent_or_shadow_host() const { return const_cast<Node*>(this)->parent_or_shadow_host(); }
-    Node const* parent_or_shadow_host_node() const;
     ParentNode* flat_tree_parent();
     ParentNode const* flat_tree_parent() const { return const_cast<Node*>(this)->flat_tree_parent(); }
     Element* flat_tree_parent_element();
@@ -125,39 +98,20 @@ public:
     bool is_attribute() const { return type() == NodeType::ATTRIBUTE_NODE; }
     bool is_shadow_root() const { return fast_is<ShadowRoot>(); }
 
-    bool is_svg_element() const { return fast_is<SVG::SVGElement>(); }
-    bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
     bool is_mathml_anchor_element() const { return fast_is<MathML::MathMLAnchorElement>(); }
 
     // NOTE: This is intended for the JS bindings.
     u16 node_type() const { return (u16)m_core.node_type; }
 
-    bool is_editable_or_editing_host() const;
-
     bool has_spelling_markers() const { return m_core.flags & RustFFI::NODE_HAS_SPELLING_MARKERS; }
 
-    bool in_editable_subtree() const { return m_core.flags & RustFFI::NODE_IN_EDITABLE_SUBTREE; }
-
-    bool is_html_html_element() const { return fast_is<HTML::HTMLHtmlElement>(); }
     bool is_html_anchor_element() const { return fast_is<HTML::HTMLAnchorElement>(); }
     bool is_html_area_element() const { return fast_is<HTML::HTMLAreaElement>(); }
-    bool is_html_body_element() const { return fast_is<HTML::HTMLBodyElement>(); }
-    bool is_html_button_element() const { return fast_is<HTML::HTMLButtonElement>(); }
-    bool is_html_input_element() const { return fast_is<HTML::HTMLInputElement>(); }
-    bool is_html_link_element() const { return fast_is<HTML::HTMLLinkElement>(); }
-    bool is_html_style_element() const { return fast_is<HTML::HTMLStyleElement>(); }
     bool is_html_iframe_element() const { return fast_is<HTML::HTMLIFrameElement>(); }
-    bool is_navigable_container() const { return fast_is<HTML::NavigableContainer>(); }
-
-    WebIDL::ExceptionOr<GC::Ref<Node>> pre_insert(GC::Ref<Node>, GC::Ptr<Node>);
-    WebIDL::ExceptionOr<GC::Ref<Node>> pre_remove(GC::Ref<Node>);
 
     WebIDL::ExceptionOr<GC::Ref<Node>> append_child(GC::Ref<Node>);
-    WebIDL::ExceptionOr<GC::Ref<Node>> remove_child(GC::Ref<Node>);
 
-    void insert_before(GC::Ref<Node> node, GC::Ptr<Node> child, bool suppress_observers = false);
     void remove(bool suppress_observers = false);
-    void remove_all_children(bool suppress_observers = false);
 
     enum DocumentPosition : u16 {
         DOCUMENT_POSITION_EQUAL = 0,
@@ -169,57 +123,21 @@ public:
         DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32,
     };
 
-    bool is_before(Node const&) const;
-
-    WebIDL::ExceptionOr<GC::Ref<Node>> replace_child(GC::Ref<Node> node, GC::Ref<Node> child);
-
-    WebIDL::ExceptionOr<GC::Ref<Node>> clone_node(GC::Ptr<Document> document = nullptr, bool subtree = false, GC::Ptr<Node> parent = nullptr, GC::Ptr<HTML::CustomElementRegistry> fallback_registry = nullptr) const;
-
-    // NOTE: This is intended for the JS bindings.
-    bool has_child_nodes() const { return has_children(); }
-    GC::RootVector<GC::Ref<Node>> children_as_vector() const;
-
     Utf16String node_name() const;
 
-    Utf16String descendant_text_content() const;
-    Optional<Utf16String> text_content() const;
     WebIDL::ExceptionOr<void> set_text_content(Optional<Utf16String> const&);
-
-    Optional<Utf16String> node_value() const;
 
     GC::Ptr<HTML::LocalNavigable> navigable() const;
 
     Document& document() { return *m_core.document; }
     Document const& document() const { return *m_core.document; }
 
-    // AD-HOC: Version counters of the tree this node is in, for caches that depend on tree structure or contents.
-    //         The DOM tree version moves whenever a node is inserted into or removed from the tree, or an element
-    //         attribute in it changes; the character data version whenever CharacterData in it is modified.
-    //         A connected node's tree is its document; a disconnected node's is the tree under its root. Counting
-    //         per tree keeps a document's churn from invalidating caches keyed on disconnected trees, and vice versa.
-    //         Every bump takes a stamp no other tree has had, so a version remembered from one tree is never
-    //         mistaken for the version of another.
-    u64 dom_tree_version() const;
-    void bump_dom_tree_version();
-
-    GC::Ptr<Document> owner_document() const;
-
     Element const* enclosing_link_element() const;
-
-    Node& shadow_including_root();
-    Node const& shadow_including_root() const
-    {
-        return const_cast<Node*>(this)->shadow_including_root();
-    }
 
     Node& root() { return *m_core.root; }
     Node const& root() const { return *m_core.root; }
 
     bool is_connected() const { return m_core.flags & RustFFI::NODE_IS_CONNECTED; }
-
-    // The node's identity in its document's style engine, which only an element, a text node, a shadow root or a
-    // document takes.
-    [[nodiscard]] CSS::StyleNodeID style_node_id() const { return m_core.style_node_id; }
 
     // Whether this subtree waits to take its place in the style engine's tree, and whether a shadow-including
     // descendant's subtree does. See CSS::take_in_pending_style_arrivals().
@@ -231,34 +149,27 @@ public:
 
     bool inside_blocking_wheel_event_handler() const { return m_core.cpp_flags.inside_blocking_wheel_event_handler; }
 
+    Node* parent() { return m_core.parent.ptr(); }
+    Node const* parent() const { return m_core.parent.ptr(); }
     Node* parent_node() { return parent(); }
     Node const* parent_node() const { return parent(); }
+    Node* first_child() { return m_core.first_child.ptr(); }
+    Node const* first_child() const { return m_core.first_child.ptr(); }
+    Node* next_sibling() { return m_core.next_sibling.ptr(); }
+    Node const* next_sibling() const { return m_core.next_sibling.ptr(); }
+    Node* previous_sibling() { return m_core.previous_sibling.ptr(); }
 
     static constexpr GC::MemberOffset parent_node_offset() { return GC_FIELD_OFFSET(Node, m_core.parent); }
-
-    GC::Ptr<Element> parent_element();
-    GC::Ptr<Element const> parent_element() const;
 
     // Whether the last layout tree build gave this node a box, and whether layout committed geometry for it. Code
     // that only needs to know whether there is a box should ask these instead of reaching for the box. libweb_rust
     // writes both after it changed the boxes they describe, so asking reads the node, not the layout arena.
     [[nodiscard]] bool has_layout_box() const { return m_core.cpp_flags.has_layout_box; }
-    [[nodiscard]] bool may_have_layout_box() const;
     [[nodiscard]] bool is_rendered() const { return m_core.cpp_flags.has_committed_box; }
     void set_needs_layout_update(RustFFI::LayoutUpdateReason);
 
     // Does what a removal does to the layout nodes of this subtree that stay until the parent's layout is rebuilt,
     // while the StyleNodeIDs they are found through are still current.
-
-    // The layout tree update marks live in the layout arena, keyed by the node's identity in the style mirror. A node
-    // the style mirror has not named holds none.
-    [[nodiscard]] bool needs_layout_tree_update() const;
-
-    // The number of animations associated with this node's shadow-including inclusive subtree. A
-    // synchronous read of layout geometry has to catch up the style of a throttled animation that
-    // could change what it sees, and this count answers "there is none in here" for a whole subtree
-    // at once, so a read far away from the page's animations never looks at an animation.
-    [[nodiscard]] u32 associated_animation_count_in_subtree() const { return m_associated_animation_count_in_subtree; }
 
     // Whether the node is of class T, or of a class that descends from it, which its class id tells. See
     // DOM/NodeClassId.h.
@@ -284,16 +195,8 @@ public:
     bool is_scripting_enabled() const;
     bool is_scripting_disabled() const;
 
-    bool is_shadow_including_inclusive_descendant_of(Node const&) const;
-    bool is_shadow_including_inclusive_ancestor_of(Node const&) const;
-
     [[nodiscard]] UniqueNodeID unique_id() const;
     static Node* from_unique_id(UniqueNodeID);
-
-    // NB: Empty if the steps threw.
-    Optional<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
-
-    Utf16String debug_description() const;
 
     size_t length() const;
 
@@ -310,45 +213,8 @@ public:
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
     bool is_default_namespace(Optional<Utf16View> namespace_) const;
 
-    GC::Ptr<ShadowRoot> containing_shadow_root();
-    GC::Ptr<ShadowRoot const> containing_shadow_root() const
-    {
-        return const_cast<Node*>(this)->containing_shadow_root();
-    }
-
 protected:
-    struct RareData {
-        AK_ALLOC_WITH_KMALLOC;
-
-        virtual ~RareData();
-        virtual void visit_edges(Cell::Visitor&);
-        virtual size_t external_memory_size() const;
-
-        // https://dom.spec.whatwg.org/#registered-observer-list
-        // NB: libweb_rust owns and traces the list, at RustFFI::RARE_DATA_REGISTERED_OBSERVER_LIST_OFFSET, see
-        //     Rust/src/dom/mutation_observers.rs.
-        RustFFI::RegisteredObserverList registered_observer_list {};
-
-        // The state Rust keeps for the node, such as the collections it keeps and its form owner.
-        // NB: libweb_rust owns and traces the extras, at RustFFI::RARE_DATA_EXTRAS_OFFSET, see
-        //     Rust/src/dom/rare_extras.rs.
-        RustFFI::RareExtrasField rust_extras {};
-
-        GC::Member<Bindings::RustInterfaceCell> child_nodes;
-        GC::Member<Bindings::RustInterfaceCell> children;
-    };
-
-    explicit Node(VtableProbe);
     explicit Node(RustMadePrefix);
-
-    virtual OwnPtr<RareData> create_rare_data() const;
-    RareData& ensure_rare_data() const;
-    RareData* rare_data() { return m_rare_data; }
-    RareData const* rare_data() const { return m_rare_data; }
-
-    virtual void visit_edges(Cell::Visitor&) override;
-    virtual void finalize() override;
-    virtual size_t external_memory_size() const override;
 
     // The tree state of the node, whose layout libweb_rust defines (see Rust/src/dom/node_core.rs), which reads it in
     // place.
@@ -357,6 +223,7 @@ protected:
         RustFFI::NodeCore m_core;
     };
 
+    // The number of animations associated with this node's shadow-including inclusive subtree.
     // NB: libweb_rust keeps the count, see Rust/src/dom/links.rs.
     u32 m_associated_animation_count_in_subtree { 0 };
     // The slot of the node directory that names the node by its unique id, or 0 before anything asked for the id.
@@ -364,19 +231,11 @@ protected:
     u32 m_node_directory_slot { 0 };
 
 private:
-    friend class TreeNode<Node>;
     friend class RustDOMHooks;
     friend struct RustNodeObjectHooks;
-    friend struct RustElementObjectHooks;
 
-    // Visits the cells the members in the opaque slots of the node's prefixes hold (see Rust/src/dom/prefix.rs), for
-    // libweb_rust, which traces the rest of the nodes whose objects it defines.
-    void visit_cxx_slot_edges(Cell::Visitor&);
-
-    RustFFI::NodeCore& tree_node_links() { return m_core; }
-    RustFFI::NodeCore const& tree_node_links() const { return m_core; }
-
-    mutable OwnPtr<RareData> m_rare_data;
+    // The state that few nodes have, or null, which only libweb_rust reads and writes, see Rust/src/dom/rare_data.rs.
+    void* m_rare_data { nullptr };
 };
 
 WEB_API Utf16String document_type_public_id(DocumentType const&);
@@ -390,132 +249,5 @@ static_assert(GC::Cell::embedder_flags_offset() == offsetof(RustFFI::WrappablePr
 static_assert(GC::Cell::embedder_type_id_offset() == offsetof(RustFFI::WrappablePrefix, class_id));
 static_assert(Bindings::Wrappable::main_world_wrapper_offset() == offsetof(RustFFI::WrappablePrefix, main_world_wrapper));
 static_assert(Bindings::Wrappable::main_world_wrapper_offset() >= sizeof(GC::Cell));
-
-}
-
-namespace GC {
-
-// The size of a class C without the padding at its end, which is where the Itanium C++ ABI places what follows an object
-// of C as a base class or as a [[no_unique_address]] member: the size that Clang's __datasizeof gives, which other
-// compilers lack. The Microsoft C++ ABI places nothing in the tail padding of a base class, so there it is the size of C.
-template<typename C>
-consteval size_t size_without_tail_padding()
-{
-#if defined(AK_OS_WINDOWS)
-    return sizeof(C);
-#else
-    if constexpr (__is_abstract(C)) {
-        struct Probe : C {
-            char after;
-        };
-        return offsetof(Probe, after);
-    } else {
-        struct Probe {
-            NO_UNIQUE_ADDRESS C object;
-            char after;
-        };
-        return offsetof(Probe, after);
-    }
-#endif
-}
-
-#if defined(AK_OS_WINDOWS)
-namespace Detail {
-
-struct TailPaddingProbeBase {
-    virtual ~TailPaddingProbeBase() = default;
-    u64 word;
-    u8 byte;
-};
-
-struct TailPaddingProbe : TailPaddingProbeBase {
-    u8 after;
-};
-
-// NB: A member of a derived class comes after all of its base class, so size_without_tail_padding() is the size.
-static_assert(offsetof(TailPaddingProbe, after) == sizeof(TailPaddingProbeBase));
-
-}
-#endif
-
-// Constructs the payload of a node whose prefix libweb_rust made, with the id of its class (see DOM/NodeClassId.h).
-// Every cell class befriends it, so it can name the overrides a class keeps private.
-template<typename T>
-requires(IsBaseOf<Web::DOM::Node, T>)
-struct CellConstructionHook<T> {
-    // Whether T adds nothing to L, the class whose prefix lays it out, that C++ runs as it makes, traces, clones,
-    // finalizes or measures a node: no member, and no override of the functions that do so. libweb_rust can then make
-    // a node of T as one of L, see Rust/src/dom/element_objects.rs. Every cell class befriends this, so the check can
-    // name the overrides a class keeps private. NB: C++ can place a member of T in the padding at the end of L, where
-    //     it leaves the size alone, so the sizes without that padding are compared as well.
-    template<typename L>
-    static constexpr bool adds_nothing_to()
-    {
-        static_assert(IsBaseOf<L, T>);
-        constexpr bool keeps_initialize_element = [] {
-            if constexpr (IsBaseOf<Web::DOM::Element, L>)
-                return IsSame<decltype(&T::initialize_element), decltype(&L::initialize_element)>;
-            else
-                return true;
-        }();
-        return sizeof(T) == sizeof(L) && size_without_tail_padding<T>() == size_without_tail_padding<L>() && alignof(T) == alignof(L)
-            && IsSame<decltype(&T::visit_edges), decltype(&L::visit_edges)>
-            && IsSame<decltype(&T::finalize), decltype(&L::finalize)>
-            && IsSame<decltype(&T::external_memory_size), decltype(&L::external_memory_size)>
-            && keeps_initialize_element;
-    }
-
-    // The RustFFI::NODE_OBJECT_* bits of T, a class of nodes with a payload after the prefix of L, its layout class:
-    // which of the functions that trace, measure and finalize a node T or a class between L and T overrides, which
-    // libweb_rust then calls for every node of T. NB: C++ cannot tell whether the members of T beyond L are trivially
-    //     destructible while the destructor of L is virtual, so the destructor of every node with a payload runs.
-    template<typename L>
-    static constexpr u32 payload_flags()
-    {
-        static_assert(IsBaseOf<L, T> && !adds_nothing_to<L>());
-        using namespace Web::DOM::RustFFI;
-        u32 flags = NODE_OBJECT_HAS_PAYLOAD;
-        if (!IsSame<decltype(&T::visit_edges), decltype(&L::visit_edges)>)
-            flags |= NODE_OBJECT_PAYLOAD_HAS_EDGES;
-        if (!IsSame<decltype(&T::external_memory_size), decltype(&L::external_memory_size)>)
-            flags |= NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY;
-        if (!IsSame<decltype(&T::finalize), decltype(&L::finalize)>)
-            flags |= NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE;
-        return flags;
-    }
-
-    // Whether the constructor that makes a node of T over the prefix libweb_rust made is one C++ can call here.
-    static constexpr bool constructs_over_rust_made_prefix = requires(void* storage) { ::new (storage) T(Web::DOM::RustMadePrefix {}); };
-
-    // Constructs the payload of `node`, a new node of T whose prefix libweb_rust made as `prefix` describes (see
-    // Web::DOM::RustMadePrefix), with the constructor that takes `prefix` and `args`, as Heap::allocate() constructs a
-    // cell: with collections deferred until the constructor is done, so that none traces a payload half made.
-    template<typename... Args>
-    static T& construct_payload_over(Web::DOM::Node& node, Web::DOM::RustMadePrefix prefix, Args&&... args)
-    {
-        static_assert(T::cell_kind_for_class == CellKind::Other, "libweb_rust makes a node a cell of GC::CellKind::Other");
-        // NB: libweb_rust wrote the id of T's class into the prefix, see NodeClassTraits<T>::id. DOM/NodeObjects.cpp
-        //     checks that DOM/NodeClasses.json has T under the class it derives from.
-        static_assert(Web::DOM::HasNodeClassId<T>, "DOM/NodeClasses.json must list every class of nodes");
-        DeferGC defer_gc { node.heap() };
-        return *::new (static_cast<void*>(&node)) T(prefix, forward<Args>(args)...);
-    }
-
-    // construct_payload_over() for a prefix that libweb_rust made as for every new node of T, which for an element
-    // includes the custom element state "undefined".
-    template<typename... Args>
-    static T& construct_payload(Web::DOM::Node& node, Args&&... args)
-    {
-        return construct_payload_over(node, Web::DOM::RustMadePrefix {}, forward<Args>(args)...);
-    }
-
-    // Gives `probe`, a probe of T that C++ constructed (see Web::DOM::VtableProbe), the id of its class, which
-    // libweb_rust checks.
-    static void give_class_id_to_probe(T& probe)
-    {
-        static_assert(Web::DOM::HasNodeClassId<T>, "DOM/NodeClasses.json must list every class of nodes");
-        static_cast<Web::Bindings::Wrappable&>(probe).set_node_class_id(Web::DOM::NodeClassTraits<T>::id);
-    }
-};
 
 }

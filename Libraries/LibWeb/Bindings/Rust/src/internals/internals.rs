@@ -45,16 +45,18 @@ use crate::bindings::global_object::{
     CppWindow, realm_window_associated_document, window_cell_of_global_object, window_from_global_object,
 };
 use crate::bindings::interface::{
-    InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context, wrap,
+    InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, with_temporary_execution_context, wrap,
 };
-use crate::bindings::promise::{OnceSteps, promise_from_abi, promise_object};
+use crate::bindings::promise::{OnceSteps, WaitingSteps, promise_from_abi, promise_object};
 use crate::bindings::world::{
     self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue, ValueOfOtherWorlds, with_call_context,
 };
 use crate::bindings::world_realms::{principal_realm_of_window, realm_execution_context_of_world_for_window};
 use crate::bindings::wrapper_world::extension_world;
+use crate::compositor_connection::CompositorContext;
 use crate::css::font_computer::FontComputerRef;
 use crate::css::font_face::FontFace;
+use crate::dom::abstract_range::cell_of_range;
 use crate::dom::document::{CppDocument, document_of};
 use crate::dom::document_or_shadow_root::query_selector_all_nodes;
 use crate::dom::element::CppElement;
@@ -66,7 +68,7 @@ use crate::geolocation::geolocation_coordinates::GeolocationCoordinates;
 use crate::geolocation::geolocation_position_error_code::GeolocationPositionErrorCode;
 use crate::geometry::dom_point_read_only::DOMPointReadOnly;
 use crate::geometry::dom_rect::DOMRect;
-use crate::html::animation_frame_callbacks::web_html_global_scope_has_animation_frame_callbacks;
+use crate::html::animation_frame_callbacks::has_animation_frame_callbacks;
 use crate::html::autoplay::{AutoplayPolicy, set_autoplay_policy};
 use crate::html::console_input_completion;
 use crate::html::decoded_image_data::{animated_facts_for_testing, data_from_ref};
@@ -95,6 +97,10 @@ use crate::page::media_context_menu::{
 use crate::page::media_elements::document_is_playing_audio;
 use crate::page::state::{PageState, PageStateRef};
 use crate::page::text_services::{TextService, editing_services};
+use crate::permissions::permissions::PermissionName;
+use crate::permissions_api::permission_status::PermissionState;
+use crate::permissions_api::permission_store::cached_origins_for_testing;
+use crate::permissions_api::permissions::{DeviceIsNamed, request_permission_to_use};
 use crate::service_worker::service_worker::ServiceWorker;
 use crate::streams::readable_stream::ReadableStream;
 use crate::web_assembly::is_object_of_webassembly;
@@ -108,7 +114,6 @@ use crate::webdriver::json::{
     json_clone_steps, json_node_steps,
 };
 use crate::xhr::xml_http_request::XMLHttpRequest;
-use libweb_rust::AnimationRecordRef;
 use libweb_rust::dom::collection::has_valid_cache;
 use libweb_rust::dom::node_directory::live_node_from_unique_id;
 use libweb_rust::editing::document_editing::{EDITING_SERVICE_SPELL_CHECKING, EDITING_SERVICE_WRITING_SUGGESTIONS};
@@ -116,6 +121,7 @@ use libweb_rust::editing::spelling;
 use libweb_rust::web_animations::{
     self, TimelineDescription, TimelineRecordRef, associated_animations, pseudo_element_name,
 };
+use libweb_rust::{AnimationRecordRef, domurl};
 
 #[repr(u8)]
 #[derive(Clone, Copy)]
@@ -297,7 +303,6 @@ unsafe extern "C" {
 
     /// A reference to the text of the JSON value that the steps append.
     fn web_internals_json_text(context: *mut c_void, steps: JsonCloneSteps) -> usize;
-    fn web_internals_tear_down_layout_tree(window: *mut c_void);
     fn web_internals_did_receive_reference_test_metadata(
         window: *mut c_void,
         context: *mut c_void,
@@ -385,7 +390,6 @@ unsafe extern "C" {
     ) -> bool;
     fn web_internals_simulate_drag_move(window: *mut c_void, x: f64, y: f64);
     fn web_internals_simulate_drop(window: *mut c_void, x: f64, y: f64);
-    fn web_internals_set_accessibility_focus_target(element: *mut c_void);
     fn web_internals_set_accessibility_interested(window: *mut c_void);
     fn web_internals_set_listen_for_dom_mutations(window: *mut c_void);
     fn web_internals_clear_storage_for_testing(window: *mut c_void, kind: usize);
@@ -393,6 +397,7 @@ unsafe extern "C" {
     safe fn web_internals_set_http_memory_cache_enabled(enabled: bool) -> bool;
     fn web_internals_compiled_script_cache_contains(window: *mut c_void, url: usize) -> bool;
     fn web_internals_set_disk_cache_enabled_for_navigations(window: *mut c_void, enabled: bool) -> bool;
+    safe fn web_internals_disconnect_from_request_server();
     fn web_internals_simulate_request_server_connection_loss(window: *mut c_void);
     fn web_internals_send_bad_ipc_message_for_testing(
         exception: *mut HookException,
@@ -475,9 +480,6 @@ unsafe extern "C" {
     fn web_internals_last_frame_keyboard_scroll_state_is_current(window: *mut c_void) -> bool;
     safe fn web_internals_release_held_frame();
     fn web_internals_rendering_update_holds_tasks_of(document: *mut c_void) -> bool;
-    fn web_internals_run_empty_animation_style_update_for_testing(window: *mut c_void) -> bool;
-    fn web_internals_request_reentrant_animation_style_flush_for_testing(window: *mut c_void, node: *mut c_void);
-    fn web_internals_request_full_layout_tree_update(window: *mut c_void);
     fn web_internals_did_finish_test(window: *mut c_void, text: usize);
     fn web_internals_force_incompatible_visual_context_tree_rebuild(window: *mut c_void);
     fn web_internals_set_force_dark_enabled(window: *mut c_void, enabled: bool);
@@ -519,7 +521,6 @@ unsafe extern "C" {
         time_zone: usize,
         previous_time_zone: &mut usize,
     ) -> bool;
-    fn web_internals_generate_text_fragment_url(window: *mut c_void, range: *mut c_void, current_url: usize) -> usize;
     fn web_internals_current_caret_rect(window: *mut c_void) -> *mut c_void;
     fn web_internals_grant_transient_activation(window: *mut c_void);
     fn web_internals_set_blocks_pop_ups(window: *mut c_void, blocks: bool);
@@ -537,8 +538,6 @@ unsafe extern "C" {
         has_cookie: &mut bool,
     ) -> bool;
     fn web_internals_set_environments_top_level_url(window: *mut c_void, url: usize);
-    fn web_internals_request_permission(exception: *mut HookException, window: *mut c_void, name: usize)
-    -> *mut c_void;
     fn web_internals_set_permission(window: *mut c_void, name: usize, state: usize) -> *mut c_void;
     fn web_internals_request_display_capture(
         exception: *mut HookException,
@@ -547,7 +546,6 @@ unsafe extern "C" {
         windows: bool,
     ) -> *mut c_void;
     fn web_internals_advance_permission_clock(window: *mut c_void, milliseconds: u64) -> *mut c_void;
-    fn web_internals_permission_cache_origins(strings: *mut c_void, append: unsafe extern "C" fn(*mut c_void, usize));
     fn web_internals_decoded_image_frame_size(image: *mut c_void) -> usize;
     fn web_internals_dispatch_user_activated_event(
         exception: *mut HookException,
@@ -1002,9 +1000,7 @@ pub(super) fn page(cx: &BrandedCallContext<'_>) -> PageStateRef {
 fn promise_of_steps<'w>(cx: &BrandedCallContext<'w>, wait: impl FnOnce(OnceSteps)) -> world::Promise<'w> {
     let pending = PendingAnswer::new(cx);
     let promise = pending.promise;
-    wait(OnceSteps::new(cx.vm(), pending, |vm, pending| {
-        pending.resolve(vm, Value::UNDEFINED);
-    }));
+    wait(OnceSteps::new(cx.vm(), TestRequestSettled { pending }));
     promise.load_as_operation_result(cx)
 }
 
@@ -1148,8 +1144,7 @@ impl Internals {
         };
 
         let incremental = dump_layout_tree();
-        // SAFETY: The window is live.
-        unsafe { web_internals_tear_down_layout_tree(self.window.as_ptr()) };
+        render_state_testing::tear_down_layout_tree(&*cx, document.cell());
         let full = dump_layout_tree();
 
         let report = Object::create(cx.vm(), cx.realm(), None);
@@ -1409,12 +1404,7 @@ impl Internals {
         url: UsvString,
     ) -> WebIdlResult<world::Value<'w>> {
         let url = Utf16String::from(url);
-        let type_error = |message: &str| {
-            Exception::type_error(&format!(
-                "{message}: '{}'",
-                ak::Utf16View::from(url.as_units()).to_utf8()
-            ))
-        };
+        let type_error = |message: &str| Exception::type_error(&format!("{message}: '{}'", url.to_utf8()));
         let document = document(cx);
         let parsed_url = document
             .encoding_parse_url(&url)
@@ -1856,11 +1846,8 @@ impl Internals {
     }
 
     pub(crate) fn has_animation_frame_callbacks(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
-        let window = window_cell_of_global_object(cx.realm().global_object()).expect("the global object is a Window");
-        // SAFETY: The global object keeps its Window alive.
-        Ok(web_html_global_scope_has_animation_frame_callbacks(unsafe {
-            window.cast().as_ref()
-        }))
+        let window = window_from_global_object(cx.realm().global_object()).expect("the global object is a Window");
+        Ok(has_animation_frame_callbacks(&window))
     }
 
     pub(crate) fn web_content_process_id(&self, _cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
@@ -1892,6 +1879,21 @@ impl Internals {
 
     pub(crate) fn disconnect_image_decoder(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         web_internals_disconnect_image_decoder();
+        Ok(())
+    }
+
+    pub(crate) fn disconnect_compositor(
+        &self,
+        _: &BrandedCallContext<'_>,
+        including_workers: bool,
+    ) -> WebIdlResult<()> {
+        if including_workers {
+            libweb_rust::compositor::registered_resources::close_connections_of_every_thread();
+        } else if let Some(connection) = CompositorContext::of(self.window.associated_document().cell().into())
+            .and_then(|context| context.connection)
+        {
+            connection.lose_compositor();
+        }
         Ok(())
     }
 
@@ -2213,8 +2215,12 @@ impl Internals {
         Ok(())
     }
 
-    pub(crate) fn close_tab_through_ui_process(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        request(cx, "close-tab", []);
+    pub(crate) fn close_tab_through_ui_process(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        prompt_to_unload: bool,
+    ) -> WebIdlResult<()> {
+        request(cx, "close-tab", [text(prompt_to_unload)]);
         Ok(())
     }
 
@@ -3064,11 +3070,10 @@ impl Internals {
 
     pub(crate) fn set_accessibility_focus_target(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         element: CppInterface,
     ) -> WebIdlResult<()> {
-        // SAFETY: The element is live.
-        unsafe { web_internals_set_accessibility_focus_target(element.cell().as_ptr()) };
+        dom_bindings::set_accessibility_focus_target(cx, node_of_wrapper(element).cell());
         Ok(())
     }
 
@@ -3124,6 +3129,11 @@ impl Internals {
     ) -> WebIdlResult<bool> {
         // SAFETY: The window is live.
         Ok(unsafe { web_internals_set_disk_cache_enabled_for_navigations(self.window.as_ptr(), enabled) })
+    }
+
+    pub(crate) fn disconnect_from_request_server(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        web_internals_disconnect_from_request_server();
+        Ok(())
     }
 
     pub(crate) fn simulate_request_server_connection_loss(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
@@ -3812,10 +3822,12 @@ impl Internals {
 
     pub(crate) fn run_empty_animation_style_update_for_testing(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
     ) -> WebIdlResult<bool> {
-        // SAFETY: The window is live.
-        Ok(unsafe { web_internals_run_empty_animation_style_update_for_testing(self.window.as_ptr()) })
+        Ok(web_animations::run_empty_animation_style_update_for_testing(
+            cx,
+            self.window.associated_document().cell(),
+        ))
     }
 
     pub(crate) fn arm_compositor_animation_timers_for_testing(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
@@ -3846,22 +3858,15 @@ impl Internals {
 
     pub(crate) fn request_reentrant_animation_style_flush_for_testing(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         node: CppInterface,
     ) -> WebIdlResult<()> {
-        // SAFETY: The window and the node are live.
-        unsafe {
-            web_internals_request_reentrant_animation_style_flush_for_testing(
-                self.window.as_ptr(),
-                node.cell().as_ptr(),
-            );
-        }
+        web_animations::request_reentrant_animation_style_flush_for_testing(cx, node_of_wrapper(node).cell());
         Ok(())
     }
 
-    pub(crate) fn request_full_layout_tree_update(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe { web_internals_request_full_layout_tree_update(self.window.as_ptr()) };
+    pub(crate) fn request_full_layout_tree_update(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        render_state_testing::request_full_layout_tree_update(cx, document(cx).cell());
         Ok(())
     }
 
@@ -4389,20 +4394,15 @@ impl Internals {
 
     pub(crate) fn generate_text_fragment_url(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         range: Ref<Range>,
         current_url: UsvString,
     ) -> WebIdlResult<Option<Utf16String>> {
         let current_url = Utf16String::from(current_url);
-        // SAFETY: The window and the range are live, the URL is lent for the call, and the callee gives up the
-        // string, if any.
-        Ok(unsafe {
-            nullable_string(web_internals_generate_text_fragment_url(
-                self.window.as_ptr(),
-                cell_into_abi(range),
-                current_url.raw_identity(),
-            ))
-        })
+        let document = self.window.associated_document();
+        let url = domurl::parse(current_url.as_units(), None, None)
+            .and_then(|url| dom_bindings::generate_text_fragment_url(cx, document.cell(), cell_of_range(&range), url));
+        Ok(url.map(|url| Utf16String::from_ascii(url.as_str().as_bytes())))
     }
 
     pub(crate) fn complete_console_input(
@@ -4452,6 +4452,15 @@ impl Internals {
     pub(crate) fn set_blocks_pop_ups(&self, _: &BrandedCallContext<'_>, blocks: bool) -> WebIdlResult<()> {
         // SAFETY: The window is live.
         unsafe { web_internals_set_blocks_pop_ups(self.window.as_ptr(), blocks) };
+        Ok(())
+    }
+
+    pub(crate) fn set_blocks_pop_ups_through_ui_process(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        blocks: bool,
+    ) -> WebIdlResult<()> {
+        request(cx, "set-blocks-pop-ups", [text(blocks)]);
         Ok(())
     }
 
@@ -4575,14 +4584,27 @@ impl Internals {
         cx: &mut BrandedCallContext<'w>,
         name: Utf16String,
     ) -> WebIdlResult<world::Promise<'w>> {
-        let mut exception = HookException::new();
-        // SAFETY: The window is live, the slot holds no exception, and the name is lent for the call.
-        let promise =
-            unsafe { web_internals_request_permission(&raw mut exception, self.window.as_ptr(), name.raw_identity()) };
-        if promise.is_null() {
-            return Err(hook_exception(cx.vm(), &mut exception));
-        }
-        Ok(cpp_promise(cx, promise))
+        let Some(name) = PermissionName::from_name(&name) else {
+            return Err(Exception::type_error("Unknown permission"));
+        };
+        let pending = PendingAnswer::new(cx);
+        let settings = self.window.relevant_settings_object();
+        request_permission_to_use(
+            cx.vm(),
+            name,
+            &settings,
+            DeviceIsNamed::No,
+            pending,
+            |vm, pending, state| {
+                let state = match state {
+                    PermissionState::Granted => "granted",
+                    PermissionState::Denied => "denied",
+                    PermissionState::Prompt => "prompt",
+                };
+                pending.resolve(vm, Utf16String::from_utf8(state));
+            },
+        );
+        Ok(pending.promise.load_as_operation_result(cx))
     }
 
     pub(crate) fn set_permission<'w>(
@@ -4625,10 +4647,7 @@ impl Internals {
     }
 
     pub(crate) fn permission_cache_origins(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
-        let mut strings: Vec<Utf16String> = Vec::new();
-        // SAFETY: The strings are lent for the call.
-        unsafe { web_internals_permission_cache_origins((&raw mut strings).cast(), append_string) };
-        Ok(strings)
+        Ok(cached_origins_for_testing())
     }
 
     pub(crate) fn decoded_image_frame_size(
@@ -5035,5 +5054,17 @@ impl Internals {
         // SAFETY: The window is live.
         let realm = unsafe { principal_realm_of_window(window(cx)) };
         Ok(stream_of_bytes(cx.vm(), realm, bytes.as_bytes(), pull_size))
+    }
+}
+
+/// Resolve the pending request for Internals.
+#[derive(Clone, Trace)]
+struct TestRequestSettled {
+    pending: PendingAnswer,
+}
+
+impl WaitingSteps for TestRequestSettled {
+    fn run(self, vm: &Vm) {
+        self.pending.resolve(vm, Value::UNDEFINED);
     }
 }

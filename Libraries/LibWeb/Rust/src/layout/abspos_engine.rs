@@ -200,6 +200,13 @@ impl<'a> OutOfFlowBox<'a> {
     }
 }
 
+/// What references an anchor by its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnchorNameSource {
+    PositionAnchor,
+    AnchorFunction,
+}
+
 /// An element or pseudo-element that may be an anchor, with the box it would anchor with.
 #[derive(Clone, Copy)]
 struct AnchorCandidate {
@@ -510,7 +517,11 @@ impl AbsposEngine<'_> {
     fn default_anchor(&self, positioned_box: Node) -> Option<Node> {
         let style = self.style(positioned_box);
         match style.anchor().position_anchor_type {
-            3 => self.anchor_lookup(positioned_box, style.position_anchor_name()),
+            3 => self.anchor_lookup(
+                positioned_box,
+                style.position_anchor_name(),
+                AnchorNameSource::PositionAnchor,
+            ),
             0 if style.anchor().position_area.as_slice().is_empty() => None,
             0 | 2 => {
                 let arena = self.pass.arena();
@@ -523,13 +534,50 @@ impl AbsposEngine<'_> {
         }
     }
 
-    /// The box `anchor_name` names for `positioned_box`.
+    /// Whether the position or size of `positioned_box` depends on its default anchor box, where it has one.
+    fn references_default_anchor(&self, positioned_box: Node) -> bool {
+        let style = StyleValues::for_node(&self.pass, positioned_box);
+        if !style.anchor().position_area.as_slice().is_empty()
+            || style.justify_self() == justify_self::ANCHOR_CENTER
+            || style.align_self() == align_self::ANCHOR_CENTER
+        {
+            return true;
+        }
+        let insets = [
+            style.inset_top(),
+            style.inset_right(),
+            style.inset_bottom(),
+            style.inset_left(),
+        ];
+        let sizes = [
+            style.unresolved_width(),
+            style.unresolved_min_width(),
+            style.unresolved_max_width(),
+            style.unresolved_height(),
+            style.unresolved_min_height(),
+            style.unresolved_max_height(),
+        ];
+        let margins = [
+            style.unresolved_margin_top(),
+            style.unresolved_margin_right(),
+            style.unresolved_margin_bottom(),
+            style.unresolved_margin_left(),
+        ];
+        insets.iter().any(|inset| inset.references_default_anchor())
+            || sizes.iter().any(|size| size.references_default_anchor())
+            || margins
+                .iter()
+                .filter_map(|margin| margin.length_percentage())
+                .any(|margin| margin.references_default_anchor())
+    }
+
+    /// The box `anchor_name`, which `source` references, names for `positioned_box`.
     ///
-    /// https://drafts.csswg.org/css-shadow-1/#tree-scoped-name
-    /// An anchor name is tree-scoped: the search starts in the tree scope the querying element is
-    /// in, and when that is a shadow tree and nothing acceptable is found there, it continues in the
-    /// tree scope of the shadow host, up to the document tree.
-    fn anchor_lookup(&self, positioned_box: Node, anchor_name: usize) -> Option<Node> {
+    /// https://drafts.csswg.org/css-anchor-position-1/#name
+    /// An anchor name is a loosely matched tree-scoped name: the search starts in the tree scope of the reference, and
+    /// when that is a shadow tree and nothing acceptable is found there, it continues in the tree scope of the shadow
+    /// host, up to the document tree.
+    fn anchor_lookup(&self, positioned_box: Node, anchor_name: usize, source: AnchorNameSource) -> Option<Node> {
         let arena = self.pass.arena();
         // A pseudo-element queries from its generator. Any other anonymous box stands for no element
         // and has no tree scope to search.
@@ -543,11 +591,25 @@ impl AbsposEngine<'_> {
         let querier_scope_start = if is_pseudo_element {
             Some(querying_element)
         } else {
-            arena.style_node_parent(querying_element)
+            arena.style_node_flat_tree_parent(querying_element)
         };
         let containing_block = arena.node_containing_block_if_live(positioned_box)?;
-        let mut scope_host = arena.tree_scope_host(querying_element);
-        loop {
+        // FIXME: An anchor function, and the position-anchor of a pseudo-element, are also in the tree scope that their
+        //        declaration was written in. Until then, those of a pseudo-element of a shadow host that find nothing in
+        //        the tree scope of the host are in the tree that it hosts, as with :host::before.
+        let hosts_shadow_tree =
+            |element| arena.with_style_store(|engine| engine.shadow_root_and_assigned_nodes(element).0.is_some());
+        let hosted_scope = (is_pseudo_element && hosts_shadow_tree(querying_element)).then_some(Some(querying_element));
+        let first_scope = match source {
+            AnchorNameSource::PositionAnchor if !is_pseudo_element => {
+                arena.tree_scope_host_of_position_anchor(querying_element)
+            }
+            _ => arena.tree_scope_host(querying_element),
+        };
+        let scopes_around = std::iter::successors(Some(first_scope), |&scope_host| {
+            scope_host.map(|scope_host| arena.tree_scope_host(scope_host))
+        });
+        for scope_host in scopes_around.chain(hosted_scope) {
             // https://drafts.csswg.org/css-anchor-position-1/#anchor-scope
             // NB: An anchor-scope element both keeps the matching anchor names of its subtree from everything outside
             //     it, and limits lookups from its descendants to anchors inside it. So an anchor is visible exactly
@@ -600,8 +662,8 @@ impl AbsposEngine<'_> {
             if let Some(found) = found {
                 return Some(found.row);
             }
-            scope_host = arena.tree_scope_host(scope_host?);
         }
+        None
     }
 
     /// Whether the anchor candidate `a` comes before `b` in tree order, where a pseudo-element comes in its place among
@@ -652,8 +714,8 @@ impl AbsposEngine<'_> {
         })
     }
 
-    /// The nearest inclusive ancestor of `element` whose anchor-scope covers `anchor_name`, among the elements of the
-    /// tree scope `scope_host` names.
+    /// The nearest inclusive flat tree ancestor of `element` whose anchor-scope covers `anchor_name`, where that was
+    /// declared in the tree scope `scope_host` names.
     /// https://drafts.csswg.org/css-anchor-position-1/#anchor-scope
     fn nearest_anchor_scope(
         &self,
@@ -670,12 +732,12 @@ impl AbsposEngine<'_> {
                 // The <anchor-name> represents a strictly matched tree-scoped name, i.e. it can only match against
                 // anchor names in the same shadow tree.
                 if (anchor.anchor_scope_all || anchor.anchor_scope_names.raws().contains(&anchor_name))
-                    && arena.tree_scope_host(current) == scope_host
+                    && arena.tree_scope_host_of_anchor_scope(current) == scope_host
                 {
                     return Some(current);
                 }
             }
-            candidate = arena.style_node_parent(current);
+            candidate = arena.style_node_flat_tree_parent(current);
         }
         None
     }
@@ -1043,8 +1105,16 @@ impl AbsposEngine<'_> {
         entry_coordinate_space_box: Node,
     ) -> (Option<formatting_context::ResolvedAnchorInsets>, AnchorResolutionState) {
         let facts = self.facts(node);
-        if containing_block.is_invalid() || !facts.insets_use_anchor_functions() {
+        if containing_block.is_invalid() {
             return (None, AnchorResolutionState::NO_SCROLL_SHIFT);
+        }
+        if !facts.insets_use_anchor_functions() {
+            // NB: The box still hides with its default anchor, see position-visibility.
+            let resolution_state = AnchorResolutionState {
+                default_anchor_box: self.default_anchor(node).unwrap_or(NodeSlotId::INVALID),
+                ..AnchorResolutionState::NO_SCROLL_SHIFT
+            };
+            return (None, resolution_state);
         }
         let style = facts.style();
         let containing_block_geometry = *entry_containing_block_geometry;
@@ -1768,7 +1838,7 @@ unsafe extern "C" fn resolve_anchor_non_math_function(context: *mut c_void, valu
 
     let bound_anchor_name = has_anchor_name.then(|| explicit_anchor_name.to_fly_string());
     let anchor_box = if let Some(name) = &bound_anchor_name {
-        engine.anchor_lookup(context.positioned_box, name.raw())
+        engine.anchor_lookup(context.positioned_box, name.raw(), AnchorNameSource::AnchorFunction)
     } else {
         engine.default_anchor(context.positioned_box)
     };
@@ -3566,15 +3636,30 @@ impl<'pass> AbsposEngine<'pass> {
         // https://drafts.csswg.org/css-anchor-position-1/#valdef-position-visibility-anchor-visible
         // If the box has a default anchor box but that anchor box is invisible or clipped by intervening boxes, the
         // box's visibility property computes to force-hidden.
-        // FIXME: Hide the box where its default anchor box is clipped by intervening boxes too.
+        // NB: The rendering update determines whether the anchor is clipped, as scrolling changes that, and has such a box
+        //     laid out again.
         let default_anchor_is_invisible = || {
-            self.default_anchor(node)
-                .is_some_and(|anchor| self.style(anchor).visibility() != crate::css::css_enums::visibility::VISIBLE)
+            let arena = self.pass.arena();
+            self.default_anchor(node).is_some_and(|anchor| {
+                // NB: What was determined for another anchor says nothing about this one.
+                (arena.default_anchor_is_clipped(node) && arena.default_scroll_shift_anchor(node) == anchor)
+                    || self.style(anchor).visibility() != crate::css::css_enums::visibility::VISIBLE
+            })
         };
+        // https://drafts.csswg.org/css-anchor-position-1/#valdef-position-visibility-anchor-valid
+        // If the box references the default anchor box but it has none, the box's visibility property computes to
+        // force-hidden.
+        let misses_default_anchor = || self.references_default_anchor(node) && self.default_anchor(node).is_none();
         let hidden_by_position_visibility = !anchor_style.position_visibility_always
-            && ((anchor_style.position_visibility_no_overflow
-                && !self.margin_box_is_within_inset_modified_containing_block(node, &inputs, &metrics, used_insets))
-                || (anchor_style.position_visibility_anchors_visible && default_anchor_is_invisible()));
+            && ((anchor_style.position_visibility_anchor_valid && misses_default_anchor())
+                || (anchor_style.position_visibility_no_overflow
+                    && !self.margin_box_is_within_inset_modified_containing_block(
+                        node,
+                        &inputs,
+                        &metrics,
+                        used_insets,
+                    ))
+                || (anchor_style.position_visibility_anchor_visible && default_anchor_is_invisible()));
         // https://drafts.csswg.org/css-anchor-position-1/#position-area
         // The used value of any auto inset properties and auto margin properties resolves to 0.
         // https://drafts.csswg.org/css-anchor-position-1/#anchor-center

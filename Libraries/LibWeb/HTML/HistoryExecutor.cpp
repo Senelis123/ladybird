@@ -5,9 +5,9 @@
  */
 
 #include <AK/NeverDestroyed.h>
+#include <LibGC/RootVector.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CheckUnloadingCanceledState.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
@@ -141,6 +141,29 @@ void HistoryExecutor::revoke_history_operation(CrossProcessId operation_id)
         m_page->client().page_did_revoke_history_operation(operation_id);
 }
 
+void HistoryExecutor::append_populated_documents(HistoryOperationState const& operation, GC::RootVector<GC::Ref<PendingDocument>>& populated_documents)
+{
+    auto append_populated_document = [&](GC::Ptr<PendingDocument> document) {
+        if (document)
+            populated_documents.append(*document);
+    };
+    append_populated_document(operation.pending_document);
+    for (auto const& job : operation.changing_navigable_jobs) {
+        if (job.value.continuation)
+            append_populated_document(job.value.continuation->pending_target_document);
+    }
+}
+
+void HistoryExecutor::abandon_history_operations_of_discarded_page()
+{
+    GC::RootVector<GC::Ref<PendingDocument>> populated_documents;
+    for (auto const& operation : m_history_operations)
+        append_populated_documents(operation.value, populated_documents);
+    m_history_operations.clear();
+    for (auto& document : populated_documents)
+        document->discard();
+}
+
 void HistoryExecutor::complete_ui_history_operation(CrossProcessId operation_id, HistoryOperationOutcome outcome, Optional<i32> target_entry_step)
 {
     auto operation = m_history_operations.find(operation_id);
@@ -153,16 +176,7 @@ void HistoryExecutor::complete_ui_history_operation(CrossProcessId operation_id,
 
     // AD-HOC: A canceled or stale operation discards the documents it was to create.
     GC::RootVector<GC::Ref<PendingDocument>> populated_documents;
-    auto append_populated_document = [&](GC::Ptr<PendingDocument> document) {
-        if (document)
-            populated_documents.append(*document);
-    };
-    append_populated_document(operation->value.pending_document);
-    for (auto const& job : operation->value.changing_navigable_jobs) {
-        if (!job.value.continuation)
-            continue;
-        append_populated_document(job.value.continuation->pending_target_document);
-    }
+    append_populated_documents(operation->value, populated_documents);
     m_history_operations.remove(operation);
 
     // AD-HOC: A canceled or stale operation can leave a claimed navigable whose continuation was never applied.
@@ -303,19 +317,23 @@ void HistoryExecutor::run_ui_beforeunload_check(CrossProcessId check_id, Vector<
         });
     }
 
-    auto state = GC::Heap::the().allocate<CheckUnloadingCanceledState>(*m_page, check_id, unload_prompt_shown, on_complete);
-
     // The UI process sends a target entry only for step 4.3.4. The traversable may have changed hosts since then.
     if (target_entry_descriptor.has_value() && m_page->has_top_level_traversable()) {
         auto* traversable = as_if<LocalTraversableNavigable>(*m_page->top_level_traversable());
         if (traversable && !traversable->has_been_destroyed() && traversable->active_window()) {
             auto target_entry = traversable->resolve_local_session_history_entry(target_entry_descriptor.release_value());
-            state->run_traversal_steps(*traversable, move(target_entry), user_involvement_for_navigate_event.value(), !navigables.is_empty());
+            DOM::RustFFI::rust_html_check_if_unloading_is_canceled_by_traversal(m_page.ptr(), &check_id, traversable->active_document().ptr(),
+                reinterpret_cast<DOM::RustFFI::SessionHistoryEntry const*>(target_entry.ptr()), static_cast<DOM::RustFFI::UserNavigationInvolvement>(user_involvement_for_navigate_event.value()),
+                !navigables.is_empty(), unload_prompt_shown == UnloadPromptShown::Yes, on_complete.ptr());
             return;
         }
     }
 
-    state->fire_beforeunload(navigables);
+    GC::RootVector<DOM::Node const*> documents;
+    documents.ensure_capacity(navigables.size());
+    for (auto const& navigable : navigables)
+        documents.unchecked_append(navigable->active_document().ptr());
+    DOM::RustFFI::rust_html_check_if_unloading_is_canceled(m_page.ptr(), &check_id, documents.span(), unload_prompt_shown == UnloadPromptShown::Yes, on_complete.ptr());
 }
 
 // Whether a push cleared the entry that a traversal within the displayed document goes to, after the Hub sent the switch
@@ -890,6 +908,26 @@ void HistoryExecutor::unload_displayed_document_and_apply_ui_changing_navigable_
             // 3. If afterAllUnloads was given, then run it.
             after_potential_unloads->function()();
         }));
+}
+
+}
+
+// NB: What checking if unloading is canceled asks of C++, see Rust/src/html/unloading_check.rs.
+namespace Web {
+
+bool DOM::RustFFI::web_html_page_shows_unload_prompt(void* page)
+{
+    return static_cast<Page*>(page)->pending_dialog() == Page::PendingDialog::BeforeUnload;
+}
+
+void DOM::RustFFI::web_html_finish_unloading_check(void* on_complete, UnloadingCheckResult result, bool unload_prompt_shown)
+{
+    using Result = HTML::CheckIfUnloadingIsCanceledResult;
+    static_assert(to_underlying(UnloadingCheckResult::CanceledByBeforeUnload) == to_underlying(Result::CanceledByBeforeUnload));
+    static_assert(to_underlying(UnloadingCheckResult::CanceledByNavigate) == to_underlying(Result::CanceledByNavigate));
+    static_assert(to_underlying(UnloadingCheckResult::Continue) == to_underlying(Result::Continue));
+    auto& callback = *static_cast<GC::Function<void(Result, HTML::UnloadPromptShown)>*>(on_complete);
+    callback.function()(static_cast<Result>(result), unload_prompt_shown ? HTML::UnloadPromptShown::Yes : HTML::UnloadPromptShown::No);
 }
 
 }

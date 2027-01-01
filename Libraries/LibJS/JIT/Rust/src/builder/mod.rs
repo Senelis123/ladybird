@@ -1547,14 +1547,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     }
 
     /// What builds a `Call`, in the order they are asked.
-    const CALL_BUILDERS: [InstructionBuilder<Self>; 21] = [
+    const CALL_BUILDERS: [InstructionBuilder<Self>; 20] = [
         Self::try_build_builtin_call,
-        Self::try_build_this_value_call,
+        Self::try_build_intrinsic_method_call,
         Self::try_build_console_assert,
         Self::try_build_is_extensible,
         Self::try_build_array_push,
         Self::try_build_array_pop,
-        Self::try_build_is_prototype_of,
         Self::try_build_array_splice,
         Self::try_build_math_min_max,
         Self::try_build_math_imul,
@@ -1563,8 +1562,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         Self::try_build_date_call,
         Self::try_build_array_is_array,
         Self::try_build_array_of,
-        Self::try_build_has_own_property,
         Self::try_build_has_property_call,
+        Self::try_build_object_construct,
         Self::try_build_builtin_constructor_call,
         Self::try_build_helper_call,
         Self::try_build_arguments_slice,
@@ -1868,6 +1867,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(None);
                 }
             }
+            Instruction::NewObjectWithNoPrototype { dst } => {
+                let Some(shape) = self.function.executable.null_prototype_shape else {
+                    return Ok(None);
+                };
+                let object = self.allocate_object(shape, 0);
+                self.write(dst, object)?;
+            }
             Instruction::NewObject { dst, cache } => {
                 if !self.try_build_new_object(dst, cache)? {
                     return Ok(None);
@@ -2003,7 +2009,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 if self.try_build_get_namespace_export(dst, base, property)? {
                     return Ok(Some(Flow::Continue));
                 }
-                if self.try_build_primitive_method(dst, base, cache)? || self.try_build_proxy_get(dst, base, cache)? {
+                if self.try_build_primitive_property(dst, base, cache)? || self.try_build_proxy_get(dst, base, cache)? {
                     return Ok(Some(Flow::Continue));
                 }
                 if let Some(flow) = self.try_inline_getter(dst, base, cache)? {

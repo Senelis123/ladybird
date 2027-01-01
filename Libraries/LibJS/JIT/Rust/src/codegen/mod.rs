@@ -2310,7 +2310,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.emit_allocate_object(node_id, *shape, *reserve)?;
             }
             Op::InitializeNamed { offset } => self.emit_initialize_named(node_id, *offset)?,
-            Op::AllocateArray { count } => self.emit_allocate_array(node_id, *count)?,
+            Op::AllocateArray { count, shared } => self.emit_allocate_array(node_id, *count, *shared)?,
             Op::AllocateFunction {
                 executable,
                 shared_function_data_index,
@@ -2417,6 +2417,21 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.masm.bind(object);
             }
             Op::CheckShape { shapes } => self.emit_check_shape(node_id, shapes),
+            Op::LoadDefaultPropertyCount => {
+                let exit = self.exit_site(node_id);
+                let layout = self.runtime.layout;
+                let output = self.output(node_id);
+                let shape = Address::new(self.input(node_id, 0), self.runtime.offsets.object_shape as i32);
+                self.emit_load_compressed_cell(output, &shape);
+                self.masm.branch_test8_memory(
+                    Condition::NonZero,
+                    &Address::new(output, layout.shape_flags as i32),
+                    layout.shape_flag_needs_property_filter,
+                    exit,
+                );
+                self.masm
+                    .load32(output, &Address::new(output, layout.shape_property_count as i32));
+            }
             Op::CheckPrototypeChainValid { validity } => {
                 let exit = self.exit_site(node_id);
                 let scratch = self.pinned.scratch;
@@ -2437,6 +2452,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 let limit = Address::new(self.pinned.vm, self.runtime.offsets.vm_jit_native_stack_limit as i32);
                 self.masm.branch_if_stack_pointer_below(&limit, exit);
             }
+            Op::GetPrototypeOf { executable } => self.emit_get_prototype_of(node_id, *executable),
             Op::HasInPrototypeChain => self.emit_has_in_prototype_chain(node_id),
             Op::LoadGlobalBinding { environment, index } => {
                 let exit = self.exit_site(node_id);
@@ -2524,7 +2540,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.emit_probe_field_definition(node_id, *executable, *cache)?;
             }
             Op::ProbeGlobalCache { cache } => self.emit_probe_global_cache(node_id, *cache)?,
-            Op::ProbeHasProperty { own } => self.emit_probe_has_property(node_id, *own),
+            Op::ProbeHasProperty { test, short_name } => self.emit_probe_has_property(node_id, *test, *short_name),
             Op::ProbeGlobalStore { cache } => self.emit_probe_global_store(node_id, *cache)?,
             Op::ProbePropertyStore {
                 executable,
@@ -2624,7 +2640,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::PopElement => self.emit_pop_element_node(node_id),
             Op::CallArrayPush => self.emit_call_array_push(node_id),
             Op::CallArraySplice { returns_removed } => self.emit_call_array_splice(node_id, *returns_removed),
-            Op::CallStoreHoleyElement => self.emit_call_store_holey_element(node_id),
+            Op::CallStoreIndexedElement => self.emit_call_store_indexed_element(node_id),
             Op::OpenArrayIteration => self.emit_open_iteration(node_id, self.runtime.open_array_iteration),
             Op::OpenPropertyIteration => self.emit_open_property_iteration(node_id),
             Op::LoadArrayIteratorArray => self.emit_load_array_iterator_array(node_id),
@@ -2719,26 +2735,16 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         }
     }
 
-    fn emit_has_in_prototype_chain(&mut self, node: NodeId) {
-        let exit = self.exit_site(node);
-        let (value, prototype) = (self.input(node, 0), self.input(node, 1));
-        let output = self.output(node);
-        let object = self.temp(node, 0);
+    /// Replaces the address of an object with its prototype's address, continuing at `null` if there is
+    /// none and at `exotic` if the method can run code.
+    fn emit_load_ordinary_prototype(&mut self, object: Gpr, exotic: Label, null: Label) {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let offsets = self.runtime.offsets;
-        let walk = self.masm.new_label();
-        let (comparison_use, found, not_found) = self.comparison_use();
         if layout.class_object_methods == 0 {
-            self.masm.jump(exit);
+            self.masm.jump(exotic);
             return;
         }
-        // OrdinaryHasInstance throws unless the prototype is an object, and
-        // values that are not objects have no prototype chain.
-        self.branch_on_tag(Condition::NotEqual, prototype, value::OBJECT_TAG, scratch, exit);
-        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, not_found);
-        self.emit_unbox_cell(object, value);
-        self.masm.bind(walk);
         // Only objects with the ordinary [[GetPrototypeOf]] have the
         // prototype of their shape.
         self.emit_load_class(scratch, object);
@@ -2748,14 +2754,68 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Condition::NotEqual,
             &Address::new(scratch, layout.object_methods_get_prototype_of as i32),
             0,
-            exit,
+            exotic,
         );
         self.emit_load_compressed_cell(object, &Address::new(object, offsets.object_shape as i32));
-        self.emit_load_compressed_cell_or_branch(
-            object,
-            &Address::new(object, layout.shape_prototype as i32),
-            not_found,
-        );
+        self.emit_load_compressed_cell_or_branch(object, &Address::new(object, layout.shape_prototype as i32), null);
+    }
+
+    fn emit_get_prototype_of(&mut self, node: NodeId, executable: Option<u32>) {
+        let output = self.output(node);
+        let primitive = self.masm.new_label();
+        let declined = self.masm.new_label();
+        let null = self.masm.new_label();
+        let found = self.masm.new_label();
+        let done = self.masm.new_label();
+        let wrappers = executable.filter(|_| self.graph.known_input_tag(node, 0) != Some(value::OBJECT_TAG));
+        if wrappers.is_some() {
+            let input = self.input(node, 0);
+            let scratch = self.pinned.scratch;
+            self.extract_tag(scratch, input);
+            self.branch_on_extracted_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, primitive);
+            self.emit_unbox_cell(output, input);
+        } else {
+            self.unbox_object_input_or_branch(output, node, 0, declined);
+        }
+        self.emit_load_ordinary_prototype(output, declined, null);
+        self.masm.bind(found);
+        self.box_object(output);
+        self.masm.jump(done);
+        self.masm.bind(null);
+        self.masm.move_imm64(output, value::NULL);
+        self.masm.jump(done);
+        self.masm.bind(primitive);
+        if let Some(executable) = wrappers {
+            let snapshot = &self.snapshot.executables[executable as usize];
+            let prototypes = [
+                (value::INT32_TAG, snapshot.number_prototype),
+                (value::STRING_TAG, snapshot.string_prototype),
+                (value::BOOLEAN_TAG, snapshot.boolean_prototype),
+                (value::SYMBOL_TAG, snapshot.symbol_prototype),
+                (value::BIGINT_TAG, snapshot.bigint_prototype),
+            ];
+            self.emit_primitive_prototype(output, prototypes, found, declined);
+        }
+        self.masm.bind(declined);
+        self.masm.move_imm64(output, value::EMPTY);
+        self.masm.bind(done);
+    }
+
+    fn emit_has_in_prototype_chain(&mut self, node: NodeId) {
+        let exit = self.exit_site(node);
+        let (value, prototype) = (self.input(node, 0), self.input(node, 1));
+        let output = self.output(node);
+        let object = self.temp(node, 0);
+        let scratch = self.pinned.scratch;
+        let walk = self.masm.new_label();
+        let (comparison_use, found, not_found) = self.comparison_use();
+        // OrdinaryHasInstance throws unless the prototype is an object, and
+        // values that are not objects have no prototype chain.
+        self.branch_on_tag(Condition::NotEqual, prototype, value::OBJECT_TAG, scratch, exit);
+        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, not_found);
+        self.emit_unbox_cell(object, value);
+        self.masm.bind(walk);
+        self.emit_load_ordinary_prototype(object, exit, not_found);
         self.emit_unbox_cell(output, prototype);
         self.masm.branch64(Condition::Equal, object, output, found);
         self.masm.jump(walk);
@@ -2998,6 +3058,20 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         );
     }
 
+    /// Test for a class that has an allocator of its own. Shared blocks
+    /// tag their class pointer and cannot match (see runtime_layout).
+    fn branch_on_block_class(&mut self, cell: Gpr, class: u64, condition: Condition, target: Label) {
+        let block = self.pinned.scratch;
+        let layout = self.runtime.layout;
+        self.masm.and64_imm(block, cell, layout.cell_block_mask);
+        self.masm.branch64_memory_imm(
+            condition,
+            &Address::new(block, layout.block_class_offset as i32),
+            class as i64,
+            target,
+        );
+    }
+
     /// `dst = the class of the cell at cell`, which the cell's block holds,
     /// or the cell keeps after itself if its block is one of an allocator
     /// that classes share.
@@ -3157,13 +3231,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             1,
             Field::Bits(1),
         ));
-        self.emit_constant_fields_with_vector(
-            NewMemory::Frame(self.pinned.frame),
-            value,
-            &mut fields,
-            Some(vector),
-            &[],
-        )?;
+        self.emit_constant_fields_with_vector(NewMemory::Frame(self.pinned.frame), value, &mut fields, vector, &[])?;
         self.spare_fields = fields;
         Ok(())
     }
@@ -3289,11 +3357,38 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             BranchCondition::Float64(_) => unreachable!("float64 comparisons branch above"),
             BranchCondition::ArrayIterator(kind) => self.emit_branch_on_array_iterator(input, kind, target, invert),
             BranchCondition::Date => self.emit_branch_on_date(node, target, invert),
+            BranchCondition::PlainNamedObject(shape) => {
+                let layout = self.runtime.layout;
+                let fail = if invert { target } else { self.masm.new_label() };
+                if let Some(shape) = shape {
+                    let field = Address::new(input, self.runtime.offsets.object_shape as i32);
+                    self.masm
+                        .branch32_memory_cell(Condition::NotEqual, &field, shape.compressed(), fail);
+                }
+                self.branch_on_block_class(input, layout.object_class, Condition::NotEqual, fail);
+                self.branch_on_object_flags(
+                    Condition::NonZero,
+                    input,
+                    layout.object_flags_preventing_direct_enumeration,
+                    fail,
+                );
+                self.masm.branch32_memory_imm(
+                    when(Condition::Equal),
+                    &Address::new(input, layout.object_indexed_array_like_size as i32),
+                    0,
+                    target,
+                );
+                if !invert {
+                    self.masm.bind(fail);
+                }
+            }
             BranchCondition::ProxyObject => {
-                self.emit_load_class(scratch, input);
-                let class = self.runtime.layout.proxy_object_class;
-                self.masm
-                    .branch64_imm(when(Condition::Equal), scratch, class as i64, target);
+                self.branch_on_block_class(
+                    input,
+                    self.runtime.layout.proxy_object_class,
+                    when(Condition::Equal),
+                    target,
+                );
             }
             BranchCondition::OrdinaryIsExtensible => {
                 let layout = self.runtime.layout;
@@ -3314,10 +3409,12 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 );
             }
             BranchCondition::DataView => {
-                self.emit_load_class(scratch, input);
-                let class = self.runtime.layout.data_view_class;
-                self.masm
-                    .branch64_imm(when(Condition::Equal), scratch, class as i64, target);
+                self.branch_on_block_class(
+                    input,
+                    self.runtime.layout.data_view_class,
+                    when(Condition::Equal),
+                    target,
+                );
             }
             BranchCondition::TypedArray => {
                 self.branch_on_object_flags(
@@ -3327,8 +3424,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     target,
                 );
             }
-            BranchCondition::PlainArrayPrototypeChain => {
-                self.emit_branch_on_plain_array_prototype_chain(node, input, target, invert);
+            BranchCondition::NoInheritedElements => {
+                self.emit_branch_on_no_inherited_elements(node, input, target, invert);
             }
             BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => {
                 self.emit_branch_on_array_with_realm_array_prototype_and_no_named_properties(

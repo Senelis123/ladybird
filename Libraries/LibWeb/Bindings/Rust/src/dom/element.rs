@@ -36,9 +36,7 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{
     Ref, allocate, cell_from_abi, interface_cell, realm_of_node_document, settings_object_of_node_document,
 };
-use crate::bindings::services::{
-    web_bindings_a_require_trusted_types_for_directive_was_made, web_bindings_element_attribute_map,
-};
+use crate::bindings::services::web_bindings_a_require_trusted_types_for_directive_was_made;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css::{
@@ -47,7 +45,7 @@ use crate::css::css::{
 };
 use crate::css::style_property_map_read_only::StylePropertyMapReadOnly;
 use crate::dom::dom_token_list::{DOMTokenList, reflected_token_list};
-use crate::dom::named_node_map::NamedNodeMap;
+use crate::dom::named_node_map::{NamedNodeMap, make_attribute_map};
 use crate::dom::shadow_root::{ShadowRootMode, SlotAssignmentMode};
 use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_list::DOMRectList;
@@ -508,18 +506,10 @@ pub(crate) fn set_attribute_ns(
     }
 }
 
-/// The start of the cell of the element's NamedNodeMap, which LibWeb makes first where the element has none.
+/// The start of the cell of the element's NamedNodeMap, which is made first where the element has none.
 #[inline(always)]
 fn attribute_map(this: &DomNode, cx: &BrandedCallContext<'_>) -> NonNull<c_void> {
-    dom_bindings::attribute_map(cx, this.cell()).unwrap_or_else(|| create_attribute_map(this))
-}
-
-#[cold]
-#[inline(never)]
-fn create_attribute_map(this: &DomNode) -> NonNull<c_void> {
-    // SAFETY: The node is a live element.
-    let map = unsafe { web_bindings_element_attribute_map(core::ptr::from_ref(this.cell()).cast_mut().cast()) };
-    NonNull::new(map).expect("LibWeb makes the NamedNodeMap of the element")
+    dom_bindings::attribute_map(cx, this.cell()).unwrap_or_else(|| make_attribute_map(this.cell()))
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-attributes
@@ -1332,7 +1322,7 @@ fn node_is_a(node: &DomNode, cx: impl OnMainThread, class: NodeClassId) -> bool 
 }
 
 /// The outerHTML setter steps that follow the get trusted type compliant input algorithm.
-fn set_outer_html_to_compliant_input(
+pub(crate) fn set_outer_html_to_compliant_input(
     this: &DomNode,
     cx: impl OnMainThread,
     compliant_string: &Utf16String,
@@ -1511,18 +1501,4 @@ pub(crate) fn is_html_element_of_html_document(element: &DomNode, cx: impl OnMai
     !is_in_xml_document(element)
         && Utf16View::of_fly_string(&local_name) == "html"
         && namespace.is_some_and(|namespace| Utf16View::of_fly_string(&namespace) == HTML_NAMESPACE)
-}
-
-/// Sets the outerHTML of the element for C++, which has no Trusted Types step: false if the steps threw.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_dom_element_set_outer_html(element: &NodeCell, html: usize) -> bool {
-    // SAFETY: C++ gives its reference to the string.
-    let html = unsafe { Utf16String::from_raw_owned(html) };
-    // SAFETY: Guaranteed by the caller.
-    let cx = unsafe { OnMainThreadByContract::new() };
-    set_outer_html_to_compliant_input(&node_of(element), cx, &html, None).is_ok()
 }

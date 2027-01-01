@@ -102,8 +102,6 @@ pub(super) enum PressEvent {
     IsTracked,
     /// The navigable of the document gets the focus.
     TakesFocus,
-    /// The keys of the user scroll something else in the document.
-    ChangesKeyboardScrollTarget,
 }
 
 unsafe extern "C" {
@@ -158,7 +156,7 @@ impl Pointers {
         press.released_into_context_menu.set(None);
     }
 
-    /// Ends the press, whose release went to another document.
+    /// Ends the press, whose release goes to another document.
     pub(super) fn end_press_elsewhere(&self) {
         self.press.container.clear();
         self.clear_press(0);

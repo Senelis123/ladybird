@@ -23,7 +23,7 @@ use crate::css::style::style_nodes::node_for_style_node;
 use crate::css::style::style_update::{self, StyleUpdateStatistics};
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_sheet::NativeStyleSheet;
-use crate::dom::cssom_view::{forced_read, host_of, layout_node, viewport_and_page_facts};
+use crate::dom::cssom_view::{forced_read, host_of, layout_node, page_scales};
 use crate::dom::document::UpdateLayoutReason;
 use crate::dom::element::Element;
 use crate::dom::node::NodeCell;
@@ -72,9 +72,24 @@ fn of_rendered_document<R>(
     Some(ask(&mut main_thread, document, host, read))
 }
 
+/// Deliberately tears down every layout node of `document`, so that the builder's full-tree path makes the next ones.
+pub fn tear_down_layout_tree(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    crate::layout::tear_down_layout_tree(&mut main_thread, document);
+}
+
+/// Has the next layout of `document` build its whole layout tree.
+pub fn request_full_layout_tree_update(cx: impl OnMainThread, document: &NodeCell) {
+    with_host(
+        cx,
+        document,
+        crate::layout::layout_changes::set_needs_full_layout_tree_update,
+    );
+}
+
 /// Brings the layout of the document of `node` up to date.
 pub fn update_layout(cx: impl OnMainThread, node: &NodeCell) {
-    let (mut main_thread, node) = crate::dom::bindings::main_thread_and_node(cx, node);
+    let (mut main_thread, node) = crate::dom::bindings::may_run_script_and_node(cx, node);
     crate::dom::document::update_layout(&mut main_thread, node.document(), UpdateLayoutReason::Debugging);
 }
 
@@ -86,7 +101,7 @@ pub fn dump_layout_tree(cx: impl OnMainThread, node: &NodeCell) -> Option<ak::Ut
 
 /// The used value of 'overflow-x' of the viewport of `document`, once its layout is up to date.
 pub fn viewport_overflow_x(cx: impl OnMainThread, document: &NodeCell) -> &'static str {
-    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document) = crate::dom::bindings::may_run_script_and_node(cx, document);
     crate::dom::document::update_layout(&mut main_thread, document, UpdateLayoutReason::Debugging);
     let host = document
         .document_core()
@@ -121,7 +136,7 @@ pub fn update_visual_contexts(cx: impl OnMainThread, document: &NodeCell) {
 /// The device pixels per CSS pixel of the page of `document`.
 fn device_pixels_per_css_pixel(cx: impl OnMainThread, document: &NodeCell) -> f64 {
     let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
-    viewport_and_page_facts(document).device_pixels_per_css_pixel
+    page_scales(document).device_pixels_per_css_pixel
 }
 
 /// The device pixel at the position in CSS pixels, as the input of a page of `document` names it.
@@ -784,7 +799,7 @@ pub fn style_engine_counters(cx: impl OnMainThread, document: &NodeCell) -> Vec<
 }
 
 pub fn update_style(cx: impl OnMainThread, document: &NodeCell) {
-    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document) = crate::dom::bindings::may_run_script_and_node(cx, document);
     style_update::update_style(&mut main_thread, document);
 }
 

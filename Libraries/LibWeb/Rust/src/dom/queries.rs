@@ -23,6 +23,7 @@ use super::strings::units_equal_ascii;
 use crate::dom::entry_node::EntryNode;
 use crate::editing::algorithms::is_text;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use ak::Utf16StringUnits;
 use smallvec::SmallVec;
 
@@ -221,19 +222,6 @@ pub(super) fn shadow_including_root(node: NodeRef) -> NodeRef {
     root
 }
 
-/// The shadow-including root of the node.
-/// https://dom.spec.whatwg.org/#concept-shadow-including-root
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_shadow_including_root(node: EntryNode<'_>) -> &NodeCell {
-    let (_, node) = node.enter();
-    // SAFETY: The root is live as long as the node is.
-    unsafe { &*core::ptr::from_ref(shadow_including_root(node).cell()) }
-}
-
 /// The element that the mouse hovers with `node`: a node that is no element hovers the element it is inside of.
 pub(crate) fn hovered_element_of(node: NodeRef) -> Option<NodeRef> {
     if node.is_element() {
@@ -321,22 +309,6 @@ pub(crate) fn is_shadow_including_inclusive_descendant_of(node: NodeRef, other: 
     }
 }
 
-/// Whether `node` is a shadow-including descendant of `other`, or an inclusive one where `inclusive` says so.
-/// https://dom.spec.whatwg.org/#concept-shadow-including-descendant
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_is_shadow_including_descendant_of(
-    node: EntryNode<'_>,
-    other: &NodeCell,
-    inclusive: bool,
-) -> bool {
-    let (main_thread, node) = node.enter();
-    let other = NodeRef::from_cell(other, &main_thread);
-    if node == other {
-        return inclusive;
-    }
-    is_shadow_including_inclusive_descendant_of(node, other)
-}
-
 /// https://dom.spec.whatwg.org/#concept-closed-shadow-hidden
 pub(crate) fn is_closed_shadow_hidden_from(a: NodeRef, b: NodeRef) -> bool {
     // A node A is closed-shadow-hidden from a node B if all of the following conditions are true:
@@ -381,18 +353,6 @@ pub(crate) fn containing_shadow_root(node: NodeRef) -> Option<NodeRef> {
         node = node.host()?;
     }
     Some(node.root()).filter(|root| root.is_shadow_root())
-}
-
-/// The shadow root that holds the node, see containing_shadow_root(), for DOM::Node.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_containing_shadow_root(node: EntryNode<'_>) -> Option<&NodeCell> {
-    let (_, node) = node.enter();
-    // SAFETY: The shadow root is live as long as the node is.
-    containing_shadow_root(node).map(|root| unsafe { &*core::ptr::from_ref(root.cell()) })
 }
 
 /// A string built from appended code units, one byte per code unit until a code unit above U+00FF comes along.
@@ -483,14 +443,6 @@ pub(crate) fn descendant_text_content(main_thread: &MainThread<'_>, node: NodeRe
     // The descendant text content of a node node is the concatenation of the data of all the Text node descendants of
     // node, in tree order.
     concatenated_data(main_thread, text_descendants(node))
-}
-
-/// The raw word of a reference to the descendant text content of the node, which passes to the caller.
-/// https://dom.spec.whatwg.org/#concept-descendant-text-content
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_descendant_text_content(node: EntryNode<'_>) -> usize {
-    let (main_thread, node) = node.enter();
-    descendant_text_content(&main_thread, node).into_raw()
 }
 
 /// https://dom.spec.whatwg.org/#concept-child-text-content
@@ -799,7 +751,7 @@ pub(super) fn lookup_prefix(node: NodeRef, namespace: BorrowedString) -> Located
 
 /// Whether `a` equals `b`.
 /// https://dom.spec.whatwg.org/#concept-node-equals
-pub(super) fn equals(main_thread: &mut MainThread<'_>, a: NodeRef, b: NodeRef) -> bool {
+pub(super) fn equals(main_thread: &mut MayRunScript<'_>, a: NodeRef, b: NodeRef) -> bool {
     if a == b {
         return true;
     }
@@ -909,15 +861,6 @@ pub(super) fn equals(main_thread: &mut MainThread<'_>, a: NodeRef, b: NodeRef) -
             _ => return false,
         }
     }
-}
-
-/// Whether the node is before `other` in tree order: in the same tree, and preceding it.
-/// https://dom.spec.whatwg.org/#concept-tree-preceding
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_is_before(node: EntryNode<'_>, other: &NodeCell) -> bool {
-    let (main_thread, node) = node.enter();
-    let other = NodeRef::from_cell(other, &main_thread);
-    is_before(node, other)
 }
 
 /// Whether `node` is preceding `other`.

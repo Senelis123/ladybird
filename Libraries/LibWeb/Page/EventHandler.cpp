@@ -14,18 +14,12 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/Range.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/NavigatorGamepad.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/HTMLButtonElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/HTMLSelectElement.h>
-#include <LibWeb/HTML/HTMLSummaryElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -36,7 +30,6 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/PageState.h>
 #include <LibWeb/PointerLock/PointerLock.h>
-#include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
@@ -239,6 +232,12 @@ void EventHandler::update_hover_after_rendering_update()
         note_hover_may_be_stale();
 }
 
+void DOM::RustFFI::web_page_update_hover_after_rendering_update(DOM::Node* node)
+{
+    if (auto navigable = as<DOM::Document>(*node).navigable())
+        navigable->event_handler().update_hover_after_rendering_update();
+}
+
 void EventHandler::note_frame_landed(FramePlacement frame_placement)
 {
     if (frame_placement == FramePlacement::Changed)
@@ -300,7 +299,7 @@ bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint h
         if (document->layout_is_known_stale())
             return true;
     }
-    if (hover_update_point == HTML::HoverUpdatePoint::BetweenTasks && !document->hit_test_items_on_screen_are_current(read)) {
+    if (hover_update_point == HTML::HoverUpdatePoint::BetweenTasks && !Layout::RustFFI::rust_dom_document_hit_test_items_are_current(document.ptr(), read)) {
         return true;
     }
     auto sample_time = exchange(m_visual_animation_sample_time_nanoseconds, {});
@@ -315,59 +314,17 @@ bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint h
     return false;
 }
 
-// FIXME: Implement scroll by line and by page instead of approximating the behavior of other browsers.
-static constexpr int arrow_key_scroll_distance = 100;
-
-static bool focused_area_activates_on_space(DOM::Node const* focused_area)
+Compositing::KeyboardScrollState EventHandler::take_keyboard_scroll_state(DOM::Document& document) const
 {
-    return is<HTML::HTMLButtonElement>(focused_area)
-        || is<HTML::HTMLInputElement>(focused_area)
-        || is<HTML::HTMLSelectElement>(focused_area)
-        || is<HTML::HTMLSummaryElement>(focused_area);
-}
-
-EventHandler::KeyboardScrollSnapshot EventHandler::keyboard_scroll_snapshot() const
-{
-    auto document = m_navigable->active_document();
-    if (!document || !document->is_fully_active() || !m_navigable->is_top_level_traversable())
-        return {};
-
-    KeyboardScrollSnapshot snapshot;
-    snapshot.scroll_target = m_pointers ? web_page_pointers_scroll_target_of_keys(*m_pointers) : document->focused_area().ptr();
-    auto focused_area = document->focused_area();
-
-    // Remember the entire composed path even when scrolling is blocked: removing a listener on it can make the
-    // next snapshot eligible. These weak dependencies let mutations elsewhere avoid invalidating keyboard routing.
-    auto event = DOM::Event::create(UIEvents::EventNames::keydown, { .composed = true });
-    DOM::EventTarget* event_target = focused_area.ptr();
-    if (!event_target)
-        event_target = document->body() ?: &document->root();
-    bool has_blocking_keyboard_listeners = false;
-    auto& origin = *event_target;
-    for (; event_target; event_target = const_cast<DOM::EventTarget*>(DOM::RustFFI::rust_dom_get_the_parent(event.ptr(), event_target, &origin, false))) {
-        snapshot.event_path.append(event_target);
-        // NB: A passive listener can't cancel the key's default action, so the compositor scrolls ahead of it. One that
-        //     moves focus or adds a blocking listener only changes what the next key does.
-        has_blocking_keyboard_listeners |= event_target->has_blocking_keyboard_event_listener();
-    }
-
-    if (document->page().focused_navigable().ptr() != m_navigable.ptr()
-        || !document->page().client().has_focus()
-        || !document->has_committed_viewport_box() || DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr)
-        || should_ignore_device_input_event() || has_blocking_keyboard_listeners
-        || focused_area_activates_on_space(focused_area.ptr()) || is<HTML::NavigableContainer>(focused_area.ptr())
-        || is<HTML::HTMLMediaElement>(focused_area.ptr()))
-        return snapshot;
-
-    AsyncScrollNodeStableID scroll_node;
-    if (!DOM::RustFFI::rust_dom_document_scroll_node_of_keys(document.ptr(), snapshot.scroll_target.ptr().ptr(), &scroll_node))
-        return snapshot;
-    snapshot.state = {
-        .target = scroll_node,
-        .page_scroll_distance = static_cast<float>(HTML::web_navigable_scrolling_viewport_page_step(*document) * document->page().client().device_pixels_per_css_pixel()),
-        .arrow_scroll_distance = static_cast<float>(arrow_key_scroll_distance * document->page().client().device_pixels_per_css_pixel()),
+    auto scroll_target = m_pointers ? web_page_pointers_scroll_target_of_keys(*m_pointers) : document.focused_area().ptr();
+    DOM::RustFFI::FfiKeyboardScrollState state {};
+    DOM::RustFFI::rust_html_take_keyboard_scroll_state(&document, scroll_target, should_ignore_device_input_event(), &state);
+    return {
+        .generation = state.generation,
+        .target = state.has_target ? Optional<AsyncScrollNodeStableID> { state.target } : OptionalNone {},
+        .page_scroll_distance = state.page_scroll_distance,
+        .arrow_scroll_distance = state.arrow_scroll_distance,
     };
-    return snapshot;
 }
 
 static DOM::RustFFI::EventResult to_rust(EventResult result)
@@ -540,15 +497,6 @@ EventResult EventHandler::perform_paste_action(Vector<Clipboard::SystemClipboard
     return result;
 }
 
-// https://w3c.github.io/input-events/#interface-InputEvent-Attributes
-// "insertReplacementText": insert or replace existing content by means of a spell checker, auto-correct, writing
-// suggestions or similar
-EventResult EventHandler::insert_replacement_text(Utf16String const& text)
-{
-    auto document = m_navigable->active_document();
-    return document ? from_rust(web_page_insert_replacement_text(*document, text.raw_identity())) : EventResult::Dropped;
-}
-
 void EventHandler::handle_gamepad_connected(Gamepad::GamepadDescription const& description)
 {
     auto active_document = m_navigable->active_document();
@@ -577,6 +525,12 @@ void EventHandler::handle_gamepad_disconnected(Gamepad::GamepadHandle handle)
 
     for (auto const& child_navigable : m_navigable->child_navigables())
         child_navigable->event_handler().handle_gamepad_disconnected(handle);
+}
+
+void DOM::RustFFI::web_page_run_auto_scrolls(DOM::Node* document, double frame_timestamp)
+{
+    if (auto navigable = as<DOM::Document>(*document).navigable())
+        navigable->event_handler().process_auto_scroll(frame_timestamp);
 }
 
 void EventHandler::process_auto_scroll(double frame_timestamp)
@@ -615,15 +569,15 @@ DOM::RustFFI::EventResult EventHandler::key_input_step(DOM::Node* node, DOM::Rus
         if (!DOM::RustFFI::rust_html_has_text_fragment_ranges(&document))
             return DOM::RustFFI::EventResult::Accepted;
         DOM::RustFFI::rust_html_dismiss_text_fragment_indication(&document);
-        document.set_needs_repaint(Badge<EventHandler> {});
+        CSS::StyleEngineFFI::rust_css_request_document_repaint(&document, CSS::StyleEngineFFI::DisplayListInvalidation::PaintCommandsAndHitTestList);
         return DOM::RustFFI::EventResult::Handled;
     }
     VERIFY_NOT_REACHED();
 }
 
-GC::Ptr<DOM::Node> EventHandler::target_node_for_mouse_position(CSSPixelPoint position)
+UniqueNodeID EventHandler::element_id_at_mouse_position(CSSPixelPoint position)
 {
-    return web_page_pointers_node_at(pointers(), position);
+    return web_page_pointers_element_id_at(pointers(), position);
 }
 
 GC::Ptr<DOM::Range> EventHandler::dictionary_lookup_range_at(CSSPixelPoint visual_viewport_position)
@@ -683,28 +637,6 @@ private:
     Optional<Utf16String> m_url;
 };
 
-// The label that menus.onShown and menus.onClicked report for a link. Use the same plain text as copying
-// its contents would give, including the alternative text of an image inside the link.
-static String link_text_for_context_menu(DOM::Element& link, URL::URL const& url)
-{
-    auto range = DOM::Range::create(link, 0, link, link.length());
-    auto text = Utf16String::adopt_raw(DOM::RustFFI::rust_editing_serialize_range_as_plain_text_for_clipboard(range.ptr()));
-    auto label = MUST(text.to_utf8().trim_whitespace());
-    if (label.is_empty())
-        label = MUST(link.get_attribute_value(HTML::AttributeNames::title).to_utf8().trim_whitespace());
-    if (label.is_empty())
-        label = MUST(link.get_attribute_value(HTML::AttributeNames::alt).to_utf8().trim_whitespace());
-    if (label.is_empty())
-        label = url.serialize();
-
-    // Never send more than a menu event can carry.
-    constexpr size_t max_link_text_length = 64 * 1024;
-    if (label.byte_count() <= max_link_text_length)
-        return label;
-    auto points = label.code_points();
-    return MUST(String::from_utf8(points.unicode_substring_view(0, min(points.length(), max_link_text_length)).as_string()));
-}
-
 void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers, String extension_options)
 {
     auto document = m_navigable->active_document();
@@ -728,19 +660,13 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
 
     auto local_root_id = m_navigable->local_root()->id();
     auto page_viewport_position = m_navigable->to_page_position(menu.viewport_position);
-    auto text_range_for = [&](ContextMenuText const& text) -> GC::Ptr<DOM::Range> {
-        if (!text.selected_range || !m_navigable->is_top_level_traversable() || !document->selection_is_eligible_for_text_fragment_generation(*text.selected_range))
-            return nullptr;
-        return text.selected_range->clone_range();
-    };
-
     Optional<URL::URL> link_url;
     String link_text;
     Optional<ByteString> link_download_filename;
     if (link) {
         link_url = document->encoding_parse_url(link->hyperlink_href());
         if (link_url.has_value())
-            link_text = link_text_for_context_menu(*link, *link_url);
+            link_text = Utf16String::adopt_raw(DOM::RustFFI::rust_html_link_text_for_context_menu(link.ptr(), Utf16String::from_utf8(link_url->serialize()).raw_identity())).to_utf8();
         link_download_filename = link->attribute(HTML::AttributeNames::download).map([](auto const& filename) {
             return filename.utf16_view().to_utf8_but_should_be_ported_to_utf16().to_byte_string();
         });
@@ -791,7 +717,7 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
             if (text.has_selection)
                 selected_text = m_navigable->selected_text();
             m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Link, .target = *link, .position = page_viewport_position });
-            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), move(link_text), modifiers, move(selected_text), text_range_for(text), move(link_download_filename), move(extension_options));
+            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), move(link_text), modifiers, move(selected_text), text.range_for_text_fragment, move(link_download_filename), move(extension_options));
         }
     } else if (is<HTML::HTMLMediaElement>(*context_menu_node)) {
         auto& media_element = as<HTML::HTMLMediaElement>(*context_menu_node);
@@ -836,7 +762,7 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
 
         auto for_input_events_target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr) ? ContextMenuForInputEventsTarget::Yes : ContextMenuForInputEventsTarget::No;
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Page, .target = *context_menu_node, .position = page_viewport_position });
-        m_navigable->page().client().page_did_request_context_menu(local_root_id, m_navigable->id(), page_viewport_position, for_input_events_target, move(misspelled_word), text_range_for(text), move(extension_options));
+        m_navigable->page().client().page_did_request_context_menu(local_root_id, m_navigable->id(), page_viewport_position, for_input_events_target, move(misspelled_word), text.range_for_text_fragment, move(extension_options));
     }
 }
 

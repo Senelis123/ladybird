@@ -15,8 +15,6 @@
 //! and, for deeper trees, in a list rooted by C++ (see rooted_nodes.rs). This keeps the order of the recursion
 //! without growing the call stack with the depth of the tree or the nesting of shadow trees.
 
-use crate::dom::entry_node::EntryNode;
-use crate::dom::entry_node::LentNode;
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -34,12 +32,9 @@ use super::node_class::NodeClassId;
 use super::node_core::{DOCUMENT_IS_HTML_DOCUMENT, DocumentLoadingFlag, NodeType};
 use super::node_objects;
 use super::node_ref::NodeRef;
-use super::node_ref::NullableNodeRef;
-use super::node_ref::RawNullableNodeRef;
 use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert;
 use super::prefix::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED;
-use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
 use super::shadow_root::AttachShadowRootOptions;
 use super::shadow_root::attach_a_shadow_root;
@@ -52,7 +47,6 @@ use super::slots::SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL;
 use super::slots::SHADOW_ROOT_SERIALIZABLE;
 use super::strings::units_contain_ascii;
 use crate::html::custom_element_registry::CustomElementRegistry;
-use crate::html::custom_element_registry::RawCustomElementRegistry;
 use crate::html::custom_element_registry::is_a_global_custom_element_registry;
 use crate::html::custom_element_registry::is_value;
 use crate::html::custom_element_registry::keep_custom_element_registry_null;
@@ -63,6 +57,7 @@ use crate::html::html_or_svg_element;
 use crate::html::parser::set_document_mode;
 use crate::namespace;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// Whether the children of `node`, which is cloned with the fallback registry of the scope where
 /// `uses_fallback_registry` says so, are cloned with it too, as childFallbackRegistry of step 5 says.
@@ -86,10 +81,9 @@ fn try_clone_uncustomized_element(
 ) -> Option<NodeRef> {
     let element = node.element_prefix()?;
     // The is value, any scoped registry, the keep-registry-null flag and the nonce live in rare data.
-    // SAFETY: The element is live, and C++ does not change it during these reads.
     if element.core.custom_element_state() != CUSTOM_ELEMENT_STATE_UNCUSTOMIZED
         || element.core.has_inline_style()
-        || unsafe { element.has_rare_data() }
+        || element.has_rare_data()
     {
         return None;
     }
@@ -129,7 +123,7 @@ fn try_clone_uncustomized_element(
 ///
 /// Runs no script, as it creates the element without the synchronous custom elements flag.
 fn clone_single_element(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     element: NodeRef,
     fallback_registry: Option<CustomElementRegistry>,
@@ -167,7 +161,7 @@ fn clone_single_element(
 
 /// The copy of a single node `node`, a document, given `document`.
 /// https://dom.spec.whatwg.org/#clone-a-single-node
-fn clone_single_document(main_thread: &mut MainThread<'_>, document: NodeRef, node: NodeRef) -> NodeRef {
+fn clone_single_document(main_thread: &mut MayRunScript<'_>, document: NodeRef, node: NodeRef) -> NodeRef {
     // 3. Otherwise, if node is a document, set copy to the result of creating a document that implements the same
     //    interfaces as node, given document’s relevant realm.
     let source = node.document_core();
@@ -258,7 +252,7 @@ pub(crate) enum CloneError {
 /// already in `copies` and restore the original length on success.
 /// https://dom.spec.whatwg.org/#concept-node-clone
 pub(crate) fn clone_a_node(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     cloning: &mut Cloning<'_>,
     node: NodeRef,
     subtree: bool,
@@ -311,7 +305,7 @@ pub(crate) fn clone_a_node(
 /// Steps 2 to 4 of cloning `node`, see clone_a_node(). Answers the copy.
 #[inline(always)]
 fn clone_and_append(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     cloning: &mut Cloning<'_>,
     node: NodeRef,
     subtree: bool,
@@ -440,7 +434,7 @@ impl ClonePath {
 /// descendants of `node` where `subtree` says so, and the children of each clonable shadow root of `node` and of those
 /// descendants, in the same order, with subtree set to true.
 fn clone_children_and_shadow_roots(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     cloning: &mut Cloning<'_>,
     node: NodeRef,
     copy: NodeRef,
@@ -562,55 +556,5 @@ fn clone_children_and_shadow_roots(
         };
         child = parent.next_sibling();
         (frame, parent, parent_copy) = saved;
-    }
-}
-
-/// "Clone a node" given `node`, `document`, `subtree`, `parent`, and `fallback_registry`, for DOM::Node. `copies` is
-/// the core of an empty DOM::RootedNodeList that the caller makes for the call. Sets `copy` to the copy and answers
-/// PreInsertValidity::Valid where nothing throws. Answers which DOMException to throw where appending a copy throws,
-/// and leaves `copy` null where another step throws, whose exception `exception` then holds.
-/// https://dom.spec.whatwg.org/#concept-node-clone
-///
-/// # Safety
-///
-/// The nodes must be live, `fallback_registry` null or a live HTML::CustomElementRegistry, `exception` a slot that
-/// holds no exception and `copies` the core of a DOM::RootedNodeList that live for the call, and the call must be made
-/// on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_clone_a_node(
-    node: EntryNode<'_>,
-    document: &LentNode,
-    subtree: bool,
-    parent: RawNullableNodeRef,
-    exception: &mut HookException,
-    fallback_registry: RawCustomElementRegistry,
-    copies: &RootedNodeListCore,
-    copy: &mut NullableNodeRef,
-) -> PreInsertValidity {
-    let (mut main_thread, node) = node.enter();
-    let document = document.hold(&main_thread);
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut copies = unsafe { RootedNodes::from_core(copies) };
-    // SAFETY: Guaranteed by the caller.
-    let fallback_registry = unsafe { fallback_registry.get() };
-    match clone_a_node(
-        &mut main_thread,
-        &mut Cloning {
-            exception,
-            fallback_registry,
-            document,
-        },
-        node,
-        subtree,
-        parent.into(),
-        fallback_registry.is_some(),
-        &mut copies,
-    ) {
-        Ok(node_copy) => {
-            *copy = Some(node_copy).into();
-            PreInsertValidity::Valid
-        }
-        Err(CloneError::Threw) => PreInsertValidity::Valid,
-        Err(CloneError::Append(validity)) => validity,
     }
 }
