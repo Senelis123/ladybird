@@ -23,6 +23,7 @@ use super::mutation_observers::{
     MutationRecordFacts, MutationRecordType, attribute_mutation_reaches_an_observer, queue_a_mutation_record,
 };
 use super::node::NodeCell;
+use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
 use super::node_object_hooks::hooks;
 use super::node_ref::{NodeRef, RawNodeRef};
@@ -33,7 +34,9 @@ use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::declaration_block::{CssomDeclarationContext, DeclarationBlock, SharedDeclarationBlock};
 use crate::css::parser::syntax_parser::{Nested, RuleContext, parse_shared_block};
 use crate::css::parser::value_parser::{ParseContext, RandomFunctionIndex};
-use crate::css::style::arrivals::note_unpublished_inline_style_that_may_follow_scrolling;
+use crate::css::style::arrivals::{
+    note_unpublished_inline_style_that_may_follow_scrolling, request_frame_for_first_recorded_input,
+};
 use crate::css::style::bridge::{FfiElementDeclarationDelta, set_element_inline_style_properties};
 use crate::css::style::document_style::mark_style_attribute_dirty;
 use crate::css::style::dom_inputs::published_host;
@@ -42,6 +45,7 @@ use crate::css::style::sheet_input::flush_deferred_style_change_event;
 use crate::editing::history;
 use crate::html::custom_element_registry::custom_element_definition;
 use crate::stage::{MainThread, OnMainThread};
+use crate::svg::use_element::svg_element_changed;
 
 unsafe extern "C" {
     /// Whether the page of `document` tells DevTools of each DOM mutation.
@@ -139,6 +143,10 @@ fn defer_style_attribute_update(main_thread: &mut MainThread<'_>, element: NodeR
     queue_a_mutation_record(main_thread, element, &facts, &[], &[], None, None);
 
     record_inline_style_changed(main_thread, element, was_dirty || old_value.is_some(), true);
+    // NB: The copies of an SVG element that use elements show have its inline style.
+    if element.class_id().is_a(NodeClassId::SVGElement) {
+        svg_element_changed(main_thread, element);
+    }
     bump_dom_tree_version(main_thread, element);
 }
 
@@ -163,9 +171,7 @@ pub(crate) fn record_inline_style_changed(
     // The block's contents moved even where the CSSOM object did not, so the identity that makes
     // this a change is a version rather than the object's address. The engine mints it as it
     // applies the delta.
-    host.engine_memo()
-        .arrivals
-        .request_frame_for_first_recorded_input(host, document, true);
+    request_frame_for_first_recorded_input(host, document, true);
     let delta = FfiElementDeclarationDelta {
         node: style_node.raw(),
         old_block: had_declarations.into(),

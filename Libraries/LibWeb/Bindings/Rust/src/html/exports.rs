@@ -20,7 +20,6 @@ use liburl_rust::FfiOrigin;
 use libweb_rust::bindings_hooks::{BindingsHooks, SecurityHooks, register_bindings_hooks};
 
 use super::broadcast_channel::{BROADCAST_CHANNEL_MESSAGE_CLASS, BroadcastChannel, BroadcastChannelMessage};
-use super::event_source::EventSource;
 use super::image_bitmap::ImageBitmap;
 use super::message_port::MessagePort;
 use super::navigable;
@@ -45,7 +44,6 @@ use crate::css::highlight_registry;
 use crate::dom::event::EventInit;
 use crate::dom::event_hooks;
 use crate::dom::mutation_observer;
-use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::html::port_channel::give_up_on_parked_end;
 use crate::html::structured_serialize::cpp::SerializedTransferRecord;
 use crate::html::structured_serialize::message_record::MessageRecord;
@@ -53,8 +51,9 @@ use crate::html::structured_serialize::transfer_data_holder::{TransferDataHolder
 use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::window;
 use crate::html::{
-    close_watcher, custom_element_registry, embedded_content, file_input, form_submission, html_image_element,
-    html_link_element, html_media_element, html_script_element, microtask_queue, preload_entry, shared_responses,
+    close_watcher, custom_element_registry, document_lifecycle, embedded_content, file_input, form_submission,
+    html_image_element, html_link_element, html_media_element, html_script_element, microtask_queue, preload_entry,
+    shared_responses,
 };
 use crate::page;
 use crate::page::pointers;
@@ -212,15 +211,6 @@ pub unsafe extern "C" fn web_rust_message_port_transfer_receiving_steps(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_disentangle_ports_of_environment(
-    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) {
-    let vm = settings_object.vm();
-    let realm = CppEnvironmentSettingsObject::from_lent(settings_object).realm();
-    MessagePort::disentangle_ports_of_realm(vm, realm);
-}
-
 unsafe extern "C" {
     /// Creates the VM of the calling thread, which has none, whose heap becomes the default heap of the thread, and
     /// hands out a reference to it. Defined in LibJS/Runtime/VM.cpp.
@@ -236,14 +226,17 @@ unsafe extern "C" {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_create_agent_vm() {
     register_bindings_hooks(BindingsHooks {
+        animations: crate::animations::animation::HOOKS,
         clipboard: clipboard_actions::HOOKS,
         close_watchers: close_watcher::HOOKS,
         custom_elements: custom_element_registry::HOOKS,
         discard_speculative_preloads: preload_entry::discard_speculative_preloads,
+        document_lifecycle: document_lifecycle::HOOKS,
         embedded_content: embedded_content::HOOKS,
         events: event_hooks::HOOKS,
         fetch_a_style_sheet_import: crate::css::style_sheet_import::fetch_an_import,
         file_lists: file_input::HOOKS,
+        font_computers: crate::css::font_computer::HOOKS,
         form_submission: form_submission::HOOKS,
         highlight_registries: highlight_registry::HOOKS,
         images: html_image_element::HOOKS,
@@ -411,44 +404,4 @@ pub unsafe extern "C" fn web_window_queue_posted_message(
         };
         queue_posted_message(vm, posted_message);
     }
-}
-
-/// The Gfx::DecodedImageFrame of the output bitmap of the context, which stays valid until the output bitmap changes,
-/// or null for none.
-/// https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_event_source_process_response(
-    event_source: &InterfaceCell,
-    response: &LentCppCell<cpp_class::ResponseView>,
-) {
-    let vm = event_source.vm();
-    let (event_source, response) = (
-        event_source.object::<EventSource>(),
-        CppResponseView::from_lent(response),
-    );
-    EventSource::process_response(event_source, vm, response);
-}
-
-/// https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_event_source_process_response_end_of_body(
-    event_source: &InterfaceCell,
-    response: &LentCppCell<cpp_class::ResponseView>,
-) {
-    let vm = event_source.vm();
-    let (event_source, response) = (
-        event_source.object::<EventSource>(),
-        CppResponseView::from_lent(response),
-    );
-    EventSource::process_event_source_end_of_body(event_source, vm, response);
-}
-
-/// https://html.spec.whatwg.org/multipage/server-sent-events.html#concept-eventsource-forcibly-close
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_event_source_forcibly_close_all(
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) {
-    let vm = settings.vm();
-    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
-    EventSource::forcibly_close_all(vm, realm);
 }

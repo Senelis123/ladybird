@@ -12,6 +12,7 @@
 
 use crate::dom::entry_node::EntryNode;
 use crate::html::media_controls::{self, MediaControls};
+use ak::{Generation, GenerationCounter};
 use core::cell::Cell;
 use core::cell::OnceCell;
 use core::cell::RefCell;
@@ -24,7 +25,6 @@ use ak::Utf16StringUnits;
 use ak::time::{Duration, MonotonicTime};
 use libgc_api::Trace;
 use libgc_api::Visitor;
-use libgc_api::WeakImpl;
 use libmedia_rust::media_support::MediaSupport;
 use libmedia_rust::playback_states::playback_state::PlaybackState;
 use libmedia_rust::seek_mode::SeekDecision;
@@ -64,7 +64,7 @@ use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal_ascii;
 use crate::dom::trace::fields_without_cells;
 use crate::dom::trace::{InterfaceObjectMember, InterfaceObjectRef};
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::{NodeTimer, Repeats, WeakNode};
 use crate::html::document_followers;
 use crate::html::event_loop::task::TaskRetention;
 use crate::html::event_loop::task::TaskSource;
@@ -90,8 +90,8 @@ use crate::html::media_data::update_ready_state;
 use crate::html::media_data::{FailureSteps, update_pending_activity};
 use crate::html::media_presentation;
 use crate::html::media_presentation::{
-    ElementTimer, Repeats, VideoSinkState, release_active_video_sink, release_screen_wake_lock,
-    reset_video_frame_counts, update_audio_play_state, update_screen_wake_lock,
+    VideoSinkState, release_active_video_sink, release_screen_wake_lock, reset_video_frame_counts,
+    update_audio_play_state, update_screen_wake_lock,
 };
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
@@ -139,9 +139,10 @@ pub struct MediaCore {
     pub playback_manager: PlaybackManagerField,
     /// The MEDIA_* flags of the element.
     pub flags: Cell<u32>,
-    /// How many times the resource selection algorithm of the element reached its waiting step, or started over, which
-    /// tells one wait from the next. NB: Only compared for equality, with a wait whose task is still queued.
-    pub source_selection_wait_count: Cell<u32>,
+    /// Moves on as the resource selection algorithm of the element reaches its waiting step, or starts over, which tells
+    /// one wait from the next.
+    #[gc(untraced)]
+    pub source_selection_wait: GenerationCounter,
     /// The candidate of the resource selection algorithm of the element in its children mode, a source element child
     /// of the element, or null.
     /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
@@ -151,7 +152,8 @@ pub struct MediaCore {
     pub node_before_pointer: NodeMember,
     /// Which run of the resource selection algorithm of the element in its children mode is the one that goes on,
     /// where MEDIA_HAS_SOURCE_SELECTION says that one does.
-    pub source_selection: Cell<u32>,
+    #[gc(untraced)]
+    pub source_selection: GenerationCounter,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-networkstate
     pub network_state: Cell<u8>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-readystate
@@ -202,10 +204,10 @@ impl RustPayload for MediaCore {
                 generation: Cell::new(0),
             },
             flags: Cell::new(MEDIA_INITIAL_FLAGS),
-            source_selection_wait_count: Cell::new(0),
+            source_selection_wait: GenerationCounter::new(),
             source_candidate: NodeMember::null(),
             node_before_pointer: NodeMember::null(),
-            source_selection: Cell::new(0),
+            source_selection: GenerationCounter::new(),
             network_state: Cell::new(NETWORK_EMPTY),
             ready_state: Cell::new(HAVE_NOTHING),
             error_code: Cell::new(MEDIA_ERROR_NONE),
@@ -245,7 +247,7 @@ pub(crate) struct MediaElementState {
     play_promises_held_for_kept_tasks: RefCell<HashMap<u64, Vec<PromiseMember>>>,
     next_held_play_promises_id: Cell<u64>,
     pub(super) remote_fetch_data: RefCell<Option<Rc<RemoteFetchData>>>,
-    pub(super) current_fetch_generation: Cell<u32>,
+    pub(super) current_fetch_generation: GenerationCounter,
     /// The steps that a failure of the resource fetch algorithm returns to, until one has.
     pub(super) failure_steps: Cell<Option<FailureSteps>>,
     pub(crate) selected_video_track: InterfaceObjectMember,
@@ -260,7 +262,7 @@ pub(crate) struct MediaElementState {
     /// The serial number of the latest request for that. The earlier ones do nothing.
     pub(super) timeline_update_serial: Cell<u64>,
     pub(super) video_sink: VideoSinkState,
-    playback_position_update_timer: OnceCell<ElementTimer>,
+    playback_position_update_timer: OnceCell<NodeTimer>,
 }
 
 /// The playback of the MediaStream that a media element plays, which the Rust bindings implement.
@@ -652,6 +654,9 @@ pub(crate) fn attribute_change_steps(
     _: Option<BorrowedString>,
     _: bool,
 ) {
+    if name.namespace().is_some() {
+        return;
+    }
     let local_name = name.local_name().raw_identity();
     if local_name == ak::fly_string_raw!("src") {
         // https://html.spec.whatwg.org/multipage/media.html#attr-media-src
@@ -671,7 +676,7 @@ pub(crate) fn attribute_change_steps(
         update_ended_attribute(main_thread, element);
     } else if local_name == ak::fly_string_raw!("preload") || local_name == ak::fly_string_raw!("autoplay") {
         preload_or_autoplay_attribute_changed(main_thread, element);
-    } else if name.namespace().is_none() && local_name == ak::fly_string_raw!("muted") {
+    } else if local_name == ak::fly_string_raw!("muted") {
         muted_attribute_changed(main_thread, element);
         media_controls::volume_state_changed(main_thread, element);
     }
@@ -965,7 +970,7 @@ fn start_or_stop_playback_position_update_timer(main_thread: &mut MainThread<'_>
         return;
     }
     let timer = core.state.ensure().playback_position_update_timer.get_or_init(|| {
-        ElementTimer::new(
+        NodeTimer::new(
             element,
             PLAYBACK_POSITION_UPDATE_INTERVAL_MS,
             Repeats::Yes,
@@ -1672,7 +1677,15 @@ fn seek_element(main_thread: &mut MainThread<'_>, element: NodeRef, playback_pos
     // NOTE: We implement the async nature of seeking through PlaybackManager, and the steps here are implemented as
     //       options that define how PlaybackManager's seeking behaves.
 
-    // NB: Steps 5 through 9 are handled by PlaybackManager.
+    // NB: The rest of steps 5 through 9 is handled by PlaybackManager.
+
+    // 6. If the new playback position is later than the end of the media resource, then let it be the end of the media
+    //    resource instead.
+    // NB: The result of this is the other number where the duration is NaN.
+    let playback_position = playback_position.min(media_core(&element).duration.get());
+
+    // 7. If the new playback position is less than the earliest possible position, let it be that position instead.
+    let playback_position = playback_position.max(earliest_possible_position(main_thread, element));
 
     // 10. Queue a media element task given the media element to fire an event named seeking at the element.
     // NB: This happens once the playback manager has decided whether the seek goes ahead, in seek_decided().
@@ -2414,13 +2427,11 @@ fn select_resource_in_stable_state(main_thread: &mut MainThread<'_>, element: No
             //     insertions and removals of the node after pointer need nothing more. Removals of the node before
             //     pointer are reported to source_element_child_removed().
             let core = media_core(&element);
-            let selection = core.source_selection.get().wrapping_add(1);
-            core.source_selection.set(selection);
+            core.source_selection.advance();
             core.set(MEDIA_HAS_SOURCE_SELECTION, true);
             core.set(MEDIA_SOURCE_SELECTION_IS_WAITING, false);
             // NB: So that no wait of an earlier run of the algorithm is taken for one of this run.
-            core.source_selection_wait_count
-                .set(core.source_selection_wait_count.get().wrapping_add(1));
+            core.source_selection_wait.advance();
             core.source_candidate.set(Some(candidate.pointer()));
             core.node_before_pointer.set(Some(candidate.pointer()));
             process_candidate(main_thread, element);
@@ -2521,9 +2532,9 @@ fn node_after_pointer(element: NodeRef) -> Option<NodeRef> {
 
 /// Whether `selection` names the run of the resource selection algorithm of `element` in its children mode that goes
 /// on, which a later run of the media element load algorithm replaces.
-fn is_current_source_selection(element: &NodeRef, selection: u32) -> bool {
+fn is_current_source_selection(element: &NodeRef, selection: Generation) -> bool {
     let core = media_core(element);
-    core.has(MEDIA_HAS_SOURCE_SELECTION) && core.source_selection.get() == selection
+    core.has(MEDIA_HAS_SOURCE_SELECTION) && core.source_selection.current() == selection
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-navigator-canplaytype
@@ -2562,7 +2573,7 @@ pub(crate) fn can_play_type(r#type: Utf16StringUnits<'_>) -> MediaSupport {
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
 fn process_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let candidate = source_candidate(&element).expect("the resource selection algorithm processes a candidate");
-    let selection = media_core(&element).source_selection.get();
+    let selection = media_core(&element).source_selection.current();
 
     // 2. ⌛ Process candidate: If candidate does not have a src attribute, or if its src attribute's value is the empty
     //    string, then end the synchronous section, and jump down to the failed with elements step below.
@@ -2611,7 +2622,7 @@ fn process_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
 /// The failed with elements step of the resource selection algorithm of `element`, for the run of the algorithm that
 /// `selection` names.
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
-pub(super) fn failed_with_elements(main_thread: &mut MainThread<'_>, element: NodeRef, selection: u32) {
+pub(super) fn failed_with_elements(main_thread: &mut MainThread<'_>, element: NodeRef, selection: Generation) {
     // 9. Failed with elements: If candidate is not null, then queue a media element task given the media element to
     //    fire an event named error at candidate.
     // NB: The steps after this one run in that same task (see the FIXME in continue_after_failure()), so it's queued
@@ -2716,8 +2727,8 @@ fn waiting(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // NB: Only if this same wait still goes on when the task runs: Once it ends, the fetch it went on to start
     //     delays the load event, and a later wait queues a task of its own.
     let core = media_core(&element);
-    let wait = core.source_selection_wait_count.get().wrapping_add(1);
-    core.source_selection_wait_count.set(wait);
+    core.source_selection_wait.advance();
+    let wait = core.source_selection_wait.current();
     queue_a_media_element_task(
         main_thread,
         element,
@@ -2726,7 +2737,7 @@ fn waiting(main_thread: &mut MainThread<'_>, element: NodeRef) {
             let core = media_core(&element);
             if core.has(MEDIA_HAS_SOURCE_SELECTION)
                 && core.has(MEDIA_SOURCE_SELECTION_IS_WAITING)
-                && core.source_selection_wait_count.get() == wait
+                && core.source_selection_wait.current() == wait
             {
                 set_delaying_the_load_event(main_thread, element, false);
             }
@@ -2776,7 +2787,7 @@ pub(super) fn process_next_candidate(main_thread: &mut MainThread<'_>, element: 
 
     // NB: The pointer itself is still kept in place synchronously, by source_element_child_removed(). Each change
     //     queues a task of its own, and once one task has resumed the selection, the rest find it no longer waiting.
-    let selection = media_core(&element).source_selection.get();
+    let selection = media_core(&element).source_selection.current();
     queue_a_media_element_task(
         main_thread,
         element,
@@ -2839,17 +2850,6 @@ pub(crate) fn child_moved_out(
     process_next_candidate(main_thread, element);
 }
 
-/// # Safety
-///
-/// The node must be a live media element, and the call must be made on the main thread.
-#[inline(always)]
-pub(crate) unsafe fn media_element(element: &NodeCell) -> (MainThread<'static>, NodeRef) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    let element = NodeRef::from_cell(element, &main_thread);
-    (main_thread, element)
-}
-
 // Where the media data that a playback manager plays comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlaybackManagerSource {
@@ -2861,21 +2861,6 @@ pub(super) enum PlaybackManagerSource {
     MediaStream,
 }
 
-pub(super) fn weak_element(element: NodeRef) -> WeakImpl {
-    // SAFETY: The element is a live cell, and this runs on the main thread, which owns its heap.
-    unsafe { WeakImpl::for_cell(NonNull::from(element.cell()).cast()) }
-}
-
-// Runs `steps` for the element that `weak_element` refers to, unless it was collected.
-pub(crate) fn with_live_element(weak_element: &WeakImpl, steps: impl FnOnce(&mut MainThread<'_>, NodeRef)) {
-    let Some(cell) = weak_element.cell() else {
-        return;
-    };
-    // SAFETY: A live weak reference's cell is a live media element, and the manager calls back on the main thread.
-    let (mut main_thread, element) = unsafe { media_element(cell.cast::<NodeCell>().as_ref()) };
-    steps(&mut main_thread, element);
-}
-
 pub(super) fn listen_to_playback_manager(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
@@ -2883,19 +2868,19 @@ pub(super) fn listen_to_playback_manager(
 ) {
     let playback_manager = playback_manager(main_thread, element).expect("the element has a playback manager");
 
-    let weak = weak_element(element);
+    let weak = WeakNode::new(element);
     playback_manager.set_on_playback_state_change(Some(Rc::new(move || {
-        with_live_element(&weak, playback_manager_state_changed);
+        weak.with_live(playback_manager_state_changed);
     })));
-    let weak = weak_element(element);
+    let weak = WeakNode::new(element);
     playback_manager.set_on_seek_decided(Some(Rc::new(move |decision| {
-        with_live_element(&weak, |main_thread, element| {
+        weak.with_live(|main_thread, element| {
             seek_decided(main_thread, element, decision == SeekDecision::Seek);
         });
     })));
-    let weak = weak_element(element);
+    let weak = WeakNode::new(element);
     playback_manager.set_on_playback_state_settled_change(Some(Rc::new(move || {
-        with_live_element(&weak, |main_thread, element| {
+        weak.with_live(|main_thread, element| {
             update_pending_activity(main_thread, element);
         });
     })));
@@ -2905,9 +2890,9 @@ pub(super) fn listen_to_playback_manager(
         PlaybackManagerSource::MediaSource => media_source_buffered_ranges_changed,
         PlaybackManagerSource::MediaStream => return,
     };
-    let weak = weak_element(element);
+    let weak = WeakNode::new(element);
     playback_manager.set_on_buffered_ranges_change(Some(Rc::new(move || {
-        with_live_element(&weak, |main_thread, element| {
+        weak.with_live(|main_thread, element| {
             queue_a_media_element_task(
                 main_thread,
                 element,
@@ -2916,9 +2901,9 @@ pub(super) fn listen_to_playback_manager(
             );
         });
     })));
-    let weak = weak_element(element);
+    let weak = WeakNode::new(element);
     playback_manager.set_on_seekable_ranges_change(Some(Rc::new(move || {
-        with_live_element(&weak, |main_thread, element| {
+        weak.with_live(|main_thread, element| {
             media_controls::seekable_ranges_changed(main_thread, element);
         });
     })));
@@ -2926,9 +2911,9 @@ pub(super) fn listen_to_playback_manager(
 
 pub(super) fn listen_for_playback_manager_errors(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let playback_manager = playback_manager(main_thread, element).expect("the element has a playback manager");
-    let weak = weak_element(element);
+    let weak = WeakNode::new(element);
     playback_manager.set_on_error(Some(Rc::new(move |error| {
-        with_live_element(&weak, |main_thread, element| {
+        weak.with_live(|main_thread, element| {
             handle_playback_manager_error(main_thread, element, ak::Utf16String::from_utf8(error.description()));
         });
     })));
@@ -2975,9 +2960,9 @@ pub(super) fn report_playback_debug_info(main_thread: &mut MainThread<'_>, eleme
         playback_manager.set_debug_info_reporter(None);
         return;
     }
-    let weak = weak_element(element);
+    let weak = WeakNode::new(element);
     playback_manager.set_debug_info_reporter(Some(Rc::new(move || {
-        with_live_element(&weak, media_controls::debug_info_reported);
+        weak.with_live(media_controls::debug_info_reported);
     })));
 }
 

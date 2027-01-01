@@ -21,12 +21,6 @@
 // the pens, and the events they fire. An EventHandler makes the cell as the first pointer reaches its navigable.
 // NB: The structs live on the stack, for the call they are passed to or from.
 
-namespace Web::CSS::ComputedValuesFFI {
-
-struct ComputedCursor;
-
-}
-
 namespace Web {
 
 // The page that the mouse is on and the input event being handled.
@@ -174,17 +168,6 @@ struct ContextMenuText {
     bool has_selection { false };
 };
 
-// What a clock lane reads of a drag selecting the page's text by characters, which it shows beside a task.
-struct SelectionDragForLanes {
-    // A StyleNodeID, or 0 where there is no such drag.
-    u32 anchor { 0 };
-    // Where the anchor is a text node, the offset in its text.
-    u32 anchor_offset { 0 };
-    // Where the anchor is an element, the first child after the boundary point that the lane knows of.
-    u32 anchor_child { 0 };
-    CSSPixelRect scrollport {};
-};
-
 // A file that the user drags into the page from outside it, whose contents pass to the drag data store.
 struct DraggedFile {
     ByteBuffer* contents_owner;
@@ -258,7 +241,7 @@ bool web_page_find_context_menu_target(ContextMenu const&, ContextMenuTarget&);
 void web_page_pointers_select_text_for_context_menu(GC::ForeignCell&, ContextMenu const&, DOM::Node const* link, ContextMenuText&);
 void web_page_pointers_open_keyboard_context_menu(GC::ForeignCell&, u32 modifiers, PointerInputOutcome&);
 void web_page_pointers_run_auto_scrolls(GC::ForeignCell&, double frame_timestamp);
-void web_page_pointers_selection_drag_for_lanes(GC::ForeignCell const&, SelectionDragForLanes&);
+void web_page_pointers_selection_drag_for_lanes(GC::ForeignCell const&, Layout::RustFFI::SelectionDragForLanes&);
 void web_page_pointers_release_mouse(GC::ForeignCell&, MouseRelease);
 void web_page_pointers_forget_active_document(GC::ForeignCell&);
 void web_page_pointers_clear_hover_for_next_test(GC::ForeignCell&, MouseContext const&);
@@ -284,7 +267,7 @@ void web_page_adopt_async_scroll_offsets(DOM::Document*);
 GC::ForeignCell* web_page_scrolling_of_compositor_context(DOM::Document*, CompositorContextId);
 void web_page_note_press_event(DOM::Document*, PressEvent);
 void web_page_note_hover_may_be_stale(DOM::Document*);
-bool web_page_show_image_cursor(DOM::Document*, CSS::ComputedValuesFFI::ComputedCursor const*, u32 index, Compositing::RustFFI::NodeSlotId owner_slot, Compositing::RustFFI::NodeSlotId painted_for_slot);
+void web_page_show_image_cursor(DOM::Document*, Gfx::DecodedImageFrame const*, i32 hotspot_x, i32 hotspot_y);
 void web_page_set_caret_hit_test_debug_rect(DOM::Document*, CSSPixelRect const*);
 void web_page_forward_hover_to_remote_content(DOM::Node* container, CSSPixelPoint const* position, CSSPixelPoint screen_position, u32 buttons, u32 modifiers);
 }

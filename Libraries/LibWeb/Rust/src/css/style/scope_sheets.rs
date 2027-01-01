@@ -15,7 +15,7 @@ use super::rule_cache::{
     PublishedPositionTryRules, StyleRuleCache, give_up_animation_keyframes, give_up_position_try_rules,
 };
 use super::sheet_imports::collect_imports;
-use super::sheet_input::{self, FfiSheetFontsChange, RecordInEngine, node};
+use super::sheet_input::{self, FfiSheetFontsChange, RecordInEngine, host_of, node};
 use super::sheet_parsing::parse_the_rules_of_a_style_sheet;
 use crate::css::counter_representation::RegisteredCounterStyles;
 use crate::css::counter_style::CounterStyleRules;
@@ -23,6 +23,7 @@ use crate::css::media_list::MediaList;
 use crate::css::parser::syntax_parser::parse_shared_stylesheet;
 use crate::css::parser::value_parser::{ParseContext, RandomFunctionIndex};
 use crate::css::rule::NativeRuleList;
+use crate::css::style::sheet_input::host_if_made;
 use crate::css::style_compute::FfiLengthResolutionContext;
 use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource};
 use crate::dom::bindings::OnMainThread;
@@ -35,7 +36,7 @@ use crate::dom::strings::{StringField, equals_ignoring_ascii_case};
 use crate::dom::trace::WrappableMember;
 use crate::html::base::is_in_a_document_tree;
 use crate::html::presentational_hints::attribute;
-use crate::render_state::{BegunRead, DocumentHost};
+use crate::render_state::BegunRead;
 use crate::stage::MainThread;
 use ak::Utf16View;
 use libgc_api::Trace;
@@ -44,12 +45,6 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
-
-unsafe extern "C" {
-    /// The Layout::RustFFI::DocumentHost of the layout node arena of `document`, which it makes where it has none and
-    /// `create`, or null.
-    fn web_css_layout_node_arena_host(document: &NodeCell, create: bool) -> *const c_void;
-}
 
 /// A sheet that a scope, an element, a font face or an object of CSSOM holds. A sheet that nothing holds this way is
 /// dead: it forgets its documents, though a reference to it may live on.
@@ -1113,15 +1108,6 @@ pub(super) fn set_flag(scope: NodeRef, flag: u16, value: bool) {
     flags.set(if value { flags.get() | flag } else { flags.get() & !flag });
 }
 
-pub(crate) fn layout_node_arena_host(document: NodeRef, create: bool) -> Option<&'static DocumentHost> {
-    // SAFETY: The document is live, and the host lives as long as it.
-    unsafe {
-        web_css_layout_node_arena_host(document.cell(), create)
-            .cast::<DocumentHost>()
-            .as_ref()
-    }
-}
-
 /// The tree scope of a document.
 const DOCUMENT_TREE_SCOPE: u32 = 0;
 
@@ -1288,7 +1274,7 @@ fn publish_position_try_rules(scope: NodeRef, data: &StyleScopeData) {
 
     // NB: The position options of a box are made from these rules as it is laid out, so a box whose options they
     //     moved must be laid out again.
-    if let Some(host) = layout_node_arena_host(scope.document(), false) {
+    if let Some(host) = host_if_made(scope.document()) {
         crate::layout::layout_changes::render_state_set_needs_full_layout_tree_update(host);
     }
 }
@@ -1639,7 +1625,7 @@ fn publish_counter_styles_if_changed(scope: NodeRef, parent_tree_scope: Option<u
         return;
     }
 
-    let host = layout_node_arena_host(scope.document(), true).expect("the layout node arena was just made");
+    let host = host_of(scope.document());
     crate::css::counter_representation::publish_counter_styles(
         host,
         style_engine_tree_scope(scope),
@@ -1657,14 +1643,7 @@ pub(crate) fn counter_styles_read_the_viewport(document: NodeRef) -> bool {
 }
 
 /// Has the scopes of `document` whose counter styles read the viewport, which moved, resolve them again.
-///
-/// # Safety
-///
-/// `document` must be a live document, on its thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_invalidate_counter_styles_that_read_the_viewport(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let document = unsafe { node(document) };
+pub(super) fn invalidate_counter_styles_that_read_the_viewport(document: NodeRef) {
     let reads_the_viewport = |scope| has_flag(scope, STYLE_SCOPE_COUNTER_STYLES_READ_THE_VIEWPORT);
     let mut any_scope_reads_the_viewport = false;
     let mut mark_reader = |scope| {

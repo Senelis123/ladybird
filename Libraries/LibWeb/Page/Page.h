@@ -81,6 +81,7 @@
 #include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
+#include <LibWebCommon/HTML/InputMode.h>
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/HTML/PostedMessageDescriptor.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
@@ -93,7 +94,6 @@
 #include <LibWebCommon/HTML/WebViewHints.h>
 #include <LibWebCommon/HTML/WindowType.h>
 #include <LibWebCommon/HTML/WorkerAgentForward.h>
-#include <LibWebCommon/IndexedDB/TransactionChanges.h>
 #include <LibWebCommon/Page/CompositorContextId.h>
 #include <LibWebCommon/Page/ContextMenuForInputEventsTarget.h>
 #include <LibWebCommon/Page/EventResult.h>
@@ -119,6 +119,7 @@
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/WebAuthentication/AuthenticatorMessages.h>
 #include <LibWebCommon/WebExtensions/ExtensionViewType.h>
+#include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <LibWebCommon/WebView/DictionaryLookup.h>
 #include <LibWebCommon/WebView/Mutation.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
@@ -157,6 +158,18 @@ enum class ScreenshotOrigin : u8 {
 enum class HubWillReply : u8 {
     No,
     Yes,
+};
+
+// What the input method of the platform needs to know of the page.
+struct InputMethodState {
+    Optional<DevicePixelRect> caret_rect {};
+    bool is_enabled { false };
+    bool is_sensitive { false };
+    HTML::InputMode input_mode { HTML::InputMode::Text };
+    i32 cursor { 0 };
+    i32 anchor { 0 };
+    Utf16String text_before_cursor {};
+    Utf16String text_after_cursor {};
 };
 
 class WEB_API Page final : public GC::Cell {
@@ -232,6 +245,13 @@ public:
     GC::Ptr<HTML::LocalNavigable> hosted_focused_navigable() const;
     void set_focused_navigable(HTML::Navigable&);
     void system_focus_changed();
+    // The element that an assistive technology clicks as it presses the node of the accessibility tree.
+    GC::Ptr<DOM::Element> element_for_accessibility_press(UniqueNodeID);
+    // Returns whether the action went ahead.
+    bool perform_accessibility_action(UniqueNodeID, StringView action, WebView::AccessibilityActionValue const&);
+
+    // Brings the layout of the document with the focus up to date.
+    InputMethodState input_method_state();
     void focused_navigable_changed_in_another_page(HTML::CrossProcessId);
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
 
@@ -400,19 +420,17 @@ public:
     void color_picker_update(u64 request_id, Optional<Color> picked_color, HTML::ColorPickerUpdateState state);
 
     // Has the client show the items below the element, in the drop-down box that already shows if the ID is 0.
-    CSSPixelRect request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items, u64 request_id);
+    CSSPixelRect request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items, CSSPixelRect target_rect, CSSPixels item_font_size, u64 request_id);
 
     using SpellCheckRequest = GC::Ref<GC::Function<void(Vector<SpellingError>)>>;
-    bool spell_checking_available() const { return m_spell_checking_available; }
-    void set_spell_checking_available(bool available) { m_spell_checking_available = available; }
+    void set_spell_checking_available(bool available);
     // NB: The bindings translate the documents of the page, see Bindings/Rust/src/page/translation.rs.
     using TranslationCallback = GC::Ref<GC::Function<void(Optional<Vector<TranslationRun>>)>>;
     TranslationLanguageSample translation_language_sample();
     void start_translation(String const& source_language, String const& target_language);
     void stop_translation();
     using WritingSuggestionRequest = GC::Ref<GC::Function<void(Optional<WritingSuggestion>)>>;
-    bool writing_suggestions_available() const { return m_writing_suggestions_available; }
-    void set_writing_suggestions_available(bool available) { m_writing_suggestions_available = available; }
+    void set_writing_suggestions_available(bool available);
     using TextReplacementRequest = GC::Ref<GC::Function<void(Optional<TextReplacement>)>>;
     void receive_geolocation_position(u64 request_id, Geolocation::GeolocationPositionResult const&);
 
@@ -548,9 +566,8 @@ public:
     FindInPageResult continue_find_in_page(FindInPageStep);
     FindInPageDim find_in_page_dim(DOM::Document const&) const;
     void stop_dimming_for_find_in_page();
-    // The find-in-page session, a cell of the Rust bindings, or null for a page that was never searched.
+
     GC::Ref<GC::ForeignCell> state() const { return m_state; }
-    GC::Ptr<GC::ForeignCell> find_in_page_session() const { return m_find_in_page_session; }
 
     bool listen_for_dom_mutations() const { return m_listen_for_dom_mutations; }
     void set_listen_for_dom_mutations(bool);
@@ -571,6 +588,8 @@ public:
     void did_deny_fullscreen_window();
 
 private:
+    DOM::Node* node_for_accessibility(UniqueNodeID) const;
+
     explicit Page(GC::Ref<PageClient>);
     virtual void visit_edges(Visitor&) override;
     virtual void finalize() override;
@@ -680,8 +699,6 @@ private:
     // back, so this page keeps them alive until they finish, if need be by timing out.
     HashTable<GC::Ref<HTML::CheckUnloadingCanceledState>> m_unloading_canceled_checks;
 
-    bool m_spell_checking_available { false };
-    bool m_writing_suggestions_available { false };
     Vector<UniqueNodeID> m_canvas_elements;
     Vector<GC::Ref<HTML::OffscreenCanvas>> m_offscreen_canvases_pending_placeholder_commit;
     Optional<UniqueNodeID> m_image_context_menu_element_id;
@@ -701,8 +718,6 @@ private:
     // according to user preferences).
     // NOTE: This value also impacts the navigation processing model.
     bool m_pdf_viewer_supported { true };
-
-    GC::Ptr<GC::ForeignCell> m_find_in_page_session;
 
     bool m_listen_for_dom_mutations { false };
     bool m_accessibility_interested { false };
@@ -867,7 +882,7 @@ public:
     virtual void page_did_retain_blob_url_token([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] URL::BlobURLEntry::Token token) { }
     virtual Optional<FileAPI::SerializedBlobURLEntry> page_did_request_blob_url_entry([[maybe_unused]] Utf16String const& url, [[maybe_unused]] Optional<URL::BlobURLEntry::Token> token) { return {}; }
     virtual Optional<URL::Origin> page_did_request_blob_url_entry_origin([[maybe_unused]] Utf16String const& url) { return {}; }
-    virtual void page_did_update_indexed_database([[maybe_unused]] String const& url, [[maybe_unused]] IndexedDB::TransactionChanges const&) { }
+    virtual void page_did_update_indexed_database([[maybe_unused]] String const& update) { }
     struct NewWebViewResult {
         GC::Ptr<Page> page;
         String window_handle;

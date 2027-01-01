@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::rc::Rc;
 
-use ak::Utf16String;
+use ak::{Generation, Utf16String};
 use libhttp_rust::header_list::{ExtractedHeaderListValues, ExtractedLength, HeaderListView};
 use libjs_rust::api::{Date, Object, Trace, Value, Vm};
 use libmedia_rust::media_support::MediaSupport;
@@ -34,7 +34,7 @@ use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, interface_cell, interface_object_ref, realm_of_node_document};
-use crate::bindings::promise::{pending_steps, run_pending_steps};
+use crate::bindings::promise::{pending_steps, queue_a_global_task_on_unique_task_source, run_pending_steps};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::document_of;
@@ -89,12 +89,6 @@ pub(crate) enum CanPlayTypeResult {
 }
 
 unsafe extern "C" {
-    fn web_html_media_element_queue_a_global_task(
-        element: *mut c_void,
-        global_settings_object: *mut c_void,
-        cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void),
-    );
     fn web_html_media_element_queue_task(
         element: *mut c_void,
         retention: TaskRetention,
@@ -168,7 +162,7 @@ pub(crate) const HOOKS: MediaElementOps = MediaElementOps {
 };
 
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
-fn fetch_media_resource(element: &NodeCell, first_byte: u64, fetch_generation: u32) -> NonNull<c_void> {
+fn fetch_media_resource(element: &NodeCell, first_byte: u64, fetch_generation: Generation) -> NonNull<c_void> {
     let element = DomNode::from(element);
     let fetch_data = dom_bindings::media_remote_fetch_data(element.on_main_thread(), element.cell())
         .expect("the element fetches its media resource");
@@ -253,7 +247,7 @@ struct ProcessMediaResponse {
     #[gc(untraced)]
     first_byte: u64,
     #[gc(untraced)]
-    fetch_generation: u32,
+    fetch_generation: Generation,
 }
 
 impl ProcessResponse for ProcessMediaResponse {
@@ -276,7 +270,7 @@ struct ResponseBodySteps {
     #[gc(untraced)]
     first_byte: u64,
     #[gc(untraced)]
-    fetch_generation: u32,
+    fetch_generation: Generation,
     #[gc(untraced)]
     response_is_cors_cross_origin: bool,
     #[gc(untraced)]
@@ -333,7 +327,7 @@ fn process_media_response(
     element: DomNode,
     response: &CppResponseView,
     first_byte: u64,
-    fetch_generation: u32,
+    fetch_generation: Generation,
 ) {
     let Some(fetch_data) = dom_bindings::media_remote_fetch_data(element.on_main_thread(), element.cell()) else {
         return;
@@ -723,11 +717,8 @@ pub(crate) fn queue_a_global_task_on_the_media_element_event_task_source<C: Trac
     captures: C,
     steps: fn(&Vm, C),
 ) {
-    let cell = pending_steps(vm, captures, steps);
-    // SAFETY: The media element, the settings object and the cell are live.
-    unsafe {
-        web_html_media_element_queue_a_global_task(element.as_ptr(), settings.as_ptr(), cell, run_pending_steps);
-    }
+    let task_source = dom_bindings::media_element_event_task_source(world::on_main_thread(vm), element.cell());
+    queue_a_global_task_on_unique_task_source(vm, settings, task_source, captures, steps);
 }
 
 /// Queues a media element task given the element to fire an event with the name at the target.

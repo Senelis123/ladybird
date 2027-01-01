@@ -31,9 +31,9 @@ use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 
 use super::browsing_context::{BrowsingContextRef, RawNullableBrowsingContextRef};
+use super::content_viewport::map_rect_to_page;
 use super::document_lifecycle::{
-    DocumentLifecycleQuery, abort_a_document_and_its_descendants, query, root_node, rooted_node,
-    steps_to_fire_beforeunload,
+    abort_a_document_and_its_descendants, root_node, rooted_node, steps_to_fire_beforeunload,
 };
 use super::event_loop::task::{TaskSource, queue_a_global_task};
 use super::iframe::stop_lazy_loading;
@@ -55,6 +55,7 @@ use crate::dom::node_core::{DocumentLifecycleFlag, DocumentLoadingFlag, Document
 use crate::dom::node_ref::{NodeRef, NullableNodeRef, RawNodeRef, RawNullableNodeRef};
 use crate::dom::prefix::OpaqueCxx;
 use crate::dom::trace::WrappableMember;
+use crate::layout::used_values::FfiCssPixelRect;
 use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -858,6 +859,18 @@ impl LocalNavigableRef {
         unsafe { &self.0.0.cast::<LocalNavigablePrefix>().as_ref().core }
     }
 
+    /// The parent of the navigable, if this process hosts the document of that too.
+    pub(super) fn local_parent(self) -> Option<Self> {
+        self.parent()?.as_local()
+    }
+
+    /// The outermost navigable around this one whose document this process hosts.
+    pub(super) fn local_root(self) -> Self {
+        core::iter::successors(Some(self), |navigable| navigable.local_parent())
+            .last()
+            .unwrap_or(self)
+    }
+
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-document
     pub fn active_document(self) -> Option<NodeRef> {
         // SAFETY: The navigable keeps its active document alive.
@@ -1450,7 +1463,7 @@ impl LocalNavigableRef {
             }
             // NB: Firing beforeunload only shows an unload prompt where the document's relevant global object has sticky
             //     activation and its active sandboxing flag set does not have its sandboxed modals flag set.
-            if query(main_thread, document, DocumentLifecycleQuery::WindowHasStickyActivation)
+            if window_hooks::has_sticky_activation(main_thread, document)
                 && !document
                     .document_core()
                     .active_sandboxing_flag_set()
@@ -1978,6 +1991,20 @@ pub unsafe extern "C" fn rust_html_local_navigable_set_ongoing_navigation_withou
     // SAFETY: Guaranteed by the caller.
     let new_value = unsafe { new_value.to_ongoing_navigation() };
     navigable.local_core().ongoing_navigation.set(new_value);
+}
+
+/// See [`map_rect_to_page`], for C++.
+///
+/// # Safety
+///
+/// As for [`rust_html_local_navigable_ongoing_navigation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_local_navigable_map_rect_to_page(
+    navigable: RawLocalNavigableRef,
+    rect: &mut FfiCssPixelRect,
+) {
+    // SAFETY: Guaranteed by the caller.
+    *rect = map_rect_to_page(&unsafe { main_thread() }, navigable, (*rect).into()).into();
 }
 
 /// Can run script.

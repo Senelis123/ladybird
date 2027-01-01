@@ -21,6 +21,7 @@ use crate::html::media::pause_element;
 use crate::html::media::{fire_media_event, is_allowed_to_play, node_document_allows_autoplay};
 use crate::html::media_controls;
 use crate::html::media_presentation::{register_video_sink, unregister_video_sink};
+use ak::Generation;
 use core::cell::Cell;
 use core::cell::RefCell;
 use core::ffi::c_void;
@@ -49,6 +50,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::node_ref::RawNodeRef;
 use crate::dom::strings::equals_ignoring_ascii_case;
 use crate::dom::trace::InterfaceObjectRef;
+use crate::dom::weak_node::WeakNode;
 use crate::html::event_loop::task::TaskRetention;
 use crate::html::event_loop::task::queue_a_media_element_task;
 use crate::html::html_video_element::VideoFrameCallbackMetadata;
@@ -104,8 +106,6 @@ use crate::html::media::set_ready_state;
 use crate::html::media::set_show_poster;
 use crate::html::media::step;
 use crate::html::media::take_pending_play_promises;
-use crate::html::media::weak_element;
-use crate::html::media::with_live_element;
 use crate::html::presentational_hints::attribute;
 use crate::stage::MainThread;
 
@@ -144,7 +144,7 @@ pub(crate) enum FailureSteps {
     MediaProvider,
     Attribute,
     /// For the run of the algorithm in its children mode that the number names.
-    Elements(u32),
+    Elements(Generation),
 }
 
 /// The fetch of the media resource of a media element, whatever ranges of it are requested.
@@ -222,7 +222,7 @@ pub struct MediaElementOps {
     pub create_track_lists: fn(element: &NodeCell) -> MediaTrackLists,
     /// Fetches the media resource of the element from a byte offset on, for the fetch that a generation names, and
     /// returns the fetch controller.
-    pub fetch_media_resource: fn(element: &NodeCell, first_byte: u64, fetch_generation: u32) -> NonNull<c_void>,
+    pub fetch_media_resource: fn(element: &NodeCell, first_byte: u64, fetch_generation: Generation) -> NonNull<c_void>,
     pub media_source_ready_state_is_closed: fn(media_source: InterfaceObjectRef) -> bool,
     pub media_source_set_has_ever_been_attached: fn(media_source: InterfaceObjectRef),
     pub media_source_set_assigned_to_media_element: fn(media_source: InterfaceObjectRef, element: &NodeCell),
@@ -365,16 +365,15 @@ fn is_current_remote_fetch(element: &NodeRef, fetch_data: &Weak<RemoteFetchData>
     remote_fetch_data(element).is_some_and(|current| core::ptr::eq(Rc::as_ptr(&current), fetch_data.as_ptr()))
 }
 
-pub(crate) fn is_current_fetch_generation(element: &NodeRef, fetch_generation: u32) -> bool {
-    media_core(element).state.ensure().current_fetch_generation.get() == fetch_generation
+pub(crate) fn is_current_fetch_generation(element: &NodeRef, fetch_generation: Generation) -> bool {
+    media_core(element).state.ensure().current_fetch_generation.current() == fetch_generation
 }
 
 /// Names the next fetch of the media resource of `element`, so that what the one before it queued does nothing more.
-fn next_fetch_generation(element: &NodeRef) -> u32 {
+fn next_fetch_generation(element: &NodeRef) -> Generation {
     let current_fetch_generation = &media_core(element).state.ensure().current_fetch_generation;
-    let fetch_generation = current_fetch_generation.get().wrapping_add(1);
-    current_fetch_generation.set(fetch_generation);
-    fetch_generation
+    current_fetch_generation.advance();
+    current_fetch_generation.current()
 }
 
 pub(crate) fn download_is_suspended(element: &NodeRef) -> bool {
@@ -481,7 +480,7 @@ fn should_wait_for_an_implementation_defined_event_before_fetching_the_resource(
 fn wait_for_an_implementation_defined_event_before_fetching_the_resource(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    fetch_generation: u32,
+    fetch_generation: Generation,
 ) {
     media_core(&element).set(MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT, true);
 
@@ -523,7 +522,7 @@ fn wait_for_an_implementation_defined_event_before_fetching_the_resource(
 
 /// Whether the resource fetch algorithm of `element` still waits for an implementation-defined event in the fetch
 /// that `fetch_generation` names.
-fn still_waits_for_an_implementation_defined_event(element: &NodeRef, fetch_generation: u32) -> bool {
+fn still_waits_for_an_implementation_defined_event(element: &NodeRef, fetch_generation: Generation) -> bool {
     is_current_fetch_generation(element, fetch_generation)
         && media_core(element).has(MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT)
 }
@@ -606,9 +605,9 @@ pub(crate) fn load_url_resource(
     assert!(is_fully_active(element.document()));
 
     let stream = RemoteMediaStream::create();
-    let weak = weak_element(element);
+    let weak = WeakNode::new(element);
     stream.set_data_request_callback(Some(Rc::new(move |offset| {
-        with_live_element(&weak, |main_thread, element| {
+        weak.with_live(|main_thread, element| {
             handle_data_request(main_thread, element, offset);
         });
     })));
@@ -668,7 +667,7 @@ fn run_remote_mode_resource_fetch_steps(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     first_byte: u64,
-    fetch_generation: u32,
+    fetch_generation: Generation,
 ) {
     if !media_core(&element).playback_manager.is_set() {
         set_up_playback_manager_for_remote(main_thread, element);
@@ -1077,12 +1076,12 @@ fn set_up_playback_manager_for_remote(main_thread: &mut MainThread<'_>, element:
             .stream,
     );
     let playback_manager_generation = media_core(&element).playback_manager.generation_of_current();
-    let weak = weak_element(element);
-    let weak_for_rejection = weak_element(element);
+    let weak = WeakNode::new(element);
+    let weak_for_rejection = WeakNode::new(element);
     playback_manager
         .add_media_source(&stream)
         .when_resolved(move |added_tracks| {
-            with_live_element(&weak, |main_thread, element| {
+            weak.with_live(|main_thread, element| {
                 let playback_manager_is_gone =
                     || media_core(&element).playback_manager.generation_of_current() != playback_manager_generation;
                 listen_for_playback_manager_errors(main_thread, element);
@@ -1117,7 +1116,7 @@ fn set_up_playback_manager_for_remote(main_thread: &mut MainThread<'_>, element:
             });
         })
         .when_rejected(move |error| {
-            with_live_element(&weak_for_rejection, |main_thread, element| {
+            weak_for_rejection.with_live(|main_thread, element| {
                 handle_playback_manager_error(main_thread, element, Utf16String::from_utf8(error.description()));
             });
         });
@@ -1586,9 +1585,9 @@ pub(crate) fn metadata_parsed(main_thread: &mut MainThread<'_>, element: NodeRef
 
 fn follow_duration_changes_of_playback_manager(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let playback_manager = playback_manager(main_thread, element).expect("the element has a playback manager");
-    let weak = weak_element(element);
+    let weak = WeakNode::new(element);
     playback_manager.set_on_duration_change(Some(Rc::new(move |duration| {
-        with_live_element(&weak, |main_thread, element| {
+        weak.with_live(|main_thread, element| {
             set_duration(main_thread, element, media_duration_in_seconds(duration), None);
         });
     })));

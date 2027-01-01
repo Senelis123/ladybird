@@ -13,14 +13,15 @@
 use super::StyleEngine;
 use super::atoms::AtomLease;
 use super::bridge::{
-    FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiRecordDemand, FfiRecordDemandAnswer,
-    PseudoElementRecordDemand,
+    ElementRecordDemand, FfiElementDeclarationDelta, FfiRecordDemandAnswer, PseudoElementRecordDemand,
+    retain_host_record,
 };
 use super::custom_property_environments::{environment_identity, retained_store};
 use super::font_resolution::{FontResolverHost, PublishedFontFaces};
 use super::identities::MintedElements;
 use super::inputs::RetainedCustomPropertyData;
 use super::instrumentation::Counter;
+use super::pipeline::Record;
 use super::pipeline::compute::DocumentFonts;
 use super::pipeline::projection::ProjectionPublication;
 use super::publication::RecordDemand;
@@ -30,9 +31,12 @@ use super::style_nodes::node_for_style_node;
 use super::tree::{StyleNodeID, TextArrival, TreeScopeID};
 use super::{HashMap, StyleAtomID};
 use crate::css::custom_properties::CustomPropertyStore;
+use crate::css::selector::PseudoElementType;
+use crate::css::style::arrivals::request_frame_for_first_recorded_input;
 use crate::css::transition::{FfiTransitionAction, FfiTransitionInput, TransitionDecision};
+use crate::dom::cssom_view::forced_read;
 use crate::dom::node::NodeCell;
-use crate::dom::node_core::TimerMember;
+use crate::dom::node_core::{DocumentLifecycleFlag, TimerMember};
 use crate::dom::node_ref::NodeRef;
 use crate::fast_hash::FastSet;
 use crate::platform::font_plugin::FontPlugin;
@@ -52,8 +56,6 @@ unsafe extern "C" {
         data: usize,
         repeating: bool,
     ) -> NonNull<c_void>;
-    /// Trims the scratch of the style engine of `document` where that is due.
-    fn web_css_trim_style_scratch(document: &NodeCell);
 }
 
 /// One hand-written write of the host to a document's style engine.
@@ -427,12 +429,6 @@ fn sampled_over(data: Option<&Arc<CustomPropertyStore>>, is_animation_overlay: b
     })
 }
 
-/// Mint the identity of the document itself.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_mint_style_node(host: &DocumentHost) -> u32 {
-    mint_style_nodes(host, 1).only().raw()
-}
-
 /// The host publishes the nodes' facts under the same identities it sends the engine.
 /// A shadow root can take its identity alone before any of its descendants arrive.
 pub(crate) fn mint_style_nodes(host: &DocumentHost, count: usize) -> MintedElements {
@@ -506,13 +502,6 @@ pub extern "C" fn style_engine_style_may_follow_scrolling(host: &DocumentHost) -
     host.engine_memo().style_may_follow_scrolling.get()
 }
 
-/// Publishes what the host wrote of its elements since its last barrier, which the engine takes in order with the
-/// host's other writes.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_submit_staged_input(host: &DocumentHost) {
-    host.publish_element_writes();
-}
-
 /// The document host `host` names.
 ///
 /// # Safety
@@ -551,35 +540,24 @@ pub(crate) fn held_environment(host: &DocumentHost, node: StyleNodeID, pseudo: O
     }
 }
 
-/// The nodes whose style depends on the axes of the viewport `moved_axes` names, as `StyleEnvironment` bits, handed
-/// to `append` one by one.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `append` must take each node synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_viewport_dependent_nodes(
+/// The nodes whose style depends on the axes of the viewport `moved_axes` names.
+pub(super) fn viewport_dependent_nodes(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
-    moved_axes: u8,
-    context: *mut c_void,
-    append: unsafe extern "C" fn(*mut c_void, u32),
-) {
-    let moved = super::input_types::StyleEnvironment::from_bits(moved_axes);
-    let nodes = with_engine_and_arena(read, host, |engine, arena| {
+    moved_axes: super::input_types::StyleEnvironment,
+) -> Vec<StyleNodeID> {
+    with_engine_and_arena(read, host, |engine, arena| {
         let mut nodes = engine.computed_group_sets.viewport_dependent_nodes();
         if let Some(live) = engine.retained.live_style.as_ref() {
-            nodes.retain(|&node| StyleNodeID::from_raw(node).is_none_or(|node| live.reads_viewport_axes(node, moved)));
+            nodes.retain(|&node| {
+                StyleNodeID::from_raw(node).is_none_or(|node| live.reads_viewport_axes(node, moved_axes))
+            });
         }
         nodes.extend(arena.nodes_with_first_line_reading_viewport().map(StyleNodeID::raw));
         nodes.sort_unstable();
         nodes.dedup();
-        nodes
-    });
-    for node in nodes {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { append(context, node) };
-    }
+        nodes.into_iter().filter_map(StyleNodeID::from_raw).collect()
+    })
 }
 
 /// Has the engine keep the random base values of the keys that name the element whose style node `node` was, as the
@@ -604,19 +582,16 @@ pub(crate) fn unpark_element_random_base_values(host: &DocumentHost, node: Style
     queue(host, EngineWrite::UnparkRandomBaseValues { node, slot });
 }
 
-/// Answer a read of one element's style the host makes before the next style update.
-///
-/// NB: The demand arrives as a `u32`. rustc assumes a narrower parameter arrives zero-extended, which x86-64 callers
-///     need not do, and GCC does not.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_answer_record_demand(
+/// The record that answers a read of one element's style the host makes before the next style update.
+pub(crate) fn answer_element_record_demand(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
-    node: u32,
-    demand: u32,
-) -> FfiRecordDemandAnswer {
-    let demand = FfiRecordDemand::from_raw(demand).expect("the host demands a record it names");
-    ask_record_demand(host, read, node, RecordDemand::Element(demand))
+    node: StyleNodeID,
+    demand: ElementRecordDemand,
+) -> Option<Arc<Record>> {
+    let answer = ask_record_demand(host, read, node, RecordDemand::Element(demand));
+    // SAFETY: The engine holds the record it answers with until the element's styles are next read or settled.
+    unsafe { retain_host_record(answer.record.host_record.cast()) }
 }
 
 /// Answer a read of one of an element's pseudo-elements the host makes before the next style update. `name_argument`
@@ -627,13 +602,13 @@ pub(crate) fn answer_pseudo_element_record_demand(
     read: &crate::render_state::BegunRead,
     node: StyleNodeID,
     demand: PseudoElementRecordDemand,
-    pseudo_element: FfiDemandedPseudoElement,
+    pseudo_element: PseudoElementType,
     name_argument: StyleAtomID,
 ) -> FfiRecordDemandAnswer {
     ask_record_demand(
         host,
         read,
-        node.raw(),
+        node,
         RecordDemand::PseudoElement(demand, pseudo_element, name_argument),
     )
 }
@@ -641,12 +616,9 @@ pub(crate) fn answer_pseudo_element_record_demand(
 fn ask_record_demand(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
-    node: u32,
+    node: StyleNodeID,
     demand: RecordDemand,
 ) -> FfiRecordDemandAnswer {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return FfiRecordDemandAnswer::default();
-    };
     with_engine(read, host, |engine| {
         super::bridge::answer_record_demand(engine, node, demand)
     })
@@ -721,12 +693,11 @@ impl EngineMemo {
         if self.has_sheet_input.get() {
             return;
         }
-        // SAFETY: The document is live.
-        unsafe { super::arrivals::web_css_request_frame_for_first_recorded_input(document.cell(), false) };
+        request_frame_for_first_recorded_input(host_of(document), document, false);
         self.has_sheet_input.set(true);
     }
 
-    pub(super) fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+    pub(crate) fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
         self.style_nodes.trace(visitor);
         self.scratch_trim_timer.trace(visitor);
     }
@@ -1016,11 +987,9 @@ impl DeferredInputs {
                 reaction,
                 inherited_style_groups,
             } => (node, reaction, inherited_style_groups),
-            StyleChange::RecordContainerQueryInput { node } => (
-                Some(node),
-                STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE,
-                0,
-            ),
+            StyleChange::RecordContainerQueryInput { node } => {
+                (node, STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE, 0)
+            }
             StyleChange::ConsumeElementStyleInput { node } => {
                 if let Ok(index) = self.search(node) {
                     self.inputs.remove(index);
@@ -1037,9 +1006,6 @@ impl DeferredInputs {
                 return;
             }
             _ => return,
-        };
-        let Some(node) = node else {
-            return;
         };
         if reaction == 0 {
             return;
@@ -1180,6 +1146,24 @@ pub(crate) fn has_deferred_element_style_input(host: &DocumentHost, read: &Begun
     with_engine(read, host, |engine| engine.has_deferred_element_style_input(style_node))
 }
 
+/// Has the style engine record the dependents of the size containers that waited for a layout to commit their boxes, if
+/// any did.
+pub(crate) fn evaluate_size_containers_needing_evaluation_after_layout(
+    document: NodeRef,
+    host: &DocumentHost,
+    read: &BegunRead,
+) {
+    if !has_size_containers_needing_evaluation_after_layout(host, read) {
+        return;
+    }
+    request_frame_for_first_recorded_input(host, document, true);
+    // NB: The change reads the projection rows as the host wrote them.
+    host.publish_element_writes();
+    host.queue_change(ArenaChange::Style(
+        super::boundary::StyleChange::EvaluateSizeContainersNeedingEvaluationAfterLayout,
+    ));
+}
+
 /// Whether a size container waits for layout to be evaluated, which the host knows without asking where it wrote
 /// nothing since its last job.
 pub(crate) fn has_size_containers_needing_evaluation_after_layout(host: &DocumentHost, read: &BegunRead) -> bool {
@@ -1247,8 +1231,8 @@ const SCRATCH_TRIM_DELAY: Duration = Duration::from_seconds(1);
 
 pub(super) fn note_style_update_for_scratch_trim(document: NodeRef) {
     unsafe extern "C" fn trim(document: *mut c_void, _: usize) {
-        // SAFETY: The timer keeps the document alive.
-        unsafe { web_css_trim_style_scratch(&*document.cast::<NodeCell>()) };
+        // SAFETY: The timer, which runs on the main thread, keeps the document alive.
+        trim_scratch_if_due(unsafe { super::sheet_input::node(&*document.cast::<NodeCell>()) });
     }
 
     let memo = host_of(document).engine_memo();
@@ -1266,28 +1250,29 @@ pub(super) fn note_style_update_for_scratch_trim(document: NodeRef) {
     }
 }
 
-/// Whether the document of `host` has not styled for long enough to trim its scratch. Where it has, the timer waits
-/// again.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_scratch_trim_is_due(host: &DocumentHost) -> bool {
+/// Lets go of what the style passes of `document` work in and keep for the next one, where it has not styled for long
+/// enough. Where it has, the timer waits again.
+fn trim_scratch_if_due(document: NodeRef) {
+    // NB: A destroyed document has nothing left to trim.
+    if document
+        .document_core()
+        .has_lifecycle_flag(DocumentLifecycleFlag::HasBeenDestroyed)
+    {
+        return;
+    }
+    let host = host_of(document);
     let memo = host.engine_memo();
     let since_last_update = MonotonicTime::now() - memo.last_style_update_time.get();
     if since_last_update < SCRATCH_TRIM_DELAY {
         memo.scratch_trim_timer.restart(SCRATCH_TRIM_DELAY - since_last_update);
-        return false;
+        return;
     }
     // NB: An update that still flies is a document that is still styling.
     if super::style_job::style_engine_style_update_flies(host) {
         memo.scratch_trim_timer.restart(SCRATCH_TRIM_DELAY);
-        return false;
+        return;
     }
-    true
-}
-
-/// Lets go of what the style passes of `host`'s document work in and keep for the next one, for a document that has not
-/// styled in a while.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_trim_scratch(host: &DocumentHost, read: &crate::render_state::BegunRead) {
+    let read = host.begun_read_of_script_call(forced_read());
     with_engine(read, host, StyleEngine::trim_scratch);
     // NB: A document that stopped styling stopped laying out, too.
     host.ask(read, |state| state.arena_handle_mut().trim_scratch());

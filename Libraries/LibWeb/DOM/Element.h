@@ -14,10 +14,7 @@
 #include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <LibGC/RootVector.h>
-#include <LibWeb/Animations/Animatable.h>
-#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/Selector.h>
-#include <LibWeb/CSS/StyleProperty.h>
 #include <LibWeb/DOM/ChildNode.h>
 #include <LibWeb/DOM/ElementData.h>
 #include <LibWeb/DOM/ParentNode.h>
@@ -69,8 +66,7 @@ enum class CustomElementState : u8 {
 //     Rust/src/dom/element_objects.rs.
 class WEB_API AK_COMPACT_EMPTY_BASES Element
     : public ParentNode
-    , public ChildNode<Element>
-    , public Animations::Animatable {
+    , public ChildNode<Element> {
     GC_CELL(Element, ParentNode);
 
 public:
@@ -119,10 +115,6 @@ public:
     GC::Ptr<NamedNodeMap const> attributes() const;
     GC::Ptr<NamedNodeMap> attributes();
 
-    int client_top() const;
-    int client_left() const;
-    [[nodiscard]] double current_css_zoom() const;
-
     void for_each_attribute(Function<void(QualifiedName, Utf16String)>) const;
     void for_each_attribute(Function<void(Utf16FlyString, Utf16String)>) const;
     void synchronize_all_attributes() const;
@@ -131,73 +123,12 @@ public:
     bool has_class(Utf16FlyString const&, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
     ReadonlySpan<Utf16FlyString> class_names() const { return m_element_core.data.classes().span(); }
 
-    // Tells the hover of the render clock what link this element is, as its href or style node changed.
-    void record_style_environment_change();
-
-    [[nodiscard]] bool has_custom_highlight_styles() const;
-
     Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element() const;
 
-    Layout::NodeWithStyle* layout_node(Layout::BegunRead const& read);
-    Layout::NodeWithStyle const* layout_node(Layout::BegunRead const& read) const;
-
-    Layout::NodeWithStyle* unsafe_layout_node(Layout::BegunRead const& read);
-    Layout::NodeWithStyle const* unsafe_layout_node(Layout::BegunRead const& read) const;
-
-    [[nodiscard]] CSS::ComputedStyleRecordView computed_style(Optional<CSS::PseudoElement> = {}) const;
-    // The style the element or one of its pseudo-elements installed last, which reading asks nothing of the engine.
-    [[nodiscard]] CSS::InstalledStyle const& installed_style(Optional<CSS::PseudoElement> = {}) const;
-    [[nodiscard]] CSS::StyleRecordID style_record_identity(Optional<CSS::PseudoElement> pseudo_element = {}) const { return installed_style(pseudo_element).record(); }
     // A stamp of the style of the element and its pseudo-elements, which a later read gives again exactly where neither
     // moved in between.
     u64 animation_style_generation() const;
     u64 animation_subtree_style_generation() const { return m_element_core.animation_subtree_style_generation; }
-    [[nodiscard]] bool has_style(Optional<CSS::PseudoElement> pseudo_element = {}) const { return !!style_record_identity(pseudo_element); }
-    [[nodiscard]] CSS::ComputedValuesFFI::StyleRecordGroups const* style_record_groups(Optional<CSS::PseudoElement> pseudo_element = {}) const { return installed_style(pseudo_element).groups(); }
-    template<typename StyleGroup>
-    StyleGroup const* style_group(Optional<CSS::PseudoElement> pseudo_element = {}) const
-    {
-        auto const* groups = style_record_groups(pseudo_element);
-        if (!groups)
-            return nullptr;
-        return &CSS::style_record_group<StyleGroup>(groups);
-    }
-    // The properties that do not inherit the style holds as bits, where it has a style.
-    Optional<CSS::ComputedValuesFFI::ResetBits> style_reset_bits(Optional<CSS::PseudoElement> pseudo_element = {}) const
-    {
-        auto const* groups = style_record_groups(pseudo_element);
-        if (!groups)
-            return {};
-        return CSS::style_record_reset_bits(groups);
-    }
-    // The inherited longhands the style holds as bits, and its effective zoom, where it has a style.
-    CSS::ComputedValuesFFI::InheritedSetValues const* style_inherited_set_values(Optional<CSS::PseudoElement> pseudo_element = {}) const
-    {
-        auto const* groups = style_record_groups(pseudo_element);
-        if (!groups)
-            return nullptr;
-        return &CSS::style_record_inherited_values(groups);
-    }
-
-    // The element that an element-reference pseudo-element of this element stands for.
-    GC::Ptr<Element> referenced_element(CSS::PseudoElement) const;
-
-    template<typename Callback>
-    void for_each_synthetic_pseudo_element(Callback const& callback) const
-    {
-        for (auto pseudo_elements = synthetic_pseudo_elements(); pseudo_elements != 0; pseudo_elements &= pseudo_elements - 1)
-            callback(static_cast<CSS::PseudoElement>(count_trailing_zeroes(pseudo_elements)));
-    }
-
-    // The CSSOM object of the element's own declarations, made on first use; null if it has none.
-    GC::Ptr<CSS::CSSStyleProperties> inline_style();
-    // The element's own declarations, without making their CSSOM object; null if it has none.
-    CSS::Parser::ValueParserFFI::DeclarationBlock const* inline_style_declarations() const;
-    bool has_inline_style_declarations() const;
-
-    GC::Ref<CSS::CSSStyleProperties> style();
-
-    [[nodiscard]] GC::Ptr<Element const> element_to_inherit_style_from(Optional<CSS::PseudoElement>) const;
 
     // NB: Empty if the steps threw.
     Optional<Utf16String> inner_html() const;
@@ -213,8 +144,6 @@ public:
     // NB: False if the steps threw.
     bool set_outer_html(Utf16String const& html);
 
-    bool is_focused() const;
-
     bool is_document_element() const;
 
     bool is_shadow_host() const;
@@ -222,46 +151,12 @@ public:
     GC::Ptr<ShadowRoot const> shadow_root() const { return m_element_core.shadow_root; }
 
     // https://dom.spec.whatwg.org/#slotable-assigned-slot, which the element keeps in its core.
-    // NB: It is defined in HTML/HTMLSlotElementInlines.h.
-    inline GC::Ptr<HTML::HTMLSlotElement> assigned_slot_internal() const;
     Element* assigned_slot_in_core() const { return m_element_core.assigned_slot.ptr(); }
 
-    [[nodiscard]] RefPtr<CSS::CustomPropertyData const> custom_property_data(Optional<CSS::PseudoElement>) const;
-    // Whether the environment `custom_property_data()` answers is the overlay of what the element's or the
-    // pseudo-element's own animations sample.
-    [[nodiscard]] bool custom_property_data_is_animation_overlay(Optional<CSS::PseudoElement>) const;
-
-    // Publish the environment the element's custom-property data moved to on its record, so the
-    // engine reads the environment the element holds.
-
-    // Whether this element's style resolution called a custom function. Which one is not reported by
-    // the substitution machinery, so an `@function` change reaches the elements that called any.
-    bool style_uses_custom_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION); }
-
-    bool style_uses_if_css_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_IF_CSS_FUNCTION); }
-    bool style_depends_on_viewport_metrics() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS); }
     bool style_depends_on_size_container_query() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY); }
     bool is_size_query_container() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER); }
 
     HTML::TaskID queue_an_element_task(HTML::Task::Source, GC::Ref<GC::Function<void()>>, GC::Ptr<GC::Function<void()>> discard_steps = {});
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-    bool is_focusable() const;
-
-    Layout::NodeWithStyle* pseudo_element_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
-    Layout::NodeWithStyle* pseudo_element_unsafe_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
-
-    bool has_synthetic_pseudo_elements(Layout::BegunRead const& read) const;
-
-    void serialize_children_as_json(Layout::BegunRead const& read, JsonObjectSerializer<Utf16StringBuilder>&) const;
-
-    bool is_viewport_propagation_source() const;
-
-    static bool rust_stays_at_scroll_origin(Node*);
-
-    bool is_actually_disabled() const;
-
-    bool has_display_contents() const;
 
     // The name of the role of the element, a static string, if it has one.
     // https://w3c.github.io/core-aam/#roleMappingComputedRole
@@ -275,10 +170,6 @@ public:
     bool is_intersection_observation_target() const;
     // Whether an intersection observer was made with this element as its root.
     bool is_intersection_observer_root() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT); }
-
-    CSSPixelPoint scroll_offset(Optional<CSS::PseudoElement> type) const;
-    // Returns whether the offset changed.
-    bool store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> type, CSSPixelPoint offset);
 
     enum class Directionality {
         Ltr,
@@ -305,8 +196,6 @@ protected:
     explicit Element(RustMadePrefix);
     GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
 
-    virtual void visit_edges(Cell::Visitor&) override;
-    virtual void finalize() override;
     virtual size_t external_memory_size() const override;
 
     CustomElementState custom_element_state() const { return static_cast<CustomElementState>(m_element_core.custom_element_state); }
@@ -322,17 +211,16 @@ private:
     RareData* element_rare_data();
     RareData const* element_rare_data() const;
 
+    // The element's lists of its animations, or null, which only libweb_rust reads and writes, see
+    // Rust/src/animations/element_animations.rs.
+    void* m_animations { nullptr };
+
     // The state that names the element, whose layout libweb_rust defines (see Rust/src/dom/element_core.rs), which reads
     // it in place.
     // NB: In a union, so that Element(RustMadePrefix) can leave it as libweb_rust made it. ~Element() destroys it.
     union {
         RustFFI::ElementCore m_element_core;
     };
-
-    // The synthetic pseudo-elements of the element, as a bit for each type.
-    u32 synthetic_pseudo_elements() const;
-    // The style of a pseudo-element, or null if the element has no such pseudo-element.
-    CSS::InstalledStyle* pseudo_element_style(CSS::PseudoElement) const;
 
     friend struct RustAttributeHooks;
     friend struct RustElementObjectHooks;

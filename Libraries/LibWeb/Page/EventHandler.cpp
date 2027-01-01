@@ -11,9 +11,6 @@
 #include <AK/Math.h>
 #include <LibGC/Heap.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
@@ -21,7 +18,6 @@
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/NavigatorGamepad.h>
 #include <LibWeb/HTML/DecodedImageData.h>
-#include <LibWeb/HTML/EventLoop/ClockPlan.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLButtonElement.h>
@@ -34,15 +30,12 @@
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/Layout/ForcedReadScope.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
-#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/PageState.h>
-#include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/ScrollSnap.h>
 #include <LibWeb/PointerLock/PointerLock.h>
-#include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
@@ -53,6 +46,20 @@ namespace Web {
 static EventResult from_rust(DOM::RustFFI::EventResult result)
 {
     return static_cast<EventResult>(to_underlying(result));
+}
+
+// The page's cursor, as what the mouse hovers asks it to show a cursor: a hover of the render clock does so on the
+// Render thread.
+static Layout::RustFFI::FfiPageCursor ffi_page_cursor(PageCursor& cursor)
+{
+    return {
+        .cursor = &cursor,
+        .retain = [](void const* cursor) { static_cast<PageCursor const*>(cursor)->ref(); },
+        .release = [](void const* cursor) { static_cast<PageCursor const*>(cursor)->unref(); },
+        .request = [](void const* cursor, Layout::RustFFI::StandardCursor standard_cursor) {
+            auto& page_cursor = const_cast<PageCursor&>(*static_cast<PageCursor const*>(cursor));
+            page_cursor.request(static_cast<Gfx::StandardCursor>(standard_cursor)); },
+    };
 }
 
 EventHandler::EventHandler(Badge<HTML::LocalNavigable>, HTML::LocalNavigable& navigable)
@@ -82,7 +89,7 @@ MouseContext EventHandler::mouse_context() const
         .page_id = page.client().id().value(),
         .page_client = &page.client(),
         .hover_link = &page.hover_link(),
-        .page_cursor = HTML::ffi_page_cursor(page.cursor()),
+        .page_cursor = ffi_page_cursor(page.cursor()),
         .input_event_id = m_handling_input_event_id,
         .locked_movement = page.locked_pointer_movement(),
         .handles_outdated_input = m_handling_outdated_input,
@@ -121,10 +128,9 @@ EventResult EventHandler::handle_mouse_input(MouseInput input, Optional<RemoteIn
         // Only the process that owns the context of the document can tell which scroller the compositor names.
         auto navigable = local_navigable_with_compositor_context(page, scrollbar_dragged_by_compositor->context_id);
         if (auto document = navigable ? navigable->active_document() : nullptr) {
-            Layout::ForcedReadScope read { *document };
             document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
             input.scrollbar_document = document;
-            input.scrollbar_scroller = navigable->element_whose_scrollbar_is_dragged_by_compositor(read, *scrollbar_dragged_by_compositor);
+            input.scrollbar_scroller = DOM::RustFFI::rust_dom_document_element_of_scroll_node_with_box(document.ptr(), &scrollbar_dragged_by_compositor->scroller_stable_node_id);
             if (input.scrollbar_scroller)
                 web_page_record_input_routing(document.ptr(), m_handling_input_event_id, InputTraceStage::WebContent, InputRoutingDecision::ScrollbarDragDrivenByCompositor, &scrollbar_dragged_by_compositor->scroller_stable_node_id, nullptr);
         }
@@ -282,11 +288,11 @@ bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint h
     case DOM::KnownLayoutStaleness::TopLayerChangePending:
     case DOM::KnownLayoutStaleness::FlownStyleUpdate:
     case DOM::KnownLayoutStaleness::FrameInFlight:
-    case DOM::KnownLayoutStaleness::NoLayoutNodeArena:
+    case DOM::KnownLayoutStaleness::NoRenderState:
         return true;
     }
     Layout::ForcedReadScope read { *document };
-    if (hover_update_point == HTML::HoverUpdatePoint::BetweenTasks && (document->style_computer().style_engine().has_pending_transaction(read) || !document->layout_is_up_to_date())) {
+    if (hover_update_point == HTML::HoverUpdatePoint::BetweenTasks && (CSS::StyleEngineFFI::rust_css_has_pending_style_transaction(document.ptr(), read) || !document->layout_is_up_to_date())) {
         return true;
     }
     if (hover_update_point == HTML::HoverUpdatePoint::RenderingUpdateBegins) {
@@ -325,7 +331,6 @@ EventHandler::KeyboardScrollSnapshot EventHandler::keyboard_scroll_snapshot() co
     auto document = m_navigable->active_document();
     if (!document || !document->is_fully_active() || !m_navigable->is_top_level_traversable())
         return {};
-    Layout::ForcedReadScope read { *document };
 
     KeyboardScrollSnapshot snapshot;
     snapshot.scroll_target = m_pointers ? web_page_pointers_scroll_target_of_keys(*m_pointers) : document->focused_area().ptr();
@@ -354,31 +359,11 @@ EventHandler::KeyboardScrollSnapshot EventHandler::keyboard_scroll_snapshot() co
         || is<HTML::HTMLMediaElement>(focused_area.ptr()))
         return snapshot;
 
-    Layout::Node* target = document->layout_node(read);
-    if (auto scroll_target = snapshot.scroll_target.ptr(); scroll_target && scroll_target->layout_node(read))
-        target = scroll_target->layout_node(read);
-    if (!target)
+    AsyncScrollNodeStableID scroll_node;
+    if (!DOM::RustFFI::rust_dom_document_scroll_node_of_keys(document.ptr(), snapshot.scroll_target.ptr().ptr(), &scroll_node))
         return snapshot;
-    Layout::Node* scrolling_box = target;
-    if (!target->is_viewport()) {
-        // The compositor starts a key scroll at the first box a wheel can scroll. If a box around the target keeps the
-        // scrolls of keys to itself, the keys are scrolled by here, where every box in the chain is seen.
-        for (auto delta : { Gfx::FloatPoint { 1, 0 }, Gfx::FloatPoint { 0, 1 } }) {
-            auto const* box_ending_scroll_chain = Painting::box_ending_scroll_chain(*target, delta.x(), delta.y());
-            if (!box_ending_scroll_chain || box_ending_scroll_chain->is_viewport())
-                continue;
-            auto wheel_scrollable_axes = Painting::wheel_scrollable_axes(*box_ending_scroll_chain);
-            if (!wheel_scrollable_axes.horizontal && !wheel_scrollable_axes.vertical)
-                return snapshot;
-        }
-        scrolling_box = Painting::first_wheel_scrollable_box_in_containing_block_chain(*target);
-        if (!scrolling_box)
-            scrolling_box = document->layout_node(read);
-        if (!scrolling_box)
-            return snapshot;
-    }
     snapshot.state = {
-        .target = Painting::async_scroll_node_stable_id(*scrolling_box),
+        .target = scroll_node,
         .page_scroll_distance = static_cast<float>(HTML::web_navigable_scrolling_viewport_page_step(*document) * document->page().client().device_pixels_per_css_pixel()),
         .arrow_scroll_distance = static_cast<float>(arrow_key_scroll_distance * document->page().client().device_pixels_per_css_pixel()),
     };
@@ -855,12 +840,25 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
     }
 }
 
-SelectionDragForLanes EventHandler::selection_drag_for_lanes() const
+// Called by Rust/src/html/event_loop/clock_plan.rs.
+bool Layout::RustFFI::web_page_hover_plan_inputs(DOM::Node* document, FfiHoverPlanInputs* inputs)
 {
-    SelectionDragForLanes drag;
+    auto& page = document->document().page();
+    if (PointerLock::pointer_lock_target(page))
+        return false;
+    inputs->device_pixels_per_css_pixel = page.client().device_pixels_per_css_pixel();
+    inputs->chrome_metrics = page.chrome_metrics();
+    inputs->page_cursor = ffi_page_cursor(page.cursor());
+    inputs->page_hover_link = &page.hover_link();
+    if (auto navigable = document->document().navigable())
+        navigable->event_handler().read_selection_drag_for_lanes(inputs->selection_drag);
+    return true;
+}
+
+void EventHandler::read_selection_drag_for_lanes(Layout::RustFFI::SelectionDragForLanes& drag) const
+{
     if (m_pointers)
         web_page_pointers_selection_drag_for_lanes(*m_pointers, drag);
-    return drag;
 }
 
 // https://w3c.github.io/pointerevents/#firing-events-using-the-pointerevent-interface
@@ -913,27 +911,10 @@ void EventHandler::reset_hover_for_document_replacement(Badge<HTML::LocalNavigab
         DOM::RustFFI::rust_page_end_hover_of_replaced_document(&m_navigable->page().hover_link(), &m_navigable->page().client(), document.ptr());
 }
 
-// Shows the image of a cursor value on the page of `document`, see Rust/src/html/cursor.rs.
-bool web_page_show_image_cursor(DOM::Document* document, CSS::ComputedValuesFFI::ComputedCursor const* cursor, u32 index, Compositing::RustFFI::NodeSlotId owner_slot, Compositing::RustFFI::NodeSlotId painted_for_slot)
+// Shows an image as the cursor of the page of `document`, see Rust/src/html/cursor.rs.
+void web_page_show_image_cursor(DOM::Document* document, Gfx::DecodedImageFrame const* frame, i32 hotspot_x, i32 hotspot_y)
 {
-    Layout::ForcedReadScope read { *document };
-    auto& arena = document->layout_node_arena();
-    auto const* owner = as_if<Layout::NodeWithStyle>(arena.node_if_live(read, owner_slot));
-    auto const* painted_for = as_if<Layout::NodeWithStyle>(arena.node_if_live(read, painted_for_slot));
-    auto const& layout_node = painted_for ? *painted_for : *owner->parent();
-
-    RefPtr<CSS::CursorStyleValue const> cursor_style_value;
-    if (owner && index < owner->cursor_style_values().size())
-        cursor_style_value = owner->cursor_style_values()[index];
-    if (!cursor_style_value)
-        cursor_style_value = CSS::ComputedValues::InheritedUIValues::cursor_style_value(*cursor);
-    VERIFY(cursor_style_value);
-    auto image = Layout::RustFFI::layout_style_cursor_image(arena.host(), owner_slot, index, cursor_style_value->value().data());
-    auto image_cursor = cursor_style_value->make_image_cursor(layout_node, image);
-    if (!image_cursor.has_value())
-        return false;
-    document->page().cursor().request(image_cursor.release_value());
-    return true;
+    document->page().cursor().request(Gfx::ImageCursor { frame->bitmap_sharing_pixels()->to_shareable_bitmap(), { hotspot_x, hotspot_y } });
 }
 
 bool EventHandler::has_committed_root_box() const
@@ -980,8 +961,8 @@ void EventHandler::clear_per_test_input_state()
     m_pointers = nullptr;
     m_visual_animation_sample_time_nanoseconds.clear();
     if (auto document = m_navigable->active_document()) {
-        if (auto* arena = document->layout_node_arena_if_created())
-            Layout::RustFFI::document_host_forget_pointer_for_testing(arena->host());
+        if (auto* host = document->render_host_if_created())
+            Layout::RustFFI::document_host_forget_pointer_for_testing(host);
     }
     m_navigable->page().clear_context_menu_request();
 }

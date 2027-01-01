@@ -1,9 +1,6 @@
 include(libweb_generators)
 
 set(SOURCES
-    Animations/Animatable.cpp
-    Animations/AnimationEffect.cpp
-    Animations/RecordHandles.cpp
     Bindings/MainThreadVM.cpp
     Bindings/RustBindingsServices.cpp
     Bindings/RustEventTarget.cpp
@@ -18,56 +15,40 @@ set(SOURCES
     ContentSecurityPolicy/BlockingAlgorithms.cpp
     CookieStore/CookieStore.cpp
     Crypto/CryptoKey.cpp
-    CSS/ColorResolutionStyle.cpp
-    CSS/ComputedValues.cpp
     CSS/ProcessStyleData.cpp
-    CSS/RustDeclarationBlock.cpp
-    CSS/CSSStyleProperties.cpp
-    CSS/CustomPropertyData.cpp
     CSS/MediaList.cpp
     CSS/Screen.cpp
-    CSS/StyleComputer.cpp
-    CSS/StyleEngineBridge.cpp
     CSS/StyleEngineInput.cpp
-    CSS/Zoom.cpp
     CSS/StyleSheetIdentifier.cpp
-    CSS/StyleValues/CursorStyleValue.cpp
     CSS/StyleValues/RustStyleValueHandle.cpp
     DOM/AbortController.cpp
-    DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
     DOM/AccessibilityTree.cpp
     DOM/ElementData.cpp
     DOM/ClassNames.cpp
-    DOM/CommitMessages.cpp
     DOM/Document.cpp
     DOM/DocumentBindingsExports.cpp
     DOM/DocumentLoading.cpp
     DOM/DocumentObserver.cpp
     DOM/Element.cpp
-    DOM/ElementBindingsExports.cpp
     DOM/ElementFactory.cpp
     DOM/ElementObjects.cpp
     DOM/Event.cpp
     DOM/EventTarget.cpp
     DOM/NamedNodeMap.cpp
     DOM/Node.cpp
-    DOM/NodeIdentity.cpp
     DOM/NodeObjects.cpp
-    DOM/Position.cpp
     DOM/QualifiedName.cpp
     DOM/Range.cpp
     DOM/RootedNodeList.cpp
     DOM/Utils.cpp
     DOMURL/DOMURL.cpp
     Dump.cpp
-    Editing/EditingHistory.cpp
     EventTiming/EventTiming.cpp
     Fetch/Fetching/AgentFetching.cpp
     Fetch/Fetching/BodyStreamPullSource.cpp
     Fetch/Fetching/ClientContextSnapshots.cpp
     Fetch/Fetching/FetchEventSink.cpp
-    Fetch/FetchMethod.cpp
     Fetch/Infrastructure/FetchAlgorithms.cpp
     Fetch/Infrastructure/FetchController.cpp
     Fetch/Infrastructure/FetchControllerRegistry.cpp
@@ -104,13 +85,10 @@ set(SOURCES
     HTML/DirectiveState.cpp
     HTML/DocumentState.cpp
     HTML/DragDataStore.cpp
-    HTML/EventLoop/ClockPlan.cpp
     HTML/EventLoop/EventLoop.cpp
     HTML/EventLoop/FrameCompletion.cpp
     HTML/EventLoop/Task.cpp
     HTML/EventLoop/TaskQueue.cpp
-    HTML/EventSource.cpp
-    HTML/FormAssociatedTextControlElement.cpp
     HTML/FormControlInfrastructure.cpp
     HTML/GlobalScopeBindingsExports.cpp
     HTML/History.cpp
@@ -140,7 +118,6 @@ set(SOURCES
     HTML/Numbers.cpp
     HTML/OffscreenCanvas.cpp
     HTML/Parser/HTMLParser.cpp
-    HTML/Parser/IncrementalDocumentParser.cpp
     HTML/Parser/TokenDump.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PreparedNavigationDescriptor.cpp
@@ -182,15 +159,9 @@ set(SOURCES
     HTML/WorkerGlobalScope.cpp
     HTML/WorkletGlobalScope.cpp
     IndexedDB/IndexedDBClient.cpp
-    IndexedDB/Inspection.cpp
-    IndexedDB/RustIntegration.cpp
     Internals/Internals.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
-    Layout/LayoutRustBridge.cpp
-    Layout/Node.cpp
-    Layout/NodeArena.cpp
-    Layout/RenderDocument.cpp
     Layout/UpdateLayout.cpp
     Loader/FileRequest.cpp
     Loader/ResourceLoader.cpp
@@ -224,12 +195,8 @@ set(SOURCES
     Page/PageCursor.cpp
     Page/PointersExports.cpp
     Page/RenderingStats.cpp
-    Painting/BoxViews.cpp
-    Painting/PaintFacts.cpp
     Painting/DocumentPaintState.cpp
     Painting/PaintingRustBridge.cpp
-    Painting/Scrolling.cpp
-    Painting/ScrollSnap.cpp
     PermissionsAPI/Permissions.cpp
     PermissionsAPI/PermissionStore.cpp
     PointerLock/PointerLock.cpp
@@ -240,7 +207,6 @@ set(SOURCES
     RequestIdleCallback/IdleDeadline.cpp
     ResizeObserver/ResizeObserver.cpp
     ResourceTiming/PerformanceResourceTiming.cpp
-    Selection/Selection.cpp
     ServiceWorker/Cache.cpp
     ServiceWorker/HandleFetch.cpp
     ServiceWorker/RustIntegration.cpp
@@ -250,18 +216,12 @@ set(SOURCES
     StorageAPI/StorageManager.cpp
     Streams/ReadableStream.cpp
     SVG/SVGDecodedImageData.cpp
-    SVG/SVGGeometryElement.cpp
-    SVG/SVGLength.cpp
     UIEvents/MouseEvent.cpp
     ViewTransition/ViewTransition.cpp
     WebLocks/AbstractOperations.cpp
     WebAuthentication/Ceremony.cpp
-    WebAudio/AnalyserNode.cpp
     WebAudio/AudioWorkletGlobalScope.cpp
-    WebAudio/AudioContext.cpp
     WebAudio/AudioServerConnection.cpp
-    WebAudio/BaseAudioContext.cpp
-    WebAudio/MediaStreamAudioDestinationNode.cpp
     WebAudio/MediaStreamAudioSourceNode.cpp
     WebDriver/Actions.cpp
     WebDriver/BiDi/BiDi.cpp
@@ -396,7 +356,6 @@ generate_rust_ffi_headers(
         WebAudio/RustFFI.h
         StyleValueRustFFI.h
         ValueParserRustFFI.h
-        ComputedValuesRustFFI.h
         StyleEngineRustFFI.h
         Layout/TreeBuilderRustFFI.h
         Layout/LayoutRustFFI.h
@@ -598,7 +557,6 @@ if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
     # stale Rust objects. Force the C++ FFI bridge files to depend on the
     # Rust archives: when they change, LibWeb re-archives, and POST_BUILD
     # re-merges the fresh Rust objects.
-    set_property(SOURCE Layout/LayoutRustBridge.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Layout/UpdateLayout.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Painting/PaintingRustBridge.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
 endif()

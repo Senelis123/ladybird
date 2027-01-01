@@ -24,7 +24,6 @@ use crate::layout::value::Value;
 use crate::layout_forward::heap_region_base;
 use crate::runtime::abstract_operations::{call, call_function_object};
 use crate::runtime::accessor::Accessor;
-use crate::runtime::array::Array;
 use crate::runtime::array_prototype;
 use crate::runtime::big_int::{BigInt, SignedBigInteger};
 use crate::runtime::big_int_algorithms::{self, CompareResult};
@@ -325,7 +324,7 @@ impl Value {
         let object = self.as_object();
 
         // 2. If argument is an Array exotic object, return true.
-        if object.is::<Array>() {
+        if object.is_array_exotic_object() {
             return Ok(true);
         }
 
@@ -741,13 +740,13 @@ impl Value {
             return Ok(NAMES.undefined.clone());
         }
         if self.is_null() {
-            return Ok(PropertyKey::from_constant_string("null"));
+            return Ok(const { PropertyKey::from_constant_string("null") });
         }
         if self.is_boolean() {
             return Ok(if self.as_bool() {
-                PropertyKey::from_constant_string("true")
+                const { PropertyKey::from_constant_string("true") }
             } else {
-                PropertyKey::from_constant_string("false")
+                const { PropertyKey::from_constant_string("false") }
             });
         }
 
@@ -2616,6 +2615,7 @@ impl DecimalDigits {
         self.digits[self.start] = byte;
     }
 
+    #[inline]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.digits[self.start..]
     }

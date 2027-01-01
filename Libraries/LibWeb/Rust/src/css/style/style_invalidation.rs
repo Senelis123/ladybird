@@ -6,6 +6,7 @@
 
 use super::bridge::{ElementBoxKind, FfiAnimationInvalidation, FfiStyleInvalidationField, element_adjustment_fact};
 use super::computed::{ENGINE_INHERITED_GROUP_COUNT, StyleRecordView, ViewLonghands};
+use super::reaction_application::DisplayListInvalidation;
 use super::{RetainedState, StyleNodeID};
 use crate::css::animated_overlay::{AnimatedOverlay, overlay_wins};
 use crate::css::computed_value_types::{ComputedFilter, SVG_PAINT_NONE};
@@ -110,6 +111,15 @@ impl StyleInvalidation {
 
     pub(crate) fn needs_repaint(self) -> bool {
         self.level >= INVALIDATION_REPAINT || self.rebuild_stacking_context
+    }
+
+    /// The display lists that go stale.
+    pub(crate) fn display_list_invalidation(self) -> DisplayListInvalidation {
+        match self.needs_repaint() {
+            false => DisplayListInvalidation::No,
+            true if self.invalidates_hit_test_display_list() => DisplayListInvalidation::PaintCommandsAndHitTestList,
+            true => DisplayListInvalidation::PaintCommands,
+        }
     }
 
     pub(crate) fn needs_relayout(self) -> bool {
@@ -735,6 +745,17 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
             | property_id::OVERFLOW_CLIP_MARGIN_LEFT
     ) {
         result.ensure_visual_context(VISUAL_CONTEXT_UPDATE_VALUES);
+    }
+    // Layout decides which borders of a table win where they collapse, and keeps the colors of those.
+    let display = new.display();
+    if (display.is_table_inside() || display.is_internal_table())
+        && new.border_collapse() == crate::css::css_enums::border_collapse::COLLAPSE
+        && (old.border_top_color() != new.border_top_color()
+            || old.border_right_color() != new.border_right_color()
+            || old.border_bottom_color() != new.border_bottom_color()
+            || old.border_left_color() != new.border_left_color())
+    {
+        result.ensure_level(INVALIDATION_RELAYOUT);
     }
     if property == property_id::WHITE_SPACE_COLLAPSE {
         let collapse = crate::css::css_enums::white_space_collapse::COLLAPSE;

@@ -18,7 +18,6 @@
 #include <LibGC/Weak.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/PseudoElement.h>
-#include <LibWeb/DOM/NodeIdentity.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -136,7 +135,7 @@ public:
 
     bool is_handling_mouse_selection() const { return mouse_state().is_selecting; }
 
-    SelectionDragForLanes selection_drag_for_lanes() const;
+    void read_selection_drag_for_lanes(Layout::RustFFI::SelectionDragForLanes&) const;
 
     void reset_mouse_input_tracking(Badge<Page>);
     void end_primary_press(Badge<Page>);

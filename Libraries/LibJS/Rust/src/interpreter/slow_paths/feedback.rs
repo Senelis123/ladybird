@@ -29,6 +29,7 @@ use crate::layout::value::Value;
 use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::byte_length::ByteLength;
 use crate::runtime::map_iterator::MapIterator;
+use crate::runtime::object::PropertyKind;
 use crate::runtime::set_iterator::SetIterator;
 use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::typed_array::TypedArrayBase;
@@ -116,9 +117,8 @@ pub fn record_keyed_bits(vm: &Vm, slot: u16, bits: u32) {
     });
 }
 
-/// Records what GetIterator got for `iterable` for the IteratorStep and IteratorNextUnpack instructions that step it, in
-/// their keyed feedback slot `slot`: the kind of `iterator`, or fast array mode where it is None, and whether it was
-/// the iterable itself.
+/// Record the kind of iterator and whether it is the iterable itself in the keyed feedback for IteratorStep
+/// and IteratorNextUnpack. In indexed mode the iterable determines the kind without an iterator object.
 #[inline(always)]
 pub fn record_iterator_kind(vm: &Vm, slot: u16, iterable: Value, iterator: Option<Gc<Object>>) {
     // OPTIMIZATION: Array destructuring gets an iterator for each array. Without feedback, it only tests that.
@@ -131,8 +131,16 @@ pub fn record_iterator_kind(vm: &Vm, slot: u16, iterable: Value, iterator: Optio
 fn record_iterator_kind_of(vm: &Vm, slot: u16, iterable: Value, iterator: Option<Gc<Object>>) {
     record_for_running_executable(vm, |feedback| {
         let kind = match iterator {
+            None if iterable.is_string() => keyed_feedback_bits::STRING_ITERATOR,
             None => keyed_feedback_bits::FAST_ARRAY_MODE,
-            Some(iterator) if iterator.downcast::<ArrayIterator>().is_some() => keyed_feedback_bits::ARRAY_ITERATOR,
+            Some(iterator) if let Some(array_iterator) = iterator.downcast::<ArrayIterator>() => {
+                keyed_feedback_bits::ARRAY_ITERATOR
+                    | match array_iterator.iteration_kind {
+                        PropertyKind::Key => keyed_feedback_bits::ARRAY_KEYS,
+                        PropertyKind::KeyAndValue => keyed_feedback_bits::ARRAY_ENTRIES,
+                        PropertyKind::Value => 0,
+                    }
+            }
             Some(iterator) if iterator.downcast::<MapIterator>().is_some() => keyed_feedback_bits::MAP_ITERATOR,
             Some(iterator) if iterator.downcast::<SetIterator>().is_some() => keyed_feedback_bits::SET_ITERATOR,
             Some(iterator) if iterator.downcast::<StringIterator>().is_some() => keyed_feedback_bits::STRING_ITERATOR,

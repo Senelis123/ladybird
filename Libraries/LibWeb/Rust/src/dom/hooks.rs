@@ -28,6 +28,7 @@ use super::node_ref::RawNullableNodeRef;
 use super::qualified_name::QualifiedNameImpl;
 use super::range::RangeCell;
 use crate::css::color_resolution::Rgba;
+use crate::css::css_pixels::{CssPixelRect, CssPixels};
 use crate::css::display::FfiDisplay;
 use crate::css::property_metadata::property_id;
 use crate::css::style::computed_style_read;
@@ -113,7 +114,6 @@ pub struct DomHooks {
     pub tell_pointers_of_removal: extern "C" fn(old_parent: RawNodeRef),
     pub document_element_leaves: extern "C" fn(document: RawNodeRef),
     pub throw_not_supported_error: extern "C" fn(exception: &mut HookException, message: ak::Span<'_, u8>),
-    pub selected_range_changed: extern "C" fn(document: RawNodeRef),
     pub update_primary_selection: extern "C" fn(document: RawNodeRef),
     pub request_frame_for_pending_repaint: extern "C" fn(document: RawNodeRef),
     pub create_range: extern "C" fn(
@@ -141,13 +141,6 @@ pub struct DomHooks {
         value: usize,
         verified_value: &mut usize,
     ) -> bool,
-    pub selection_range_changed: unsafe extern "C" fn(
-        document: RawNodeRef,
-        old_range: Option<NonNull<RangeCell>>,
-        new_range: Option<NonNull<RangeCell>>,
-    ),
-    pub selection_moved_by_user: extern "C" fn(document: RawNodeRef, reset_cursor_blink_cycle: bool),
-    pub style_engine_staged_first_input: extern "C" fn(document: RawNodeRef),
     /// Destroys the exception that the slot holds, which nothing rethrew. Runs no script.
     pub drop_hook_exception: extern "C" fn(exception: &mut HookException),
     /// See [`ElementStepHooks`].
@@ -165,21 +158,14 @@ pub struct KeyInputHooks {
     pub event_handler_of_document: extern "C" fn(document: RawNodeRef) -> EventHandlerRef,
     /// See [`key_input_facts`].
     pub facts: extern "C" fn(document: RawNodeRef, facts: &mut KeyInputFacts) -> EventHandlerRef,
-    pub editing_services: extern "C" fn(document: RawNodeRef) -> u8,
     pub event_handler_step: extern "C" fn(document: RawNodeRef, step: EventHandlerStep, modifiers: u32) -> EventResult,
 }
 
-/// The callbacks through which the editing history, see editing/history.rs, reaches the selection of the document and
-/// the user interface that C++ keeps.
+/// The callbacks through which editing, see editing/history.rs, reaches the page.
 #[repr(C)]
 pub struct EditingHooks {
     pub editing_history_state_changed: extern "C" fn(document: RawNodeRef, can_undo: bool, can_redo: bool),
-    pub set_inline_style_property: unsafe extern "C" fn(element: RawNodeRef, property: u16, value: usize),
-    pub did_make_user_edit: extern "C" fn(document: RawNodeRef),
-    /// See [`finish_editing_command`].
-    pub scroll_selection_focus_into_view: extern "C" fn(document: RawNodeRef),
-    pub writing_suggestion_changed: extern "C" fn(text: RawNodeRef),
-    pub can_draw_writing_suggestion_at: extern "C" fn(text: RawNodeRef) -> bool,
+    pub had_user_edits_changed: extern "C" fn(document: RawNodeRef),
 }
 
 /// The callbacks through which the steps that Rust runs for classes of elements, see element_steps.rs, and the members
@@ -189,12 +175,10 @@ pub struct ElementStepHooks {
     pub document_title_changed: extern "C" fn(document: RawNodeRef),
     pub keyboard_scroll_dom_tree_changed: extern "C" fn(node: RawNodeRef),
     pub theme_color_changed: extern "C" fn(document: RawNodeRef, color: u32),
-    pub supported_color_schemes_changed: extern "C" fn(document: RawNodeRef),
     pub set_referrer_policy_from_meta_content: unsafe extern "C" fn(document: RawNodeRef, content: usize),
     pub enforce_meta_content_security_policy: unsafe extern "C" fn(document: RawNodeRef, input: usize),
     pub appropriate_template_contents_owner_document: extern "C" fn(document: RawNodeRef) -> RawNodeRef,
     pub accessibility_tree_changed: extern "C" fn(node: RawNodeRef),
-    pub repaint_images_associated_with_area: extern "C" fn(area: RawNodeRef),
     pub format_date_time_parts: unsafe extern "C" fn(
         pattern: u8,
         epoch_milliseconds: *const f64,
@@ -202,7 +186,7 @@ pub struct ElementStepHooks {
         context: *mut c_void,
         on_part: unsafe extern "C" fn(context: *mut c_void, sample: usize, kind: DateTimePartKind, value: usize),
     ),
-    pub text_control_step: extern "C" fn(text_control: RawNodeRef, step: TextControlStep) -> bool,
+    pub did_focus_web_authentication_field: extern "C" fn(document: RawNodeRef),
     pub show_validation_message: extern "C" fn(control: RawNodeRef) -> bool,
     pub plan_form_navigation:
         unsafe extern "C" fn(form: RawNodeRef, navigation: &FormNavigation, submitter: RawNodeRef) -> u64,
@@ -210,7 +194,6 @@ pub struct ElementStepHooks {
     pub focus_action: extern "C" fn(node: RawNodeRef, action: FocusAction, value: u8),
     pub request_rendering_update: extern "C" fn(document: RawNodeRef),
     pub keyboard_scroll_editability_changed: extern "C" fn(document: RawNodeRef),
-    pub marquee_step: extern "C" fn(marquee: RawNodeRef, step: MarqueeStep, generation: u64),
     pub remove_task: extern "C" fn(task_id: u64),
     pub main_thread_task_generation: extern "C" fn() -> u64,
     pub select_step: extern "C" fn(select: RawNodeRef, step: SelectStep) -> bool,
@@ -223,16 +206,11 @@ pub struct ElementStepHooks {
         context: *const c_void,
     ) -> i64,
     pub media_step: extern "C" fn(element: RawNodeRef, step: MediaStep, argument: f64),
-    pub rendered_text_box:
-        unsafe extern "C" fn(read: *const c_void, node: RawNodeRef, rendered_box: &mut RenderedTextBox),
-    pub offset_parent_step:
-        unsafe extern "C" fn(read: *const c_void, element: RawNodeRef, step: OffsetParentStep) -> bool,
     pub intersection_observation_facts: unsafe extern "C" fn(
         document: RawNodeRef,
         observer_document: RawNullableNodeRef,
         facts: &mut IntersectionObservationFacts,
     ) -> RawNullableNodeRef,
-    pub stays_at_scroll_origin: extern "C" fn(element: RawNodeRef) -> bool,
     pub scripting_is_disabled: extern "C" fn(node: RawNodeRef) -> bool,
 }
 
@@ -370,31 +348,12 @@ pub(crate) fn format_date_time_parts(
     parts
 }
 
-/// A step that C++ takes for a text control, an input or textarea element, whose cursor, rendering and events C++
-/// keeps, see [`text_control_step`].
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextControlStep {
-    /// Lays out the document of the target, and scrolls the cursor of the target into view in the target only.
-    ScrollCursorIntoView,
-    /// Answers whether the cursor of the target scrolls into view as the user changes its selection, which it doesn't
-    /// while the user selects with the mouse.
-    UserSelectionScrollsCursorIntoView,
-    /// Tells the page that the user interacted with the target, a field with the "webauthn" autofill token, which
-    /// offers the credentials of a request with conditional mediation.
-    DidFocusWebAuthenticationField,
-}
-
-/// Runs `step` for `text_control`, and answers what `step` says.
+/// Tells the page of `document` that the user interacted with a field with the "webauthn" autofill token, which offers
+/// the credentials of a request with conditional mediation.
 ///
-/// Allocates. Can run layout. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn text_control_step(
-    main_thread: &mut MainThread<'_>,
-    text_control: NodeRef,
-    step: TextControlStep,
-) -> bool {
-    (hooks(main_thread).element_steps.text_control_step)(text_control, step)
+/// Runs no script, and leaves the tree as it is.
+pub(crate) fn did_focus_web_authentication_field(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    (hooks(main_thread).element_steps.did_focus_web_authentication_field)(document);
 }
 
 /// Reports the problems with the constraints of `control` to the user, and answers whether it did.
@@ -577,26 +536,6 @@ pub(crate) fn request_rendering_update(main_thread: &mut MainThread<'_>, documen
     (hooks(main_thread).element_steps.request_rendering_update)(document);
 }
 
-/// A step that C++ takes for a marquee element, whose animation frames the rendering updates of its document run, see
-/// [`marquee_step`].
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MarqueeStep {
-    /// Has the next rendering update of the document of the element run the next frame of its animation, with the
-    /// generation.
-    ScheduleFrame,
-    /// Drops the frame of the animation of the element that the next rendering update of its document would run.
-    CancelFrame,
-}
-
-/// Runs `step` for `marquee`, a marquee element, with `generation`.
-///
-/// Runs no script.
-#[inline]
-pub(crate) fn marquee_step(main_thread: &mut MainThread<'_>, marquee: NodeRef, step: MarqueeStep, generation: u64) {
-    (hooks(main_thread).element_steps.marquee_step)(marquee, step, generation);
-}
-
 /// A step that C++ takes for a media element, see [`media_step`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -729,13 +668,6 @@ pub(crate) fn main_thread_task_generation(main_thread: &mut MainThread<'_>) -> u
     (hooks(main_thread).element_steps.main_thread_task_generation)()
 }
 
-/// Has the images that use the image map of `area`, an area element, repaint the focus outline of the area.
-///
-/// Runs no script, and leaves the tree as it is.
-pub(crate) fn repaint_images_associated_with_area(main_thread: &mut MainThread<'_>, area: NodeRef) {
-    (hooks(main_thread).element_steps.repaint_images_associated_with_area)(area);
-}
-
 /// The appropriate template contents owner document of `document`, which this makes, and keeps, the first time it is
 /// asked for.
 /// https://html.spec.whatwg.org/multipage/scripting.html#appropriate-template-contents-owner-document
@@ -767,14 +699,6 @@ pub(crate) fn theme_color_changed(main_thread: &mut MainThread<'_>, document: No
     // NB: C++ reads the color as a Gfx::Color, whose value has the alpha, red, green and blue from its top byte down.
     let value = u32::from_be_bytes([color.a, color.r, color.g, color.b]);
     (hooks(main_thread).element_steps.theme_color_changed)(document, value);
-}
-
-/// Restyles what depends on the color schemes `document` supports, which changed.
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn supported_color_schemes_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
-    (hooks(main_thread).element_steps.supported_color_schemes_changed)(document);
 }
 
 /// Steps 4 to 6 of updating the referrer policy of `document` from the content attribute of a meta element named
@@ -828,15 +752,6 @@ pub(crate) fn tell_pointers_of_removal(main_thread: &mut MainThread<'_>, old_par
     }
 }
 
-/// Tells `document` that the boundary points of the range of its selection changed.
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn selected_range_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
-    (hooks(main_thread).selected_range_changed)(document);
-    crate::dom::element_visibility::update_relevance_to_the_user_of_selection(main_thread, document, None);
-}
-
 /// Has the page of `document` update the primary selection to the text selected in its focused navigable.
 ///
 /// Can run layout. Runs no script, and leaves the tree as it is.
@@ -866,38 +781,6 @@ pub(crate) fn create_range(
     end_offset: u32,
 ) -> NonNull<RangeCell> {
     (hooks(main_thread).create_range)(start_node, start_offset, end_node, end_offset)
-}
-
-/// Tells the rest of the engine that the range of the selection of `document` changed from `old_range` to `new_range`,
-/// either of which may be none: the old range is no longer the selection's, and the new one is. This invalidates the
-/// painted selection, schedules a selectionchange event, unsets the state and value overrides where a boundary point
-/// changed, ends typing coalescence in the editing history, and focuses an editing host that the new range starts in.
-///
-/// Allocates, and can run script, as focusing an editing host fires events.
-#[inline]
-pub(crate) fn selection_range_changed(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    old_range: Option<NonNull<RangeCell>>,
-    new_range: Option<NonNull<RangeCell>>,
-) {
-    // SAFETY: The callback is called on the main thread with a live document and live ranges, which the caller keeps
-    //         alive.
-    unsafe { (hooks(main_thread).selection_range_changed)(document, old_range, new_range) }
-}
-
-/// Tells the rest of the engine that the user moved or extended the selection of `document`: it restarts the blinking
-/// of the cursor where `reset_cursor_blink_cycle` holds, repaints the cursor, and scrolls the focus of the selection
-/// into view.
-///
-/// Brings layout up to date. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn selection_moved_by_user(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    reset_cursor_blink_cycle: bool,
-) {
-    (hooks(main_thread).selection_moved_by_user)(document, reset_cursor_blink_cycle);
 }
 
 /// Has C++ allocate the rare data of `node`, which holds its registered observer list.
@@ -980,96 +863,6 @@ pub(crate) fn trusted_types_compliant_attribute_value(
     ok.then(|| unsafe { ak::Utf16String::from_raw_owned(verified_value) })
 }
 
-/// Has the style engine that tracks the tree of `document` request a frame, as the input the DOM algorithms just staged
-/// with it is the first since its last barrier, unless an arrival it awaits requests one.
-///
-/// Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn style_engine_staged_first_input(main_thread: &mut MainThread<'_>, document: NodeRef) {
-    (hooks(main_thread).style_engine_staged_first_input)(document);
-}
-
-// What the rendered text collection steps read from the box of a node, see [`RenderedTextBox`].
-pub const RENDERED_TEXT_BOX_HAS_LAYOUT_NODE: u16 = 1 << 0;
-pub const RENDERED_TEXT_BOX_HAS_STYLE: u16 = 1 << 1;
-pub const RENDERED_TEXT_BOX_VISIBLE: u16 = 1 << 2;
-pub const RENDERED_TEXT_BOX_CONTENT_VISIBILITY_HIDDEN: u16 = 1 << 3;
-pub const RENDERED_TEXT_BOX_TEXT: u16 = 1 << 4;
-pub const RENDERED_TEXT_BOX_ATOMIC_INLINE: u16 = 1 << 5;
-pub const RENDERED_TEXT_BOX_TABLE_CELL: u16 = 1 << 6;
-pub const RENDERED_TEXT_BOX_TABLE_ROW: u16 = 1 << 7;
-pub const RENDERED_TEXT_BOX_BLOCK_LEVEL_OR_TABLE_CAPTION: u16 = 1 << 8;
-pub const RENDERED_TEXT_BOX_NOT_LAST_TABLE_CELL: u16 = 1 << 9;
-pub const RENDERED_TEXT_BOX_NOT_LAST_TABLE_ROW: u16 = 1 << 10;
-
-/// What the rendered text collection steps read from the layout node of a node, which C++ fills in.
-/// https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps
-#[repr(C)]
-#[derive(Default)]
-pub struct RenderedTextBox {
-    /// The RENDERED_TEXT_BOX_* flags. HAS_STYLE says whether the layout node or one of its ancestors has style, and only
-    /// then are the others set, from the layout node with style that is the node's or its parent: VISIBLE for a
-    /// 'visibility' of 'visible', CONTENT_VISIBILITY_HIDDEN for a 'content-visibility' of 'hidden', and the 'display'
-    /// flags. TEXT says the layout node is a text node. NOT_LAST_TABLE_CELL and NOT_LAST_TABLE_ROW say that a later
-    /// 'table-cell' box of the enclosing 'table-row' box, or a later 'table-row' box of the nearest ancestor 'table'
-    /// box, follows the box.
-    pub flags: u16,
-    /// The 'white-space-collapse' of a text node, as css_enums::white_space_collapse has it.
-    pub white_space_collapse: u8,
-    /// The raw word of the rendered text of a text node, owned, before the 'white-space' processing rules apply to it,
-    /// or 0. C++ only computes it for a visible text node whose 'content-visibility' is not 'hidden'.
-    pub text: usize,
-}
-
-/// Fills `rendered_box` in with what the rendered text collection steps read from the layout node of `node`, where
-/// `read` is the C++ Layout::BegunRead that the caller holds. Runs no script.
-#[inline]
-pub(crate) fn rendered_text_box(
-    main_thread: &mut MainThread<'_>,
-    read: *const c_void,
-    node: NodeRef,
-) -> RenderedTextBox {
-    let mut rendered_box = RenderedTextBox::default();
-    // SAFETY: The callback is called on the main thread with a live node and the read that the caller holds.
-    unsafe { (hooks(main_thread).element_steps.rendered_text_box)(read, node, &mut rendered_box) };
-    rendered_box
-}
-
-/// What finding the offsetParent of an element asks C++ about an element, see [`offset_parent_step`]. A step that
-/// reads the layout node is false for an element without one.
-/// https://drafts.csswg.org/cssom-view-1/#dom-htmlelement-offsetparent
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OffsetParentStep {
-    /// Whether the element has a layout node.
-    HasLayoutNode,
-    /// Whether the layout node of the element is fixed-positioned.
-    LayoutNodeIsFixedPosition,
-    /// Whether no ancestor of the layout node of the element, which it has, establishes a fixed position containing
-    /// block.
-    NoAncestorEstablishesAFixedPositionContainingBlock,
-    /// Whether the computed value of the position property of the element, which has style, is fixed.
-    StylePositionIsFixed,
-    /// Whether the computed value of the position property of the element, which has style, is static.
-    StylePositionIsStatic,
-    /// Whether the layout node of the element establishes a fixed positioning containing block.
-    EstablishesAFixedPositioningContainingBlock,
-    /// Whether the layout node of the element is positioned or establishes an absolute positioning containing block.
-    IsPositionedOrEstablishesAnAbsolutePositioningContainingBlock,
-}
-
-/// Asks C++ `step` about `element`, where `read` is the C++ Layout::BegunRead that the caller holds. Runs no script.
-#[inline]
-pub(crate) fn offset_parent_step(
-    main_thread: &mut MainThread<'_>,
-    read: *const c_void,
-    element: NodeRef,
-    step: OffsetParentStep,
-) -> bool {
-    // SAFETY: The callback is called on the main thread with a live element and the read that the caller holds.
-    unsafe { (hooks(main_thread).element_steps.offset_parent_step)(read, element, step) }
-}
-
 /// What C++ answers of a document for the intersection observations of a rendering update, see
 /// [`intersection_observation_facts`].
 #[repr(C)]
@@ -1099,6 +892,21 @@ pub struct IntersectionObservationFacts {
     pub device_pixels_per_css_pixel: f64,
 }
 
+impl IntersectionObservationFacts {
+    /// The part of the document's viewport that the process that embeds it shows, if its navigable is a local root that
+    /// another process embeds.
+    pub(crate) fn viewport_intersection(&self) -> Option<CssPixelRect> {
+        self.has_viewport_intersection.then(|| {
+            CssPixelRect::new(
+                CssPixels::from_raw(self.viewport_intersection_x),
+                CssPixels::from_raw(self.viewport_intersection_y),
+                CssPixels::from_raw(self.viewport_intersection_width),
+                CssPixels::from_raw(self.viewport_intersection_height),
+            )
+        })
+    }
+}
+
 /// The facts of `document` that the intersection observations of a rendering update read, the same-origin fact
 /// against `observer_document`, and the active document of the local root of its navigable, if it has one.
 ///
@@ -1121,14 +929,6 @@ pub(crate) fn intersection_observation_facts(
     (facts, local_root_document.into())
 }
 
-/// Whether `element`, which is not scrolled, stays so without being scrolled to its origin: once style is up to date, its
-/// computed scroll snap strictness is none, and neither a smooth scroll nor the compositor is about to move it. Can run
-/// style.
-#[inline]
-pub(crate) fn stays_at_scroll_origin(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
-    (hooks(main_thread).element_steps.stays_at_scroll_origin)(element)
-}
-
 /// Whether scripting is disabled for `node`. Runs no script.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
 #[inline]
@@ -1141,13 +941,12 @@ pub(crate) fn scripting_is_disabled(main_thread: &mut MainThread<'_>, node: Node
 pub const DIRECTIONALITY_LTR: u8 = 0;
 pub const DIRECTIONALITY_RTL: u8 = 1;
 
-/// Notes that the user changed the content of an editing host in `document`, which they would lose if the document
-/// were unloaded without asking them, unless a script edits on its own.
+/// Tells the page of `document` that the user edited `document` for the first time.
 ///
 /// Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn did_make_user_edit(main_thread: &mut MainThread<'_>, document: NodeRef) {
-    (hooks(main_thread).editing.did_make_user_edit)(document);
+pub(crate) fn had_user_edits_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    (hooks(main_thread).editing.had_user_edits_changed)(document);
 }
 
 /// Finishes an editing command that ran in `document`: queues the global tasks `tasks`, as [`queue_editing_tasks`]
@@ -1157,25 +956,7 @@ pub(crate) fn did_make_user_edit(main_thread: &mut MainThread<'_>, document: Nod
 #[inline]
 pub(crate) fn finish_editing_command(main_thread: &mut MainThread<'_>, document: NodeRef, tasks: u8) {
     queue_editing_tasks(document, tasks);
-    (hooks(main_thread).editing.scroll_selection_focus_into_view)(document);
-}
-
-/// Tells the document of `text` that the writing suggestion that shows left or entered `text`: Layout of the node's
-/// parent is updated.
-///
-/// Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn writing_suggestion_changed(main_thread: &mut MainThread<'_>, text: NodeRef) {
-    (hooks(main_thread).editing.writing_suggestion_changed)(text);
-}
-
-/// Whether layout draws a writing suggestion in `text`. Text without a box, or that a ::first-letter may split, gets
-/// none, so a suggestion there would be one the user can't see.
-///
-/// Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn can_draw_writing_suggestion_at(main_thread: &mut MainThread<'_>, text: NodeRef) -> bool {
-    (hooks(main_thread).editing.can_draw_writing_suggestion_at)(text)
+    crate::dom::text_cursor::scroll_selection_focus_into_view(main_thread, document);
 }
 
 /// Tells the user interface of the page of `document` whether undo and redo are available.
@@ -1189,22 +970,6 @@ pub(crate) fn editing_history_state_changed(
     can_redo: bool,
 ) {
     (hooks(main_thread).editing.editing_history_state_changed)(document, can_undo, can_redo);
-}
-
-/// Sets the property numbered `property` of the inline style of `element` to `value`, as setProperty() does, or
-/// removes it, as removeProperty() does, where `value` is none and `element` has an inline style.
-///
-/// Allocates. Runs no script.
-#[inline]
-pub(crate) fn set_inline_style_property(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    property: u16,
-    value: Option<&ak::Utf16String>,
-) {
-    let value = value.map_or(0, ak::Utf16String::raw_identity);
-    // SAFETY: The callback is called on the main thread with a live element, and reads the value during the call.
-    unsafe { (hooks(main_thread).editing.set_inline_style_property)(element, property, value) }
 }
 
 /// What handles the input events of the navigable whose active document is `document`, or null if none has it. Runs no
@@ -1221,12 +986,6 @@ pub(crate) fn key_input_facts(
     facts: &mut KeyInputFacts,
 ) -> EventHandlerRef {
     (hooks(main_thread).key_input.facts)(document, facts)
-}
-
-/// The editing services of `document`, as the EDITING_SERVICE_* flags of editing/document_editing.rs say them. Runs no
-/// script.
-pub(crate) fn editing_services(main_thread: &mut MainThread<'_>, document: NodeRef) -> u8 {
-    (hooks(main_thread).key_input.editing_services)(document)
 }
 
 /// Takes the step in the navigable of `document`, its active document, which answers as the step says. Can run script.

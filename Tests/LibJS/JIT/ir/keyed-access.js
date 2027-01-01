@@ -69,12 +69,13 @@ jit.compile(character);
 // CHECK-PASS: frame initialization
 // CHECK: BranchString
 // CHECK: StringAddress
-// CHECK: BranchResolvedString
 // CHECK: StringLength
-// CHECK-NEXT: BranchInt32GreaterThanEquals
-// CHECK: BranchIndexInBounds
+// CHECK-NEXT: BranchIndexInBounds
 // CHECK: LoadStringCodeUnit
+// CHECK-NEXT: BranchInt32GreaterThanEquals
 // CHECK: SingleCharacterString
+// CHECK: CallIntrinsic StringCodeUnitAt
+// CHECK: CallIntrinsic StringFromWideCodeUnit
 
 // Typed arrays of floats load doubles, which become numbers.
 

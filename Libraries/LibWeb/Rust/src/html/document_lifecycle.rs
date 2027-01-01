@@ -39,6 +39,8 @@ use super::window::fire_a_page_transition_event;
 use super::window_hooks;
 use super::xml_parser;
 use crate::animations::animated_style_updates::flush_throttled_animation_style_update;
+use crate::animations::compositor_timers::stop_compositor_animation_timers;
+use crate::bindings_hooks::bindings_hooks;
 use crate::dom::dispatch::EVENT_INIT_BUBBLES;
 use crate::dom::dispatch::fire_an_event;
 use crate::dom::dispatch::relevant_window;
@@ -47,8 +49,8 @@ use crate::dom::document::descendant_navigables;
 use crate::dom::document::did_change_whether_it_delays_its_container;
 use crate::dom::document::document_tree_child_navigables;
 use crate::dom::document::invalidate_full_activity;
-use crate::dom::document::is_fully_active;
 use crate::dom::document::release_held_parser_start;
+use crate::dom::document::{is_active, is_fully_active};
 use crate::dom::element::unblock_rendering;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
@@ -64,6 +66,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::node_ref::RawNodeRef;
 use crate::dom::node_ref::RawNullableNodeRef;
 use crate::dom::visual_viewport::record_initial_viewport_sizes;
+use crate::page;
 use crate::stage::MainThread;
 
 use DocumentLifecycleOperation as Operation;
@@ -74,8 +77,6 @@ use DocumentLifecycleQuery as Query;
 #[derive(Clone, Copy)]
 pub enum DocumentLifecycleOperation {
     // Making active.
-    AssociateWindow,
-    SetActiveWindowOfBrowsingContext,
     TellBrowserDocumentIsActiveInNavigable,
     SetExecutionReadyFlag,
     ReportDeferredFinishedLoading,
@@ -87,36 +88,20 @@ pub enum DocumentLifecycleOperation {
     ReportCompletelyFinishedLoading,
     TellObserversDocumentCompletelyLoaded,
 
-    // Both unloading and firing beforeunload.
-    IncrementTerminationNestingLevel,
-    DecrementTerminationNestingLevel,
-
     // Unloading.
     DidStopBeingActiveDocumentInNavigable,
 
-    // The unloading document cleanup steps.
-    ForciblyCloseAllEventSources,
-    ClearMapOfActiveTimers,
-    CloseConnections,
-    ClearObjectsWithPendingActivity,
-    RunUnloadingCleanupStepsOfOtherSpecifications,
-
     // Updating the visibility state.
     RenderingPendingDocumentChanged,
-    RunPageVisibilityChangeStepsForTimers,
-    RunViewTransitionPageVisibilityChangeSteps,
     RunPageVisibilityChangeSteps,
     ResumeRendering,
     TellFontsDocumentBecameHidden,
 
     // Destroying.
     TellBrowserDocumentIsGoingAway,
-    StopActivity,
     TellObserversDocumentBecameInactive,
-    DisentanglePorts,
     TearDownRendering,
     RemoveTasks,
-    TellResizeObserversDocumentWasDestroyed,
     DestroyNavigablesOfContainers,
     LeaveNavigable,
     RemoveFromOwnerSetsOfWorkers,
@@ -132,17 +117,59 @@ pub enum DocumentLifecycleOperation {
 #[derive(Clone, Copy)]
 pub enum DocumentLifecycleQuery {
     NavigableHasOngoingNavigation,
-    WindowHasStickyActivation,
-    ShowingAnUnloadPromptIsUnlikelyToBeAnnoyingDeceptiveOrPointless,
     WasFetchedByPost,
+}
+
+thread_local! {
+    /// The termination nesting level of the event loop of the thread that has the documents.
+    static TERMINATION_NESTING_LEVEL: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The termination nesting level of the event loop.
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#termination-nesting-level
+pub fn termination_nesting_level() -> u32 {
+    TERMINATION_NESTING_LEVEL.get()
+}
+
+/// What the bindings do as a document is hidden, shown, unloaded or destroyed. The steps can run script.
+pub struct DocumentLifecycleHooks {
+    /// Has the page translate a nested document that completely finished loading, if the page is being translated.
+    pub did_completely_finish_loading: fn(document: &NodeCell),
+    /// Has the media elements of the document, which stops being active, leave the media session of the page.
+    pub leave_media_session: fn(document: &NodeCell),
+    /// Abandons the notifications that the script of the document, which goes away, created, and has the document
+    /// highlight no matches of find-in-page.
+    pub stop_activity: fn(document: &NodeCell),
+    /// Makes disappear the WebSockets whose relevant global object is the document's Window, and answers whether there
+    /// were any.
+    pub make_disappear_all_web_sockets: fn(document: &NodeCell) -> bool,
+    /// Forcibly closes the EventSources whose relevant global object is the document's Window.
+    pub forcibly_close_all_event_sources: fn(document: &NodeCell),
+    /// Clears the map of active timers of the document's Window.
+    pub clear_map_of_active_timers: fn(document: &NodeCell),
+    /// Closes the connections to databases and to WebRTC peers.
+    pub close_connections: fn(document: &NodeCell),
+    /// Has the document's Window no longer keep alive the objects that have pending activity.
+    pub clear_objects_with_pending_activity: fn(document: &NodeCell),
+    pub run_unloading_cleanup_steps_of_other_specifications: fn(document: &NodeCell),
+    /// Disentangles the ports of the document's Window, if it is still the document's.
+    pub disentangle_ports: fn(document: &NodeCell),
+    pub tell_resize_observers_document_was_destroyed: fn(document: &NodeCell),
+    /// https://drafts.csswg.org/css-view-transitions-1/#view-transition-page-visibility-change-steps
+    pub run_view_transition_page_visibility_change_steps: fn(document: &NodeCell),
+    pub run_page_visibility_change_steps_for_timers: fn(document: &NodeCell),
+}
+
+/// What the bindings do for the lifecycle of documents. The hooks can run script, so nothing borrowed from the tree may
+/// be held across a call.
+pub(super) fn hooks(_main_thread: &mut MainThread<'_>) -> &'static DocumentLifecycleHooks {
+    &bindings_hooks().document_lifecycle
 }
 
 unsafe extern "C" {
     /// NB: Can run script.
     fn web_dom_document_run_lifecycle_operation(document: RawNodeRef, operation: DocumentLifecycleOperation);
     fn web_dom_document_answer_lifecycle_query(document: RawNodeRef, query: DocumentLifecycleQuery) -> bool;
-    /// Answers whether this affected any WebSocket objects.
-    fn web_dom_document_make_disappear_all_web_sockets(document: RawNodeRef) -> bool;
     /// Answers whether the fetch was ongoing.
     fn web_dom_document_cancel_navigation_fetch(document: RawNodeRef) -> bool;
     /// Answers whether any fetch was ongoing.
@@ -270,7 +297,7 @@ fn set_the_initial_visibility_state(main_thread: &mut MainThread<'_>, document: 
     document.document_core().set_visibility_state(visibility_state);
     run(main_thread, document, Operation::RenderingPendingDocumentChanged);
     // The Window's timers follow the document's visibility from here on (see Bindings/Rust/src/html/timers.rs).
-    run(main_thread, document, Operation::RunPageVisibilityChangeStepsForTimers);
+    (hooks(main_thread).run_page_visibility_change_steps_for_timers)(document.cell());
 
     // 2. Queue a new VisibilityStateEntry whose visibility state is document's visibility state and whose timestamp
     //    is 0.
@@ -308,17 +335,13 @@ fn update_the_visibility_state(main_thread: &mut MainThread<'_>, document: NodeR
     // FIXME: 4. Run the screen orientation change steps with document.
 
     // 5. Run the view transition page visibility change steps with document.
-    run(
-        main_thread,
-        document,
-        Operation::RunViewTransitionPageVisibilityChangeSteps,
-    );
+    (hooks(main_thread).run_view_transition_page_visibility_change_steps)(document.cell());
 
     // 6. Run any page visibility change steps which may be defined in other specifications, with visibility state and
     //    document.
     document_followers::document_visibility_changed(main_thread, document);
     run(main_thread, document, Operation::RunPageVisibilityChangeSteps);
-    run(main_thread, document, Operation::RunPageVisibilityChangeStepsForTimers);
+    (hooks(main_thread).run_page_visibility_change_steps_for_timers)(document.cell());
 
     // 7. Fire an event named visibilitychange at document, with its bubbles attribute initialized to true.
     fire_an_event(
@@ -388,7 +411,7 @@ fn unload(
 
     // 6. Let eventLoop be oldDocument's relevant agent's event loop.
     // 7. Increase eventLoop's termination nesting level by 1.
-    run(main_thread, old_document, Operation::IncrementTerminationNestingLevel);
+    TERMINATION_NESTING_LEVEL.set(TERMINATION_NESTING_LEVEL.get() + 1);
 
     // 8. Increase oldDocument's unload counter by 1.
     core.increment_unload_counter();
@@ -451,7 +474,7 @@ fn unload(
     }
 
     // 14. Decrease eventLoop's termination nesting level by 1.
-    run(main_thread, old_document, Operation::DecrementTerminationNestingLevel);
+    TERMINATION_NESTING_LEVEL.set(TERMINATION_NESTING_LEVEL.get() - 1);
 
     // FIXME: 15. Set oldDocument's suspension time to the current high resolution time given document's relevant global object.
 
@@ -494,6 +517,7 @@ fn unload(
             });
     }
 
+    (hooks(main_thread).leave_media_session)(old_document.cell());
     run(
         main_thread,
         old_document,
@@ -540,8 +564,7 @@ fn run_unloading_document_cleanup_steps(main_thread: &mut MainThread<'_>, docume
 
     // 2. For each WebSocket object webSocket whose relevant global object is window, make disappear webSocket.
     //    If this affected any WebSocket objects, then make document unsalvageable given document and "websocket".
-    // SAFETY: The document is live.
-    if unsafe { web_dom_document_make_disappear_all_web_sockets(document) } {
+    if (hooks(main_thread).make_disappear_all_web_sockets)(document.cell()) {
         make_document_unsalvageable(document, "websocket");
     }
 
@@ -552,10 +575,10 @@ fn run_unloading_document_cleanup_steps(main_thread: &mut MainThread<'_>, docume
     // 5. If document's salvageable state is false:
     if !is_salvageable(document) {
         // 1. For each EventSource object eventSource whose relevant global object is equal to window, forcibly close eventSource.
-        run(main_thread, document, Operation::ForciblyCloseAllEventSources);
+        (hooks(main_thread).forcibly_close_all_event_sources)(document.cell());
 
         // 2. Clear window's map of active timers.
-        run(main_thread, document, Operation::ClearMapOfActiveTimers);
+        (hooks(main_thread).clear_map_of_active_timers)(document.cell());
     }
 
     // https://w3c.github.io/IndexedDB/#database-connection
@@ -565,16 +588,12 @@ fn run_unloading_document_cleanup_steps(main_thread: &mut MainThread<'_>, docume
     //         making LibJS notify us of that would undoubtedly be very costly to performance. All other browsers also
     //         opt not to follow the spec exactly in regards to this, instead letting the connection stay open until
     //         GC collects it. However, we need to be proactive about this when navigating for the sake of test-web.
-    run(main_thread, document, Operation::CloseConnections);
+    (hooks(main_thread).close_connections)(document.cell());
 
     // AD-HOC: An unloaded document's objects have no activity left to finish, so the window stops keeping them alive.
-    run(main_thread, document, Operation::ClearObjectsWithPendingActivity);
+    (hooks(main_thread).clear_objects_with_pending_activity)(document.cell());
 
-    run(
-        main_thread,
-        document,
-        Operation::RunUnloadingCleanupStepsOfOtherSpecifications,
-    );
+    (hooks(main_thread).run_unloading_cleanup_steps_of_other_specifications)(document.cell());
 }
 
 /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
@@ -585,6 +604,7 @@ fn destroy(main_thread: &mut MainThread<'_>, document: NodeRef) {
     core.parser_start_hold_cap().stop_and_clear();
     core.parser_start_hold().set(ParserStartHold::None);
 
+    (hooks(main_thread).leave_media_session)(document.cell());
     run(main_thread, document, Operation::TellBrowserDocumentIsGoingAway);
 
     // FIXME: 1. Assert: this is running as part of a task queued on document's relevant agent's event loop.
@@ -602,7 +622,8 @@ fn destroy(main_thread: &mut MainThread<'_>, document: NodeRef) {
     // 3. Abort document.
     abort(main_thread, document);
 
-    run(main_thread, document, Operation::StopActivity);
+    (hooks(main_thread).stop_activity)(document.cell());
+    stop_compositor_animation_timers(document);
     core.active_refresh_timer().stop_and_clear();
 
     // AD-HOC: Notify document observers that this document became inactive.
@@ -618,7 +639,7 @@ fn destroy(main_thread: &mut MainThread<'_>, document: NodeRef) {
     //         was reused for another document, or that the document created once this one is unloaded takes over, keeps
     //         its ports. The specification once did this here, as steps of destroying a document, and no longer does.
     if !core.window_is_taken_over_after_unload() {
-        run(main_thread, document, Operation::DisentanglePorts);
+        (hooks(main_thread).disentangle_ports)(document.cell());
     }
 
     // 5. Run any unloading document cleanup steps for document that are defined by this specification and other applicable specifications.
@@ -640,11 +661,7 @@ fn destroy(main_thread: &mut MainThread<'_>, document: NodeRef) {
     // AD-HOC: Mark this document as destroyed so we can remove tasks from the queue that will never be able to run.
     core.set_lifecycle_flag(DocumentLifecycleFlag::HasBeenDestroyed, true);
     run(main_thread, document, Operation::RenderingPendingDocumentChanged);
-    run(
-        main_thread,
-        document,
-        Operation::TellResizeObserversDocumentWasDestroyed,
-    );
+    (hooks(main_thread).tell_resize_observers_document_was_destroyed)(document.cell());
 
     // 7. Set document's browsing context to null.
     core.clear_browsing_context();
@@ -998,6 +1015,19 @@ pub struct StepsToFireBeforeunloadResult {
     pub unload_prompt_canceled: bool,
 }
 
+fn showing_an_unload_prompt_is_unlikely_to_be_annoying_deceptive_or_pointless(document: NodeRef) -> bool {
+    // FIXME: Propagate enough WebDriver session information to test for exactly one active HTTP-only,
+    //        non-BiDi session instead of treating any active WebDriver session as equivalent.
+    if (page::hooks().is_webdriver_active)(document.cell()) {
+        return false;
+    }
+
+    // FIXME: Revisit this approximation of "unlikely to be annoying, deceptive, or pointless".
+    is_active(document)
+        && is_fully_active(document)
+        && document.document_core().visibility_state() == DOCUMENT_VISIBILITY_STATE_VISIBLE
+}
+
 /// Runs script.
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#steps-to-fire-beforeunload
 pub(super) fn steps_to_fire_beforeunload(
@@ -1016,7 +1046,7 @@ pub(super) fn steps_to_fire_beforeunload(
     invalidate_full_activity();
 
     // 3. Increase document's relevant agent's event loop's termination nesting level by 1.
-    run(main_thread, document, Operation::IncrementTerminationNestingLevel);
+    TERMINATION_NESTING_LEVEL.set(TERMINATION_NESTING_LEVEL.get() + 1);
 
     // 4. Let eventFiringResult be the result of firing an event named beforeunload at document's relevant global object,
     //    using BeforeUnloadEvent, with the cancelable attribute initialized to true.
@@ -1024,7 +1054,7 @@ pub(super) fn steps_to_fire_beforeunload(
     let may_unload = fire_beforeunload_event(main_thread, document);
 
     // 5. Decrease document's relevant agent's event loop's termination nesting level by 1.
-    run(main_thread, document, Operation::DecrementTerminationNestingLevel);
+    TERMINATION_NESTING_LEVEL.set(TERMINATION_NESTING_LEVEL.get() - 1);
 
     let sandboxing_flags = document.document_core().active_sandboxing_flag_set();
 
@@ -1034,11 +1064,11 @@ pub(super) fn steps_to_fire_beforeunload(
         //    - document's active sandboxing flag set does not have its sandboxed modals flag set;
         && !sandboxing_flags.contains(SandboxingFlagSet::SANDBOXED_MODALS)
         //    - document's relevant global object has sticky activation;
-        && query(main_thread, document, Query::WindowHasStickyActivation)
+        && window_hooks::has_sticky_activation(main_thread, document)
         //    - eventFiringResult is false, or the returnValue attribute of event is not the empty string; and
         && !may_unload
         //    - showing an unload prompt is unlikely to be annoying, deceptive, or pointless,
-        && query(main_thread, document, Query::ShowingAnUnloadPromptIsUnlikelyToBeAnnoyingDeceptiveOrPointless)
+        && showing_an_unload_prompt_is_unlikely_to_be_annoying_deceptive_or_pointless(document)
     {
         // 1. Set unloadPromptShown to true.
         unload_prompt_shown = true;

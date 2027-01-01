@@ -39,8 +39,6 @@
 #include <LibWeb/HTML/TargetSnapshotParams.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Page/EventHandler.h>
-#include <LibWeb/Painting/ScrollSnap.h>
-#include <LibWeb/Painting/Scrolling.h>
 #include <LibWeb/XHR/FormDataEntry.h>
 #include <LibWebCommon/Bindings/CSS.h>
 #include <LibWebCommon/Bindings/Navigation.h>
@@ -89,6 +87,17 @@ struct ScrollingWork {
     bool has_wheel_latched_scroller;
     Web::AsyncScrollNodeStableID wheel_latched_scroller;
     CSSPixelPoint middle_button_scroll_origin;
+};
+
+// Laid out as in Bindings/Rust/src/html/navigable_scrolling/mod.rs.
+enum class CompositorScrollRequest : u8 {
+    None,
+    // The compositor reports where it keeps the box, without moving it.
+    OffsetReport,
+    ProgrammaticJump,
+    UserInputJump,
+    // A programmatic jump that the compositor is asked for even if the box was already where it is stored to.
+    ProgrammaticJumpEvenIfUnmoved,
 };
 
 class WEB_API LocalNavigable : public Navigable {
@@ -227,7 +236,7 @@ public:
     void reset_navigation_or_history_update_rate_limit_for_testing();
 
     CSSPixelPoint to_page_position(CSSPixelPoint);
-    CSSPixelRect to_page_rect(CSSPixelRect const&);
+    CSSPixelRect to_page_rect(CSSPixelRect);
 
     CSSPixelPoint viewport_scroll_offset() const { return m_viewport_scroll_offset; }
     CSSPixelRect viewport_rect() const { return { m_viewport_scroll_offset, m_viewport_size }; }
@@ -249,7 +258,7 @@ public:
     void clamp_viewport_scroll_offset();
     // The viewport's part of storing a scroll offset of it, which answers whether the offset moved the viewport.
     bool store_viewport_scroll_offset(DOM::Document&, CSSPixelPoint);
-    bool store_scroll_offset(Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
+    bool store_scroll_offset(Web::AsyncScrollNodeStableID, CSSPixelPoint, CompositorScrollRequest);
     // The scrolls of the boxes of this navigable, a cell of Bindings/Rust/src/html/navigable_scrolling.
     GC::ForeignCell& scrolling();
     bool has_scrolling_work(ScrollingWork::Flag flag) const { return m_scrolling_work && (m_scrolling_work->flags & flag); }
@@ -354,7 +363,7 @@ public:
     u64 generation_of_current_content() const { return m_needs_repaint ? m_committed_generation + 1 : m_committed_generation; }
     bool needs_to_record_display_list() const { return m_needs_to_record_display_list; }
     void set_needs_to_record_display_list() { m_needs_to_record_display_list = true; }
-    void invalidate_cached_background_darkness() { m_cached_document_is_already_dark = {}; }
+    void forget_darkness_of_active_document();
     void repaint_after_compositor_process_reconnect();
 
     [[nodiscard]] bool has_inclusive_ancestor_with_visibility_hidden() const;
@@ -378,7 +387,6 @@ public:
     void update_force_dark_for_active_document();
     void set_force_dark_enabled(bool);
     void set_force_dark_thresholds(i32 foreground, i32 background);
-    bool active_document_opts_out_of_force_dark() const;
     bool force_dark_applies_to_active_document() const;
     bool force_dark_enabled() const { return m_force_dark_enabled; }
     PaintConfig stamp_paint_config(PaintConfig) const;
@@ -390,12 +398,6 @@ public:
     template<typename T>
     bool fast_is() const = delete;
 
-    void re_snap_scroll_containers_after_layout_change(Layout::BegunRead const& read);
-    // The element whose scrollbar the compositor drags, or the element generating the pseudo-element whose scrollbar
-    // it drags, as long as the box the compositor scrolls is still there.
-    DOM::Element* element_whose_scrollbar_is_dragged_by_compositor(Layout::BegunRead const& read, Web::ScrollbarDraggedByCompositor const&);
-    // Returns false if the scroller is not in this navigable's active document.
-    bool set_overlay_scrollbar_hidden(Web::AsyncScrollNodeStableID, bool vertical, bool hidden);
     void reset_zoom();
 
 protected:
@@ -437,10 +439,7 @@ private:
     Compositor::SealedPresentation seal_presentation(Layout::BegunRead const&, DOM::Document&, PaintConfig const&, bool records_display_list);
     void finish_recording_in_flight(RecordingInFlight&, Layout::RustFFI::FfiRecordingLanding, bool presented_other_scroll_offsets);
 
-    Optional<CSSPixelRect> to_local_root_viewport_rect(CSSPixelRect);
-
     virtual void continue_navigation_in_active_document_agent(PreparedNavigation) override;
-    void reset_cursor_blink_cycle();
 
     void destroy_compositor_context();
 
@@ -477,7 +476,6 @@ private:
 
     bool m_should_show_line_box_borders { false };
     bool m_force_dark_enabled { false };
-    mutable Optional<bool> m_cached_document_is_already_dark;
     bool m_force_dark_default { false };
     HashMap<String, bool> m_force_dark_per_host;
     i32 m_force_dark_foreground_threshold { default_force_dark_foreground_threshold };
@@ -490,7 +488,6 @@ private:
     OwnPtr<Compositor::CompositorContextHandle> m_compositor_context;
     GC::Ptr<GC::ForeignCell> m_scrolling;
     ScrollingWork const* m_scrolling_work { nullptr };
-    bool m_is_re_snapping_scroll_containers { false };
 };
 
 extern "C" {
@@ -498,10 +495,8 @@ extern "C" {
 // Defined in Bindings/Rust/src/html/navigable_scrolling/exports.rs.
 GC::ForeignCell* web_navigable_scrolling_create(LocalNavigable&, DOM::Document* active_document, ScrollingWork const** work);
 void web_navigable_scrolling_set_active_document(GC::ForeignCell&, DOM::Document*);
-bool web_navigable_scrolling_store_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
-void web_navigable_scrolling_did_store_viewport_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, Painting::CompositorScrollRequest, bool moved);
-bool web_navigable_scrolling_box_may_leave_its_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID);
-bool web_navigable_scrolling_re_snap(GC::ForeignCell&, DOM::Document&, u32 slot, DOM::Node const* focused_node, DOM::Node const* targeted_element);
+bool web_navigable_scrolling_store_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, CSSPixelPoint, CompositorScrollRequest);
+void web_navigable_scrolling_did_store_viewport_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, CompositorScrollRequest, bool moved);
 void web_navigable_scrolling_extend_user_scroll_gesture_of(GC::ForeignCell&, Web::AsyncScrollNodeStableID);
 void web_navigable_scrolling_snap_user_scroll_gestures_that_awaited_layout(GC::ForeignCell&);
 enum class ScrollingTeardown : u8 {

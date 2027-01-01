@@ -18,7 +18,6 @@ use smallvec::SmallVec;
 
 use super::clone::CloneError;
 use super::clone::Cloning;
-use super::element;
 use super::element::Element;
 use super::element_kind_facts::HTML_ELEMENT_CATEGORIES;
 use super::element_kind_facts::HTML_ELEMENT_IS_FORM_ASSOCIATED;
@@ -45,6 +44,7 @@ use super::slots;
 use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::svg_geometry_element;
+use super::{content_blocker, element};
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style_value_arc::StyleValueArc;
 use crate::html::attribute_change_steps;
@@ -155,11 +155,20 @@ pub(crate) enum ChildrenChangeKind {
     Mutation,
 }
 
-/// The activation behavior of a class, with the element, the event, and whether the target of the event was an
-/// interactive content descendant of the element as a label element, before listeners ran. Every element of a class
-/// that has activation behavior has it, unless the class says which have it, see HasActivationBehaviorStep.
+/// What an activation behavior needs to know about the target of its event, as it was before listeners ran.
+#[derive(Clone, Copy)]
+pub(crate) struct ActivationEventTarget {
+    /// The target relative to the tree of the activated element. The event has another one, or none, once it was
+    /// dispatched out of a shadow tree.
+    pub(crate) node: Option<NodeRef>,
+    /// Whether the target was an interactive content descendant of the activated element, if that is a label element.
+    pub(crate) is_interactive_label_descendant: bool,
+}
+
+/// The activation behavior of a class, with the element, the event, and what is known of its target. Every element of
+/// a class that has activation behavior has it, unless the class says which have it, see HasActivationBehaviorStep.
 /// https://dom.spec.whatwg.org/#eventtarget-activation-behavior
-pub(crate) type ActivationBehaviorStep = fn(&mut MainThread<'_>, NodeRef, EventRef, bool);
+pub(crate) type ActivationBehaviorStep = fn(&mut MainThread<'_>, NodeRef, EventRef, ActivationEventTarget);
 /// Whether an element of a class with activation behavior has it.
 pub(crate) type HasActivationBehaviorStep = fn(&MainThread<'_>, NodeRef) -> bool;
 /// The legacy-pre-activation behavior or the legacy-canceled-activation behavior of a class with activation behavior,
@@ -195,8 +204,6 @@ pub(crate) type ResetStep = fn(&mut MainThread<'_>, NodeRef);
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
 pub(crate) type FormValueStep = fn(&mut MainThread<'_>, NodeRef) -> Option<ak::Utf16String>;
 
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-mutable
-pub(crate) type IsMutableStep = fn(&MainThread<'_>, NodeRef) -> bool;
 /// The bool is whether the element receives the focus.
 pub(crate) type FocusChangeStep = fn(&mut MainThread<'_>, NodeRef, bool);
 /// Runs once the computed properties of the element changed.
@@ -265,7 +272,6 @@ pub(crate) struct ElementSteps {
     pub(crate) form_value: Option<FormValueStep>,
     pub(crate) focus_change_steps: Option<FocusChangeStep>,
     pub(crate) computed_properties_change_steps: Option<ComputedPropertiesChangeStep>,
-    pub(crate) is_mutable: Option<IsMutableStep>,
     /// The state that the elements of a class keep in Rust, for a class whose C++ class is a shell over
     /// HTML::HTMLElement, and from which no class derives, see element_objects.rs.
     pub(crate) payload: Option<&'static PayloadClass>,
@@ -298,7 +304,6 @@ impl ElementSteps {
         form_value: None,
         focus_change_steps: None,
         computed_properties_change_steps: None,
-        is_mutable: None,
         payload: None,
     };
 
@@ -491,13 +496,6 @@ impl ElementSteps {
     ) -> Self {
         Self {
             computed_properties_change_steps: Some(computed_properties_change_steps),
-            ..self
-        }
-    }
-
-    const fn with_mutability(self, is_mutable: IsMutableStep) -> Self {
-        Self {
-            is_mutable: Some(is_mutable),
             ..self
         }
     }
@@ -873,7 +871,6 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_moving_steps(html_input_element::moving_steps)
             .with_focus_change_steps(html_input_element::focus_change_steps)
             .with_computed_properties_change_steps(input_shadow_tree::computed_properties_changed)
-            .with_mutability(html_input_element::is_mutable)
             .with_activation_behavior_where(
                 input_activation::activation_behavior,
                 input_activation::has_activation_behavior,
@@ -897,7 +894,6 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_box_kind(BoxKindStep::Is(ElementBoxKind::TextArea))
             .with_payload(&html_text_area_element::PAYLOAD)
             .with_focus_change_steps(html_text_area_element::focus_change_steps)
-            .with_mutability(html_text_area_element::is_mutable)
             .with_attribute_change_steps(html_text_area_element::attribute_change_steps)
             .ignoring_id_and_class()
             .with_insertion_steps(html_text_area_element::insertion_steps)
@@ -1249,12 +1245,6 @@ pub(crate) fn form_value(class: NodeClassId) -> Option<FormValueStep> {
     element_steps(class).form_value
 }
 
-/// The mutability that Rust works out for the class `class`, if any.
-#[inline(always)]
-pub(crate) fn is_mutable(class: NodeClassId) -> Option<IsMutableStep> {
-    element_steps(class).is_mutable
-}
-
 /// The legacy-pre-activation behavior and the legacy-canceled-activation behavior that Rust has for the class `class`,
 /// if any.
 #[inline(always)]
@@ -1387,7 +1377,7 @@ pub(super) fn run_moving_steps(
     subtree_root: NodeRef,
 ) {
     node::moving_steps(main_thread, node);
-    element::queue_content_blocker_removals_if_observed(node);
+    content_blocker::queue_removals_if_observed(node);
     if !node.is_element() {
         return;
     }
@@ -1421,7 +1411,7 @@ pub(super) fn run_children_changed_steps(
     removed_child: Option<NodeRef>,
     old_previous_sibling: Option<NodeRef>,
 ) {
-    element::queue_content_blocker_removals_if_observed(node);
+    content_blocker::queue_removals_if_observed(node);
     if !node.is_element() {
         return;
     }

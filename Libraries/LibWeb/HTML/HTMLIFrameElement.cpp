@@ -8,7 +8,6 @@
 
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -80,12 +79,6 @@ void web_html_iframe_element_mark_resource_timing(Node* iframe, double start_tim
         Optional<Fetch::Infrastructure::Response::CacheState> {},
         Fetch::Infrastructure::Response::BodyInfo {},
         0);
-}
-
-void web_html_iframe_element_dimensions_changed(Node* iframe)
-{
-    // FIXME: This should only invalidate the layout, not the style.
-    as<Element>(*iframe).record_style_environment_change();
 }
 
 }

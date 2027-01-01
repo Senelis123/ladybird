@@ -31,6 +31,7 @@ use crate::dom::document::is_fully_active;
 use crate::dom::element::as_element;
 use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
+use crate::dom::element_steps::ActivationEventTarget;
 use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::element_visibility::is_being_rendered;
 use crate::dom::event::EventRef;
@@ -565,7 +566,7 @@ fn update_list_box(main_thread: &mut MainThread<'_>, select: NodeRef) {
         list_box,
         const { BorrowedString::constant("style") },
         ak::Utf16String::from_utf8(&format!(
-            "block-size: {}em; overflow-x: hidden; overflow-y: auto;",
+            "contain-intrinsic-block-size: {}em;",
             f64::from(rows) * LIST_BOX_ROW_HEIGHT_IN_EM
         )),
     );
@@ -596,7 +597,8 @@ fn update_list_box(main_thread: &mut MainThread<'_>, select: NodeRef) {
                     core.list_box_options.push(child);
                 }
                 NodeClassId::HTMLHRElement => assigned.push(child),
-                NodeClassId::HTMLOptGroupElement => {
+                NodeClassId::HTMLButtonElement => {}
+                _ if child.is_element() => {
                     assigned.push(child);
                     let mut node = child.first_child();
                     while let Some(current) = node {
@@ -773,7 +775,7 @@ fn request_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool
 }
 
 /// Closes the drop-down box of `select`, where it's open, without a choice.
-fn close_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) {
+pub(crate) fn close_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) {
     if !select::has_flag(select, SELECT_IS_OPEN) {
         return;
     }
@@ -855,7 +857,12 @@ pub(crate) fn handle_dropdown_mousedown(main_thread: &mut MainThread<'_>, select
 }
 
 /// The activation behavior of select elements.
-pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, select: NodeRef, event: EventRef, _: bool) {
+pub(crate) fn activation_behavior(
+    main_thread: &mut MainThread<'_>,
+    select: NodeRef,
+    event: EventRef,
+    _: ActivationEventTarget,
+) {
     // NB: A list box shows its options in place, and is interacted with there.
     if select::renders_as_list_box(main_thread, select) {
         return;

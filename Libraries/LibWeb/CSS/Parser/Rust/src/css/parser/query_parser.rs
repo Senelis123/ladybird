@@ -32,7 +32,6 @@ use crate::css::style_value::StyleValueData;
 use crate::css::value_codes::VALUE_TYPE_RESOLUTION;
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 include!(concat!(env!("OUT_DIR"), "/media_features_generated.rs"));
@@ -187,35 +186,33 @@ pub(crate) enum SupportsFeatureKind {
     Env,
 }
 
-/// The window and page inputs for media features.
-/// Each pointer is null or names a value that stays readable for `'a`.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiMediaEnvironment<'a> {
-    features: *const MediaFeatureEnvironment,
-    /// Where the evaluations note how far the viewport may move before one of them answers otherwise, or null.
-    steady_viewport: *mut FfiSteadyViewport,
-    lent: PhantomData<MediaEnvironment<'a>>,
-}
-
 /// The viewport sizes over which every media query evaluated since this was last reset answers what it answered: those
 /// wider than `wider_than` and narrower than `narrower_than`, and the same of their heights, in CSS pixels.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiSteadyViewport {
+#[derive(Clone, Copy, PartialEq)]
+pub struct SteadyViewport {
     pub wider_than: f64,
     pub narrower_than: f64,
     pub taller_than: f64,
     pub shorter_than: f64,
 }
 
-impl FfiSteadyViewport {
-    const NOWHERE: Self = Self {
+impl SteadyViewport {
+    pub const NOWHERE: Self = Self {
         wider_than: f64::INFINITY,
         narrower_than: f64::NEG_INFINITY,
         taller_than: f64::INFINITY,
         shorter_than: f64::NEG_INFINITY,
     };
+    pub const EVERYWHERE: Self = Self {
+        wider_than: f64::NEG_INFINITY,
+        narrower_than: f64::INFINITY,
+        taller_than: f64::NEG_INFINITY,
+        shorter_than: f64::INFINITY,
+    };
+
+    pub fn contains(&self, width: f64, height: f64) -> bool {
+        width > self.wider_than && width < self.narrower_than && height > self.taller_than && height < self.shorter_than
+    }
 
     /// The sizes of these over which comparing the media feature `id`, which is `queried` now, with `value` answers the
     /// same. `value_reads_viewport` says whether `value` itself moves with the viewport.
@@ -252,32 +249,27 @@ impl FfiSteadyViewport {
     }
 }
 
+/// The window and page inputs for media features.
 #[derive(Clone, Copy)]
 pub struct MediaEnvironment<'a> {
     features: Option<&'a MediaFeatureEnvironment>,
-    steady_viewport: Option<&'a Cell<FfiSteadyViewport>>,
+    /// Where the evaluations note how far the viewport may move before one of them answers otherwise.
+    steady_viewport: Option<&'a Cell<SteadyViewport>>,
 }
 
-impl<'a> FfiMediaEnvironment<'a> {
+impl<'a> MediaEnvironment<'a> {
     pub fn new(features: Option<&'a MediaFeatureEnvironment>) -> Self {
         Self {
-            features: features.map_or(std::ptr::null(), std::ptr::from_ref),
-            steady_viewport: std::ptr::null_mut(),
-            lent: PhantomData,
+            features,
+            steady_viewport: None,
         }
     }
 
-    pub fn features(&self) -> Option<&'a MediaFeatureEnvironment> {
-        // SAFETY: The features are null or lent for the lifetime of this environment.
-        unsafe { self.features.as_ref() }
-    }
-
-    pub fn borrow(&self) -> MediaEnvironment<'a> {
-        MediaEnvironment {
-            features: self.features(),
-            // SAFETY: The steady viewport is null or valid for 'a, as the type says, and only the thread the
-            //         environment is lent on reads and writes it.
-            steady_viewport: unsafe { self.steady_viewport.cast::<Cell<FfiSteadyViewport>>().as_ref() },
+    /// This environment, whose evaluations narrow `steady_viewport` to the sizes over which they answer the same.
+    pub fn keeping_steady(self, steady_viewport: &'a Cell<SteadyViewport>) -> Self {
+        Self {
+            steady_viewport: Some(steady_viewport),
+            ..self
         }
     }
 }
@@ -2754,16 +2746,12 @@ fn evaluate_supports_expression(expression: &Expression) -> MatchResult {
     })
 }
 
-pub fn parse_and_evaluate_media_if_condition(
-    source: &[u16],
-    environment: &FfiMediaEnvironment<'_>,
-) -> Option<MatchResult> {
+pub fn parse_and_evaluate_media_if_condition(source: &[u16], environment: MediaEnvironment<'_>) -> Option<MatchResult> {
     // NB: Try a standalone media feature first, then fall back to a full media condition.
     let expression = parse_media_feature_from_source(source, &resolve_query_feature).or_else(|| {
         let values = components_from_source(source)?;
         parse_media_condition(&values, &resolve_query_feature)
     })?;
-    let environment = environment.borrow();
     Some(evaluate_media_expression(&expression, environment))
 }
 
@@ -3330,7 +3318,7 @@ mod tests {
                 ..Default::default()
             };
             let queries = parse_media_query_list(source.as_bytes(), &resolve_query_feature).unwrap();
-            evaluate_media_query(&queries[0], FfiMediaEnvironment::new(Some(&features)).borrow()) == MatchResult::True
+            evaluate_media_query(&queries[0], MediaEnvironment::new(Some(&features))) == MatchResult::True
         };
         for query in [
             "(dynamic-range: high)",
@@ -3362,7 +3350,7 @@ mod tests {
             parse_sizes_attribute(
                 &context,
                 source.as_bytes().into(),
-                Some(FfiMediaEnvironment::new(Some(&features)).borrow()),
+                Some(MediaEnvironment::new(Some(&features))),
                 auto_width,
             )
         };

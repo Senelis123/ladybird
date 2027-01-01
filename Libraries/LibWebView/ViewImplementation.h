@@ -61,6 +61,7 @@
 #include <LibWebCommon/HTML/ResourceRequestSettings.h>
 #include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
 #include <LibWebCommon/HTML/SelectItem.h>
+#include <LibWebCommon/IndexedDB/InspectionRequest.h>
 #include <LibWebCommon/Page/DragEvent.h>
 #include <LibWebCommon/Page/EventResult.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -234,6 +235,8 @@ public:
 
     CanonicalTraversable& traversable() const;
     bool has_traversable() const { return m_top_level_traversable != nullptr; }
+    // Sends what every page holding part of the tab needs, even one that only represents the tab in its process.
+    void initialize_page(WebContentPage&);
     // A page that comes to host any navigable of the tab gets the tab's settings: the spoofed User-Agent and
     // navigator compatibility mode, the preferred languages and color scheme, the window geometry, and the rest of
     // what the UI decides for the tab. A page that displays the tab gets its viewport and focus on top of that.
@@ -528,11 +531,7 @@ public:
     u64 add_storage_change_listener(DevTools::DevToolsDelegate::OnStorageChange);
     void remove_storage_change_listener(u64 listener_id);
 
-    void inspect_indexed_database_storage(DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete);
-    void inspect_indexed_database_objects(String const& host, Optional<JsonArray> names, JsonObject options, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete);
-    void delete_indexed_database(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete);
-    void clear_indexed_database_object_store(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete);
-    void delete_indexed_database_record(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete);
+    void inspect_indexed_databases(Web::IndexedDB::InspectionRequest, String const& host, JsonValue names, JsonValue options, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete);
 
     NonnullRefPtr<Core::Promise<ByteString>> selected_text();
     bool look_up_selected_text_at(Gfx::IntPoint widget_position);
@@ -1705,10 +1704,9 @@ protected:
     DiscardReason m_discard_reason { DiscardReason::Inactivity };
     u64 m_discard_generation { 0 };
     Vector<Web::HTML::CrossProcessId> m_documents_to_discard;
-    MonotonicTime m_history_save_deadline;
     size_t m_pending_history_saves { 0 };
     bool m_history_save_failed { false };
-    RefPtr<Core::Timer> m_save_session_history_entry_states_timer;
+    RefPtr<Core::Timer> m_discard_timer;
 };
 
 }

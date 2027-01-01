@@ -184,8 +184,6 @@ pub(crate) enum LayoutChange {
     ReleaseNodeStyleRecordPinForHost {
         node: NodeSlotId,
     },
-    /// How the host learns what boxes a DOM node has, or none.
-    SetBoxPresenceHost(Option<super::layout_node_arena::BoxPresenceHost>),
     /// The document's layout passes, and its layout tree builds where asked, are traced from now on.
     BeginLayoutTrace {
         tree_builds: bool,
@@ -246,7 +244,6 @@ impl LayoutChange {
             | Self::SetNodeNeedsCompositorAnimationFrame { .. }
             | Self::PinNodeStyleRecordForHost { .. }
             | Self::ReleaseNodeStyleRecordPinForHost { .. }
-            | Self::SetBoxPresenceHost(_)
             | Self::BeginLayoutTrace { .. }
             | Self::NameLayoutTraceOwners(_)
             | Self::CounterStyles { .. } => RowWrite::Rows,
@@ -410,7 +407,6 @@ impl LayoutChange {
             }
             Self::PinNodeStyleRecordForHost { node, record } => arena.pin_node_style_record_for_host(node, record),
             Self::ReleaseNodeStyleRecordPinForHost { node } => arena.release_node_style_record_pin_for_host(node),
-            Self::SetBoxPresenceHost(host) => arena.set_box_presence_host(host),
             Self::BeginLayoutTrace { tree_builds } => arena.layout_trace.begin(tree_builds),
             Self::NameLayoutTraceOwners(names) => arena.name_layout_trace_owners(names),
             Self::CounterStyles { tree_scope, scope } => arena.publish_counter_styles(tree_scope, scope),
@@ -760,8 +756,7 @@ pub(crate) fn set_math_attribute_facts(host: &DocumentHost, element: StyleNodeID
     );
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_node_flag(host: &DocumentHost, node: NodeSlotId, flag: NodeFlag, value: bool) {
+pub(crate) fn render_state_set_node_flag(host: &DocumentHost, node: NodeSlotId, flag: NodeFlag, value: bool) {
     queue(host, LayoutChange::SetNodeFlag { node, flag, value });
 }
 
@@ -791,10 +786,10 @@ mod tests {
         let freed = node.slot;
         arena
             .free_subtree(freed)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         LayoutChange::SetNeedsLayoutUpdate { node: freed }
             .apply_owing(&mut arena)
-            .pay(&crate::stage::MainThread::for_test());
+            .pay(&mut crate::stage::MainThread::for_test());
         assert!(!arena.slot_is_live(freed));
     }
 
@@ -807,11 +802,11 @@ mod tests {
         assert!(!arena.node_needs_layout_update(node));
         LayoutChange::SetNeedsLayoutUpdate { node }
             .apply_owing(&mut arena)
-            .pay(&crate::stage::MainThread::for_test());
+            .pay(&mut crate::stage::MainThread::for_test());
         assert!(arena.node_needs_layout_update(node));
         arena
             .free_subtree(node)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -823,10 +818,10 @@ mod tests {
         let written = LayoutWrite::DropSubtree { root: child }.apply(&mut arena);
         assert!(written.was_attached);
         assert!(!arena.slot_is_live(child));
-        written.host_work.pay(&crate::stage::MainThread::for_test());
+        written.host_work.pay(&mut crate::stage::MainThread::for_test());
         let written = LayoutWrite::DropSubtree { root: parent }.apply(&mut arena);
         assert!(!written.was_attached);
-        written.host_work.pay(&crate::stage::MainThread::for_test());
+        written.host_work.pay(&mut crate::stage::MainThread::for_test());
         assert_eq!(arena.live_slot_count(), 0);
     }
 }

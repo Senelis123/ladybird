@@ -373,10 +373,11 @@ fn keyword_of(value: &StyleValueData) -> u16 {
 }
 
 fn edge_offset(value: &StyleValueData) -> LengthPercentageRef<'_> {
-    let StyleValueData::Edge { offset, .. } = value else {
-        unreachable!("computed position component is an edge value");
-    };
-    LengthPercentageRef::over(offset.data())
+    match value {
+        StyleValueData::Edge { offset, .. } => LengthPercentageRef::over(offset.data()),
+        // NB: The parser makes an edge value of an offset, but the typed OM sets values that are just the offset.
+        offset => LengthPercentageRef::over(offset),
+    }
 }
 
 fn length_percentage_or_auto(value: &StyleValueData) -> Option<LengthPercentageRef<'_>> {
@@ -398,7 +399,13 @@ fn computed_layer_size(size_item: &StyleValueData) -> ComputedLayerSize<'_> {
                 y: length_percentage_or_auto(size_y.data()),
             }
         }
-        _ => unreachable!("computed background-size holds an unknown value"),
+        // https://drafts.csswg.org/css-backgrounds-3/#background-size
+        // If only one value is given the second is assumed to be auto.
+        // NB: The parser fills in the second value, but the typed OM sets values that are just the first one.
+        size_x => ComputedLayerSize::LengthPercentage {
+            x: length_percentage_or_auto(size_x),
+            y: None,
+        },
     }
 }
 
@@ -885,7 +892,7 @@ fn resolve_layers<'a, O: Observer>(
                     ComputedLayerSize::LengthPercentage { x, y } => (x.is_none(), y.is_none()),
                     _ => (false, false),
                 };
-                if size_x_is_auto {
+                if size_x_is_auto && layer.repeat_y == repetition::ROUND {
                     image_rect_size.width =
                         image_rect_size
                             .height
@@ -894,7 +901,7 @@ fn resolve_layers<'a, O: Observer>(
                                 concrete_image_size.height,
                             ));
                 }
-                if size_y_is_auto {
+                if size_y_is_auto && layer.repeat_x == repetition::ROUND {
                     image_rect_size.height =
                         image_rect_size
                             .width
@@ -1061,6 +1068,26 @@ pub(super) fn background_color_animation_effect<O: Observer>(
         )
         .then_some(recorder.recorder.accumulated_visual_context().effect)
         .filter(|effect| !effect.is_none())
+}
+
+/// The color of the background of the canvas, on top of the canvas's own color.
+pub(crate) fn canvas_background_color(
+    arena: &impl PaintRead,
+    root_background_source: RootBackgroundSource,
+) -> libgfx_rust::Color {
+    if !style_queries::node_is_root_element(arena, root_background_source.root_layout_node) {
+        return libgfx_rust::Color::TRANSPARENT;
+    }
+    let source = if root_background_source.use_body_background_properties {
+        root_background_source.body_layout_node
+    } else {
+        root_background_source.root_layout_node
+    };
+    arena
+        .node_style_if_live(source)
+        .map_or(libgfx_rust::Color::TRANSPARENT, |style| {
+            libgfx_rust::Color(style.background_color())
+        })
 }
 
 pub(crate) fn has_background_to_paint(

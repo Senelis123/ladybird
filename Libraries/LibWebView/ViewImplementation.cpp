@@ -349,6 +349,7 @@ void ViewImplementation::did_update_url()
 
 void ViewImplementation::request_permission_prompt(PermissionPromptRequest request, PermissionPromptCallback on_outcome)
 {
+    end_extension_discard();
     for (auto& pending : m_pending_permission_prompts) {
         if (pending.request.is_same_request_as(request)) {
             pending.waiters.append(move(on_outcome));
@@ -939,6 +940,15 @@ bool ViewImplementation::may_be_discarded(DiscardReason reason, AK::Duration min
     return discard_blockers(reason, now) == DiscardBlockers::None;
 }
 
+// Both discard steps wait for history loads in every frame. The extension itself can be holding up the request
+// for a document until its call to tabs.discard() returns.
+static bool history_is_loading_a_document(CanonicalTraversable const& traversable)
+{
+    return traversable.for_each_in_inclusive_subtree([](CanonicalNavigable const& navigable) {
+        return navigable.ongoing_navigation().has<OngoingTraversal>() ? IterationDecision::Break : IterationDecision::Continue;
+    }) == IterationDecision::Break;
+}
+
 DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, MonotonicTime now) const
 {
     if (!m_top_level_traversable || (!supports_discarding() && reason != DiscardReason::Extension))
@@ -970,7 +980,7 @@ DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, Monot
         blockers |= DiscardBlockers::CurrentTabOfWindow;
 
     // NB: A tab that hasn't loaded yet has nothing to restore, and a crashed tab shows the user what happened to it.
-    if (is_loading())
+    if (is_loading() || (reason == DiscardReason::Extension && history_is_loading_a_document(traversable())))
         blockers |= DiscardBlockers::Loading;
     if (m_crash_state.has_value())
         blockers |= DiscardBlockers::Crashed;
@@ -1015,10 +1025,12 @@ DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, Monot
     return blockers;
 }
 
-// The user should find the tab as they left it, so the processes hosting it first save where the user was in each of
-// its documents to its session history. A user or memory pressure can still unload an unresponsive tab. An extension
-// must leave it loaded if any of the saves fail or time out.
+// The user and the automatic discarder can unload even an unresponsive tab, so give its pages a second to save.
 static constexpr auto time_to_save_session_history_entry_states = AK::Duration::from_seconds(1);
+
+// An extension needs the latest state. A busy history queue can take longer than a second to drain, and a page
+// can answer IPC without running history tasks while it waits for a synchronous request.
+static constexpr auto extension_discard_timeout = AK::Duration::from_seconds(30);
 
 // NB: A process may host pages of several tabs, such as tabs of one origin, or the cross-site frames of one site in
 //     several tabs. A page of another tab, even one only representing a frame, keeps the process alive.
@@ -1130,8 +1142,9 @@ void ViewImplementation::discard_for_extension(Function<void()> on_complete)
 
 void ViewImplementation::end_discard_request()
 {
-    if (m_save_session_history_entry_states_timer)
-        m_save_session_history_entry_states_timer->stop();
+    ++m_discard_generation;
+    if (m_discard_timer)
+        m_discard_timer->stop();
     m_discard_requested = false;
     m_documents_to_discard.clear();
     if (auto on_complete = move(m_on_extension_discard_complete))
@@ -1152,8 +1165,18 @@ void ViewImplementation::request_discard(DiscardReason reason)
         end_discard_request();
     m_discard_requested = true;
     m_discard_reason = reason;
-
     ++m_discard_generation;
+
+    auto timeout = reason == DiscardReason::Extension ? extension_discard_timeout : time_to_save_session_history_entry_states;
+    if (!m_discard_timer) {
+        m_discard_timer = Core::Timer::create_single_shot(timeout, [this] {
+            if (m_discard_reason == DiscardReason::Extension)
+                return did_decline_discard(m_discard_generation);
+            finish_discard_request();
+        });
+    }
+    m_discard_timer->restart(timeout);
+
     if (reason == DiscardReason::Extension) {
         m_documents_to_discard = traversable().active_document_ids();
         // The extension keeps the view, so the UI can give its answer before we take
@@ -1168,7 +1191,6 @@ void ViewImplementation::request_discard(DiscardReason reason)
 
 void ViewImplementation::save_history_for_discard()
 {
-    m_history_save_deadline = MonotonicTime::now() + time_to_save_session_history_entry_states;
     // Keep one outstanding until all the saves have been started, even if a page answers synchronously.
     m_pending_history_saves = 1;
     m_history_save_failed = false;
@@ -1184,15 +1206,12 @@ void ViewImplementation::save_history_for_discard()
         if (m_discard_reason == DiscardReason::Extension && &page == &this->page())
             return;
         ++m_pending_history_saves;
-        page.async_save_session_history_entry_states([saved](IPC::ReplyOr<void> reply) { saved(!reply.is_error()); });
+        auto on_reply = [saved](IPC::ReplyOr<void> reply) { saved(!reply.is_error()); };
+        if (m_discard_reason == DiscardReason::Extension)
+            page.async_save_session_history_entry_states(page.history_requests().track(move(on_reply)));
+        else
+            page.async_save_session_history_entry_states(move(on_reply));
     });
-
-    if (!m_save_session_history_entry_states_timer) {
-        m_save_session_history_entry_states_timer = Core::Timer::create_single_shot(time_to_save_session_history_entry_states, [this] {
-            finish_discard_request();
-        });
-    }
-    m_save_session_history_entry_states_timer->restart();
     saved(true);
 }
 
@@ -1203,12 +1222,10 @@ void ViewImplementation::did_save_history_for_discard()
     if (m_discard_reason != DiscardReason::Extension || m_history_save_failed)
         return finish_discard_request();
 
-    // An extension discard keeps the traversable. Let the history changes the pages have made so far finish first, within
-    // the original timeout, so a reload never waits for a reply from a discarded page. Then take the top-level viewport
-    // snapshot last.
-    m_pending_history_saves = 1;
+    // An extension discard keeps the traversable. Let earlier history changes finish before taking the top-level
+    // viewport snapshot, so a reload never waits for a reply from a discarded page.
     run_after_queued_history_steps_of_discard([this] {
-        page().async_save_session_history_entry_states([weak_this = make_weak_ptr(), generation = m_discard_generation](IPC::ReplyOr<void> reply) {
+        auto on_reply = [weak_this = make_weak_ptr(), generation = m_discard_generation](IPC::ReplyOr<void> reply) {
             if (!weak_this || generation != weak_this->m_discard_generation)
                 return;
             if (reply.is_error()) {
@@ -1217,11 +1234,9 @@ void ViewImplementation::did_save_history_for_discard()
             }
             // The page can go on changing its history until it's closed, so close it from the queue: The changes made
             // before the snapshot are done by then, and the queue drops the later ones, as their page is gone.
-            weak_this->run_after_queued_history_steps_of_discard([view = weak_this.ptr()] {
-                view->m_pending_history_saves = 0;
-                view->finish_discard_request();
-            });
-        });
+            weak_this->run_after_queued_history_steps_of_discard([view = weak_this.ptr()] { view->finish_discard_request(); });
+        };
+        page().async_save_session_history_entry_states(page().history_requests().track(move(on_reply)));
     });
 }
 
@@ -1253,8 +1268,8 @@ void ViewImplementation::did_decline_discard(u64 generation)
 
 void ViewImplementation::finish_discard_request()
 {
-    if (m_save_session_history_entry_states_timer)
-        m_save_session_history_entry_states_timer->stop();
+    if (m_discard_timer)
+        m_discard_timer->stop();
     // Invalidate outstanding save replies and any pending history queue step.
     ++m_discard_generation;
 
@@ -1265,8 +1280,7 @@ void ViewImplementation::finish_discard_request()
     if (m_discard_reason != DiscardReason::Extension)
         return did_request_discard(m_discard_generation);
 
-    // The last reply can arrive after the deadline but before the timer callback runs.
-    if (m_pending_history_saves || m_history_save_failed || MonotonicTime::now() >= m_history_save_deadline)
+    if (m_history_save_failed)
         return did_decline_discard(m_discard_generation);
     (void)commit_discard();
 }
@@ -1559,10 +1573,10 @@ void ViewImplementation::did_request_certificate_warning(Badge<WebContentPage>, 
     // Preserve the form for resubmission before replacing the error page's history entry.
     auto const& document_state = *traversable().session_history().current_entry().document_state;
     if (auto const* form_submission = document_state.resource.get_pointer<Web::HTML::POSTResource>()) {
-        auto const& initiator_origin = document_state.initiator_origin;
-        if (initiator_origin.has_value() && !initiator_origin->is_opaque() && initiator_origin->is_same_site(url.origin())) {
+        auto const& initiator = document_state.initiator;
+        if (initiator.has_value() && !initiator->origin.is_opaque() && initiator->origin.is_same_site(url.origin())) {
             warning.form_submission = *form_submission;
-            warning.form_initiator_origin = *initiator_origin;
+            warning.form_initiator_origin = initiator->origin;
         } else {
             warning.form_is_not_resent = true;
         }
@@ -3342,45 +3356,13 @@ void ViewImplementation::inspect_current_flexbox(Web::UniqueNodeID node_id, bool
     }));
 }
 
-static ErrorOr<JsonObject> indexed_database_inspection_result(IPC::ReplyOr<JsonValue> reply)
+void ViewImplementation::inspect_indexed_databases(Web::IndexedDB::InspectionRequest request, String const& host, JsonValue names, JsonValue options, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
 {
-    if (reply.is_error() || !reply.value().is_object() || reply.value().as_object().has_string("error"sv))
-        return Error::from_string_literal("IndexedDB operation failed");
-    return move(reply.value().as_object());
-}
-
-void ViewImplementation::inspect_indexed_database_storage(DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
-{
-    page().async_inspect_indexed_database_storage(m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
-        on_complete(indexed_database_inspection_result(move(reply)));
-    }));
-}
-
-void ViewImplementation::inspect_indexed_database_objects(String const& host, Optional<JsonArray> names, JsonObject options, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
-{
-    page().async_inspect_indexed_database_objects(host, names.has_value() ? JsonValue { names.release_value() } : JsonValue {}, move(options), m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
-        on_complete(indexed_database_inspection_result(move(reply)));
-    }));
-}
-
-void ViewImplementation::delete_indexed_database(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
-{
-    page().async_delete_indexed_database(host, name, m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
-        on_complete(indexed_database_inspection_result(move(reply)));
-    }));
-}
-
-void ViewImplementation::clear_indexed_database_object_store(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
-{
-    page().async_clear_indexed_database_object_store(host, name, m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
-        on_complete(indexed_database_inspection_result(move(reply)));
-    }));
-}
-
-void ViewImplementation::delete_indexed_database_record(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
-{
-    page().async_delete_indexed_database_record(host, name, m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
-        on_complete(indexed_database_inspection_result(move(reply)));
+    page().async_inspect_indexed_databases(request, host, move(names), move(options), m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
+        if (reply.is_error() || !reply.value().is_object())
+            on_complete(Error::from_string_literal("IndexedDB operation failed"));
+        else
+            on_complete(move(reply.value().as_object()));
     }));
 }
 
@@ -4459,8 +4441,10 @@ void ViewImplementation::withdraw_file_picker()
 
 void ViewImplementation::did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, IPC::Reply<Optional<u32>> reply)
 {
-    // Tests can choose an item in the page without a native menu.
-    if (!on_request_select_dropdown && Application::browser_options().headless_mode != HeadlessMode::Test)
+    // A headless view shows no menu, but the select is open all the same. Tests can choose an item in the page.
+    // NB: In a terminal, someone uses the page. Without a menu, they can only choose with the keys of a closed select.
+    auto headless_mode = Application::browser_options().headless_mode;
+    if (!on_request_select_dropdown && (!headless_mode.has_value() || headless_mode == HeadlessMode::Terminal))
         return;
     if (another_page_awaits(m_select_dropdown_page, requesting_page))
         return;
@@ -5437,9 +5421,21 @@ bool ViewImplementation::is_running_webdriver_window_command_in(WebContentPage c
     return false;
 }
 
+void ViewImplementation::initialize_page(WebContentPage& page)
+{
+    send_preferences_to_page(page);
+    send_force_dark_to_embedded_page(page);
+    if (Application::browser_options().webdriver_browser_endpoint.has_value())
+        Application::the().push_webdriver_session_config(page);
+    page.async_set_has_focus(traversable().has_system_focus());
+    page.async_set_viewport_is_fullscreen(m_is_fullscreen);
+    if (auto focused_navigable_id = traversable().focused_navigable_id(); focused_navigable_id.has_value())
+        page.async_set_focused_navigable(*focused_navigable_id);
+}
+
 void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
 {
-    page.async_set_zoom_level(m_zoom_level);
+    initialize_page(page);
     if (m_window_position.has_value())
         page.async_set_window_position(m_window_position->to_type<Web::DevicePixels>());
     if (m_window_size.has_value())
@@ -5449,9 +5445,6 @@ void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
         page.async_set_screen_shows_high_dynamic_range(true);
     if (m_frame_rate_capped)
         page.async_set_frame_rate_capped(true);
-    page.async_set_has_focus(traversable().has_system_focus());
-    if (auto focused_navigable_id = traversable().focused_navigable_id(); focused_navigable_id.has_value())
-        page.async_set_focused_navigable(*focused_navigable_id);
     page.async_set_document_cookie_version_buffer(m_document_cookie_version_buffer);
     // NB: Nothing ever renders a background page, in any process that hosts its documents.
     if (m_is_extension_background_page)
@@ -5461,11 +5454,8 @@ void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
     // The page's sound plays while it hosts the tab's documents, unless the tab is muted.
     page.client().set_audio_playback_mute_state(page.id(), m_mute_state);
     page.client().authorize_audio_playback(page.id());
-    if (Application::browser_options().webdriver_browser_endpoint.has_value())
-        Application::the().push_webdriver_session_config(page);
     Application::the().apply_view_options({}, page);
     send_force_dark(page);
-    send_preferences_to_page(page);
     if (auto screens = screen_rects(); screens.has_value())
         send_screen_rects_to_page(page, *screens);
 }
@@ -5844,6 +5834,7 @@ void ViewImplementation::run_webdriver_user_prompt_handling(Function<void(Web::W
 
 void ViewImplementation::did_open_user_prompt(Badge<WebContentPage>)
 {
+    end_extension_discard();
     complete_webdriver_navigation();
 }
 
@@ -6294,6 +6285,9 @@ void ViewImplementation::set_reports_session_history(bool reports_session_histor
 
 void ViewImplementation::notify_session_history_changed()
 {
+    if (m_on_extension_discard_complete && history_is_loading_a_document(traversable()))
+        end_extension_discard();
+
     if (!m_reports_session_history)
         return;
     auto history = session_history_snapshot();

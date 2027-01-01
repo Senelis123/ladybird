@@ -53,13 +53,16 @@ struct Fixture {
         return reads.last() == SystemCertificates::Changed::Yes;
     }
 
-    Vector<ByteString> installed() const
+    static Vector<ByteString> names_of(Vector<RequestServer::SystemCertificate> const& certificates)
     {
         Vector<ByteString> names;
-        for (auto const& certificate : certificates.installed())
+        for (auto const& certificate : certificates)
             names.append(ByteString { certificate.der.bytes() });
         return names;
     }
+
+    Vector<ByteString> roots() const { return names_of(certificates.roots()); }
+    Vector<ByteString> intermediates() const { return names_of(certificates.intermediates()); }
 
     Vector<ByteString> disallowed() const
     {
@@ -74,13 +77,15 @@ TEST_CASE(later_read_replaces_the_certificates)
 {
     Fixture fixture;
     EXPECT(fixture.read({ .root = store({ "old"sv }), .ca = store({ "ca"sv }), .disallowed = store({}) }));
-    EXPECT_EQ(fixture.installed(), (Vector<ByteString> { "old", "ca" }));
+    EXPECT_EQ(fixture.roots(), (Vector<ByteString> { "old" }));
+    EXPECT_EQ(fixture.intermediates(), (Vector<ByteString> { "ca" }));
     EXPECT(fixture.certificates.know_all_restrictions());
 
     EXPECT(!fixture.read({ .root = store({ "old"sv }), .ca = store({ "ca"sv }), .disallowed = store({}) }));
 
     EXPECT(fixture.read({ .root = store({ "new"sv }), .ca = store({}), .disallowed = store({ "old"sv }) }));
-    EXPECT_EQ(fixture.installed(), (Vector<ByteString> { "new" }));
+    EXPECT_EQ(fixture.roots(), (Vector<ByteString> { "new" }));
+    EXPECT(fixture.intermediates().is_empty());
     EXPECT_EQ(fixture.disallowed(), (Vector<ByteString> { "old" }));
 }
 
@@ -91,7 +96,8 @@ TEST_CASE(incomplete_read_only_adds_certificates)
     auto time_between_reads = fixture.certificates.time_until_next_read();
 
     EXPECT(fixture.read({ .root = part_of_store({}), .ca = store({ "new"sv }), .disallowed = part_of_store({ "worse"sv }) }));
-    EXPECT_EQ(fixture.installed(), (Vector<ByteString> { "root", "new" }));
+    EXPECT_EQ(fixture.roots(), (Vector<ByteString> { "root" }));
+    EXPECT_EQ(fixture.intermediates(), (Vector<ByteString> { "new" }));
     EXPECT_EQ(fixture.disallowed(), (Vector<ByteString> { "bad", "worse" }));
     EXPECT(fixture.certificates.know_all_restrictions());
     EXPECT(fixture.certificates.time_until_next_read() < time_between_reads);
@@ -101,12 +107,10 @@ TEST_CASE(nothing_is_trusted_without_the_roots)
 {
     Fixture fixture;
     fixture.read({ .root = part_of_store({}), .ca = store({ "ca"sv }), .disallowed = store({}) });
-    EXPECT(fixture.installed().is_empty());
     EXPECT(!fixture.certificates.know_all_restrictions());
 
     // An empty store isn't the same as one that couldn't be read.
     EXPECT(fixture.read({ .root = store({}), .ca = store({ "ca"sv }), .disallowed = store({}) }));
-    EXPECT_EQ(fixture.installed(), (Vector<ByteString> { "ca" }));
     EXPECT(fixture.certificates.know_all_restrictions());
 }
 
@@ -114,7 +118,7 @@ TEST_CASE(disallowed_certificates_are_known_whatever_else_could_not_be_read)
 {
     Fixture fixture;
     fixture.read({ .root = part_of_store({ "root"sv }), .ca = store({}), .disallowed = store({ "bad"sv }) });
-    EXPECT_EQ(fixture.installed(), (Vector<ByteString> { "root" }));
+    EXPECT_EQ(fixture.roots(), (Vector<ByteString> { "root" }));
     EXPECT_EQ(fixture.disallowed(), (Vector<ByteString> { "bad" }));
     EXPECT(!fixture.certificates.know_all_restrictions());
 
@@ -155,18 +159,18 @@ TEST_CASE(slow_read_is_answered_with_what_is_known)
     certificates.read();
     loop.spin_until([&] { return answers.size() >= 1; });
     EXPECT_EQ(answers[0], SystemCertificates::Changed::No);
-    EXPECT(certificates.lack_roots());
+    EXPECT(!certificates.know_all_restrictions());
 
     // The same read still isn't done, so there's nothing to wait for.
     certificates.read();
     loop.spin_until([&] { return answers.size() >= 2; });
     EXPECT_EQ(answers[1], SystemCertificates::Changed::No);
-    EXPECT(certificates.lack_roots());
+    EXPECT(!certificates.know_all_restrictions());
 
     state->can_finish = true;
     loop.spin_until([&] { return answers.contains_slow(SystemCertificates::Changed::Yes); });
-    EXPECT_EQ(certificates.installed().size(), 1u);
-    EXPECT(!certificates.lack_roots());
+    EXPECT_EQ(certificates.roots().size(), 1u);
+    EXPECT(certificates.know_all_restrictions());
 }
 
 #ifdef AK_OS_WINDOWS

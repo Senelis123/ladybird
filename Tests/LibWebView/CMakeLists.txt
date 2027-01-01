@@ -203,6 +203,7 @@ if (NOT WIN32)
         TestCrashOverlay.cpp
         TestCrashReportSubmission.cpp
         TestExtensionCommands.cpp
+        TestExtensionDiscard.cpp
         TestExtensionIdentity.cpp
         TestExtensionMessagesAtStart.cpp
         TestExtensionToolbarIcons.cpp
@@ -235,6 +236,8 @@ if (NOT WIN32)
         TestPictureInPictureUserActivation.cpp
         TestPictureInPictureWindowControls.cpp
         TestPictureInPictureWindowLifetime.cpp
+        TestPlacementPolicy.cpp
+        TestProcessPlacement.cpp
         TestRendererAllocatedIds.cpp
         TestRendererAttentionClaims.cpp
         TestRendererClipboardFormats.cpp

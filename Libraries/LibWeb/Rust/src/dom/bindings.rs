@@ -15,7 +15,10 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 use ak::Utf16FlyString;
+use ak::time::Duration;
 use libgc_api::ForeignCellRoot;
+use libgfx_rust::IntSize;
+use libgfx_rust::image_frame::ImageFrameHandle;
 use liburl_rust::Url;
 use liburl_rust::origin::Origin;
 use libwebcommon_rust::html::cross_process_id::CrossProcessId;
@@ -223,7 +226,12 @@ use super::tree::for_each_shadow_including_inclusive_descendant;
 use super::tree::shadow_including_inclusive_descendants;
 pub use super::xml_serialization::XmlSerializationException;
 use super::xml_serialization::serialize_to_string as xml_serialization_serialize_to_string;
+use crate::compositor::connection::CompositorConnection;
+use crate::css::computed_value_types::ComputedSize;
+use crate::css::css_pixels::CssPixels;
 use crate::css::state_invalidation::invalidate_after_validity_change;
+use crate::dom::document::is_active;
+use crate::dom::editability;
 use crate::dom::node_core::DocumentLifecycleFlag;
 pub use crate::dom::trace::InterfaceObjectRef;
 use crate::html::accessibility_testing;
@@ -280,7 +288,7 @@ pub use crate::html::form_submission::FormDataError;
 use crate::html::fragment_fast_path;
 use crate::html::fragment_scrolling;
 use crate::html::gauges;
-pub use crate::html::html_canvas_element::{CanvasContextMode, CanvasPresentation};
+pub use crate::html::html_canvas_element::{CanvasContextMode, CanvasPresentation, ShownCanvas};
 use crate::html::html_element;
 pub use crate::html::html_element::HTMLElementBooleanMember;
 pub use crate::html::html_element::HTMLElementStringMember;
@@ -321,7 +329,7 @@ use crate::html::navigable::{
     self as html_navigable, ActivateTab, LocalNavigableRef, NavigableRef, NavigateParams, OngoingNavigation,
     SecurityError, WindowType,
 };
-use crate::html::navigable_container::node_navigable;
+use crate::html::navigable_container::{content_navigable, node_navigable};
 use crate::html::option;
 pub use crate::html::option::OptionMember;
 use crate::html::options_collection;
@@ -352,6 +360,8 @@ use crate::html::the_end;
 use crate::html::title;
 use crate::html::web_view_hints::WebViewHints;
 use crate::html::xml_parser;
+use crate::painting::rasterize::{RasterImage, rasterize_image};
+use crate::painting::vector_image_cache::{FfiVectorImageKey, VectorImageKey};
 use crate::stage::MainThread;
 pub use crate::stage::OnMainThread;
 use crate::svg::reflected_objects;
@@ -359,7 +369,7 @@ pub use crate::svg::reflected_objects::KeptObject;
 pub use crate::svg::reflected_objects::SynchronizeSteps as SvgSynchronizeSteps;
 pub use crate::svg::use_element::{ResourceDocumentHooks, resource_document_done};
 use libcompositing_rust::video_frame_hold::VideoFrameHold;
-use libweb_html_tokenizer::parser::RustFfiHtmlQuirksMode;
+use libweb_html_tokenizer::parser::QuirksMode;
 
 /// https://dom.spec.whatwg.org/#event-target
 #[inline(always)]
@@ -695,6 +705,13 @@ impl OnMainThreadByContract {
             not_send_or_sync: core::marker::PhantomData,
         }
     }
+
+    /// The proof that `main_thread` gives.
+    pub(crate) fn of(_main_thread: &MainThread<'_>) -> Self {
+        Self {
+            not_send_or_sync: core::marker::PhantomData,
+        }
+    }
 }
 
 // SAFETY: Only made on the main thread, see new(), and neither Send nor Sync.
@@ -801,7 +818,7 @@ pub fn is_connected(cx: impl OnMainThread, this: &NodeCell) -> bool {
 /// Whether the node document of the node is the active document of its navigable.
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#active-document
 pub fn is_in_an_active_document(cx: impl OnMainThread, this: &NodeCell) -> bool {
-    crate::animations::ffi::document_is_active(NonNull::from(node(cx, this).document().cell()).cast())
+    is_active(node(cx, this).document())
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-ownerdocument
@@ -2256,14 +2273,26 @@ pub fn document_abort_pending_navigation_parser_for_open(cx: impl OnMainThread, 
 
 /// Lets `this`, a document that says nothing about color schemes, be light or dark.
 pub fn document_support_light_and_dark_color_schemes(cx: impl OnMainThread, this: &NodeCell) {
-    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    let (_, document) = main_thread_and_node(cx, this);
     let schemes = vec![ak::fly_string!("light"), ak::fly_string!("dark")];
-    crate::css::style::document_style::set_supported_color_schemes(&mut main_thread, document, Some(schemes), false);
+    crate::css::style::document_style::set_supported_color_schemes(document, Some(schemes), false);
 }
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
 pub fn document_set_ready_for_post_load_tasks(cx: impl OnMainThread, this: &NodeCell, ready: bool) {
     crate::dom::document::set_ready_for_post_load_tasks(node(cx, this), ready);
+}
+
+/// Runs `steps` with the active document of each navigable container in the document that this process hosts.
+pub fn for_each_content_document(cx: impl OnMainThread, this: &NodeCell, mut steps: impl FnMut(&NodeCell)) {
+    for container in node(cx, this).descendants() {
+        if let Some(document) = content_navigable(container)
+            .and_then(NavigableRef::as_local)
+            .and_then(LocalNavigableRef::active_document)
+        {
+            steps(document.cell());
+        }
+    }
 }
 
 /// Runs `steps` when the document becomes active, inactive, visible or hidden, for as long as the returned value lives.
@@ -2275,6 +2304,11 @@ pub fn follow_document(
 ) -> DocumentFollower {
     let (mut main_thread, document) = main_thread_and_node(cx, this);
     DocumentFollower::new(&mut main_thread, document, steps)
+}
+
+/// Whether the Window of the document goes on to be that of another document once this one is unloaded.
+pub fn document_window_is_taken_over_after_unload(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this).document_core().window_is_taken_over_after_unload()
 }
 
 pub fn set_document_is_not_page_showing(cx: impl OnMainThread, this: &NodeCell) {
@@ -2705,6 +2739,10 @@ pub fn set_document_was_created_via_cross_origin_redirects(cx: impl OnMainThread
         .set_was_created_via_cross_origin_redirects(value);
 }
 
+pub fn document_http_status(cx: impl OnMainThread, this: &NodeCell) -> u16 {
+    node(cx, this).document_core().http_status.get()
+}
+
 /// https://html.spec.whatwg.org/multipage/dom.html#the-document's-referrer
 pub fn document_referrer(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
     node(cx, this).document_core().referrer().to_utf16_string()
@@ -2752,6 +2790,12 @@ pub fn set_document_http_content_language(cx: impl OnMainThread, this: &NodeCell
 pub fn document_design_mode_enabled(cx: impl OnMainThread, this: &NodeCell) -> bool {
     let (main_thread, document) = main_thread_and_node(cx, this);
     document.read(&main_thread).core().is_in_editable_subtree()
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#designMode
+pub fn document_set_design_mode(cx: impl OnMainThread, this: &NodeCell, value: &ak::Utf16String) {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    editability::set_design_mode(&mut main_thread, document, value.as_units().into());
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
@@ -2954,6 +2998,18 @@ pub fn child_collection(cx: impl OnMainThread, this: &NodeCell, which: ChildColl
 pub fn elements_by_tag_name(cx: impl OnMainThread, this: &NodeCell, qualified_name: Utf16FlyString) -> NonNull<c_void> {
     let (mut main_thread, root) = main_thread_and_node(cx, this);
     collection::elements_by_tag_name(&mut main_thread, root, qualified_name).cast()
+}
+
+/// The collection of the named elements that a named property of a document or of its window is, for the filter that
+/// `NamedElement::Collection` has.
+pub fn named_elements_collection(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    filter: CollectionFilter,
+    name: &Utf16FlyString,
+) -> NonNull<c_void> {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    collection::named_elements(&mut main_thread, document, filter, name).cast()
 }
 
 /// What the collection getElementsByClassName() returns with `this` as root is made with.
@@ -3282,7 +3338,7 @@ pub fn turn_marquee_on_or_off(cx: impl OnMainThread, this: &NodeCell, start: boo
     if start {
         marquee::start(&mut main_thread, marquee);
     } else {
-        marquee::stop(&mut main_thread, marquee);
+        marquee::stop(marquee);
     }
 }
 
@@ -3460,18 +3516,60 @@ pub fn svg_element_view_box_size(cx: impl OnMainThread, svg: &NodeCell) -> Optio
         .map(|view_box| (view_box.width, view_box.height))
 }
 
+/// Whether the state of the image request of `image`, an SVG image element, is broken.
+pub fn svg_image_is_broken(cx: impl OnMainThread, image: &NodeCell) -> bool {
+    crate::svg::svg_image_element::is_broken(node(cx, image))
+}
+
+/// The width and height that the last computed style of `root`, the root element of an SVG image, gives the image as
+/// absolute lengths.
+/// https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS
+pub fn svg_image_specified_size(cx: impl OnMainThread, root: &NodeCell) -> (Option<CssPixels>, Option<CssPixels>) {
+    let (main_thread, root) = main_thread_and_node(cx, root);
+    let style = crate::dom::element::as_element(&main_thread, root)
+        .installed_style()
+        .expect("the root element of an SVG image has a style");
+    let sizing = style.computed_values().sizing();
+    let absolute_length = |size: &ComputedSize| size.absolute_length_px().map(CssPixels::nearest_value_for);
+    (absolute_length(&sizing.width), absolute_length(&sizing.height))
+}
+
+/// The host of the document of `root`, the root element of an SVG image, if it keeps a rendering of the image for `key`.
+// NB: The lookup only reads the layout host and its render state, so the image document does not become the active one
+//     for it.
+pub fn svg_image_kept_rendering(
+    cx: impl OnMainThread,
+    root: &NodeCell,
+    key: &FfiVectorImageKey,
+) -> Option<NonNull<c_void>> {
+    node(cx, root)
+        .document_core()
+        .style_engine_host()
+        .filter(|host| host.vector_image(&VectorImageKey::of(key)).is_some())
+        .map(|host| NonNull::from(host).cast())
+}
+
+/// Rasterizes the rendering of the SVG image with the root element `root` that its document keeps for `key` into a frame
+/// of the size.
+pub fn rasterize_svg_image(
+    cx: impl OnMainThread,
+    connection: &CompositorConnection,
+    root: &NodeCell,
+    key: &FfiVectorImageKey,
+    size: IntSize,
+) -> Option<ImageFrameHandle> {
+    let records = node(cx, root)
+        .document_core()
+        .style_engine_host()?
+        .vector_image(&VectorImageKey::of(key))?;
+    rasterize_image(connection, RasterImage::Vector { records, size }, size)
+}
+
 /// Has the document of `root`, the root element of an SVG image, forget its renderings: what it shows changed.
 pub fn svg_image_forget_renderings(cx: impl OnMainThread, root: &NodeCell) {
     if let Some(host) = node(cx, root).document_core().style_engine_host() {
         host.forget_shown_vector_image();
     }
-}
-
-/// Whether the svg element `svg` has a view box that its active SVG view, or else its ‘viewBox’, gives.
-#[inline(always)]
-pub fn svg_element_has_active_view_box(cx: impl OnMainThread, svg: &NodeCell) -> bool {
-    let (main_thread, svg) = main_thread_and_node(cx, svg);
-    crate::svg::svg_svg_element::active_view_box(&main_thread, svg).is_some()
 }
 
 /// https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-text
@@ -3650,10 +3748,10 @@ pub fn is_in_quirks_mode(cx: impl OnMainThread, document: &NodeCell) -> bool {
     node(cx, document).document_core().in_quirks_mode()
 }
 
-/// Sets the mode of the document to "no-quirks".
-pub fn set_document_to_no_quirks_mode(cx: impl OnMainThread, document: &NodeCell) {
+/// See [`parser::set_document_mode`].
+pub fn set_document_mode(cx: impl OnMainThread, document: &NodeCell, mode: QuirksMode) {
     let (mut main_thread, document) = main_thread_and_node(cx, document);
-    parser::set_document_mode(&mut main_thread, document, RustFfiHtmlQuirksMode::No);
+    parser::set_document_mode(&mut main_thread, document, mode);
 }
 
 /// Sets the parser cannot change the mode flag of the document.
@@ -4230,6 +4328,16 @@ pub fn element_directionality_is_rtl(cx: impl OnMainThread, this: &NodeCell) -> 
     crate::html::directionality::directionality(&mut main_thread, element) == crate::dom::hooks::DIRECTIONALITY_RTL
 }
 
+/// The language that the text of `this`, an element, is shaped in.
+/// https://html.spec.whatwg.org/multipage/dom.html#language
+pub fn element_shaping_language(cx: impl OnMainThread, this: &NodeCell) -> libgfx_rust::text_layout::ShapingLanguage {
+    use libgfx_rust::text_layout::ShapingLanguage;
+    let (main_thread, element) = main_thread_and_node(cx, this);
+    crate::dom::language::language(&main_thread, element).map_or_else(ShapingLanguage::default, |language| {
+        ShapingLanguage::from_tag(&language.to_utf16_string().to_utf16())
+    })
+}
+
 /// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-width
 pub fn canvas_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
     let (main_thread, canvas) = main_thread_and_node(cx, this);
@@ -4251,6 +4359,34 @@ pub fn canvas_context(cx: impl OnMainThread, this: &NodeCell) -> (CanvasContextM
 pub fn canvas_presentation(cx: impl OnMainThread, this: &NodeCell) -> &CanvasPresentation {
     let (mut main_thread, canvas) = main_thread_and_node(cx, this);
     crate::html::html_canvas_element::presentation(&mut main_thread, canvas)
+}
+
+/// Has the box of the canvas element, if it has one, paint what the element shows now.
+pub fn push_canvas_paint_facts(cx: impl OnMainThread, this: &NodeCell) {
+    let (main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::html_canvas_element::push_paint_facts(&main_thread, canvas);
+}
+
+/// Has the page and the captures of the canvas element show the content of its bitmap, which changed.
+pub fn canvas_content_changed(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::html_canvas_element::content_changed(&mut main_thread, canvas);
+}
+
+/// Notes that the canvas element has backing storage in the Compositor behind the connection, if its page has one.
+pub fn canvas_did_create_backing_storage(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    connection: Option<&CompositorConnection>,
+) {
+    let (mut main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::html_canvas_element::did_create_backing_storage(&mut main_thread, canvas, connection);
+}
+
+/// Has the placeholder canvas element take the size of a frame that its OffscreenCanvas committed.
+pub fn placeholder_canvas_frame_committed(cx: impl OnMainThread, this: &NodeCell, size: IntSize) {
+    let (mut main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::html_canvas_element::placeholder_frame_committed(&mut main_thread, canvas, size);
 }
 
 /// Sets the canvas context mode of the canvas element, whose mode is none, and binds the context of that mode to it.
@@ -5150,7 +5286,6 @@ pub fn document_is_cookie_averse(cx: impl OnMainThread, document: &NodeCell) -> 
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
-/// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
 pub fn document_browsing_context(cx: impl OnMainThread, document: &NodeCell) -> Option<BrowsingContextRef> {
     node(cx, document).document_core().browsing_context()
 }
@@ -5163,6 +5298,14 @@ pub fn document_has_browsing_context(cx: impl OnMainThread, document: &NodeCell)
 pub fn document_has_focus(cx: impl OnMainThread, document: &NodeCell) -> bool {
     let (mut main_thread, document) = main_thread_and_node(cx, document);
     crate::html::focus::has_focus(&mut main_thread, document)
+}
+
+/// Whether `element` is focused and is a descendant of `canvas`, a canvas element.
+/// https://html.spec.whatwg.org/multipage/canvas.html#draw-focus-if-needed
+pub fn is_focused_descendant_of_canvas(cx: impl OnMainThread, canvas: &NodeCell, element: &NodeCell) -> bool {
+    let (canvas, element) = (node(cx, canvas), node(cx, element));
+    html_focus::focused_area(element.document()) == Some(element)
+        && element.ancestors().any(|ancestor| ancestor == canvas)
 }
 
 /// https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
@@ -6278,6 +6421,11 @@ fn media_core_of(cx: impl OnMainThread, this: &NodeCell) -> &crate::html::media:
     unsafe { &*core }
 }
 
+/// https://html.spec.whatwg.org/multipage/media.html#media-element-event-task-source
+pub fn media_element_event_task_source(cx: impl OnMainThread, this: &NodeCell) -> &UniqueTaskSource {
+    &media_core_of(cx, this).event_task_source
+}
+
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-currentsrc
 #[inline(always)]
 pub fn media_current_src(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
@@ -6452,6 +6600,15 @@ pub fn video_playback_quality_values(cx: impl OnMainThread, video: &NodeCell) ->
 pub fn capture_video_frame(cx: impl OnMainThread, video: &NodeCell) -> Option<Rc<VideoFrameHold>> {
     let (mut main_thread, video) = main_thread_and_node(cx, video);
     media_presentation::capture_current_frame(&mut main_thread, video)
+}
+
+/// The frame that `video` shows, and the frame's time in the media, if it shows one.
+pub fn capture_video_frame_and_media_time(
+    cx: impl OnMainThread,
+    video: &NodeCell,
+) -> Option<(Rc<VideoFrameHold>, Duration)> {
+    let (mut main_thread, video) = main_thread_and_node(cx, video);
+    media_presentation::capture_current_frame_and_media_time(&mut main_thread, video)
 }
 
 /// Has the element show the video track of its playback manager with `track_identifier`.
@@ -6777,7 +6934,11 @@ pub fn media_remote_fetch_data(cx: impl OnMainThread, this: &NodeCell) -> Option
 }
 
 /// Whether `fetch_generation` names the latest fetch of the media resource of `this`, a media element.
-pub fn media_is_current_fetch_generation(cx: impl OnMainThread, this: &NodeCell, fetch_generation: u32) -> bool {
+pub fn media_is_current_fetch_generation(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    fetch_generation: ak::Generation,
+) -> bool {
     crate::html::media_data::is_current_fetch_generation(&node(cx, this), fetch_generation)
 }
 

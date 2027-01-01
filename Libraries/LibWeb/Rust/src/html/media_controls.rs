@@ -24,7 +24,7 @@ use crate::css::property_metadata::property_id;
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
 use crate::dom::cssom_view::bounding_client_rect_of;
 use crate::dom::dispatch::{ListenerSteps, hooks as event_hooks, listen_for_events};
-use crate::dom::element::set_class;
+use crate::dom::element::{set_class, set_inline_style_property};
 use crate::dom::element_factory::{CreatedElementName, create_html_element};
 use crate::dom::entry_node::EntryNode;
 use crate::dom::event::EventRef;
@@ -38,7 +38,7 @@ use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::remove::{remove, remove_all_children};
 use crate::dom::shadow_root::{create_user_agent_shadow_root, remove_shadow_root};
 use crate::dom::trace::fields_without_cells;
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::{NodeTimer, Repeats, WeakNode};
 use crate::html::focus::focused_area;
 use crate::html::html_video_element::{self, VideoRepresentation, visual_clones, visual_source};
 use crate::html::input_shadow_tree::replace_all_text;
@@ -48,7 +48,6 @@ use crate::html::media::{
     has_content_attribute, media_core, seekable_range, set_muted, set_volume,
 };
 use crate::html::media_data::ops;
-use crate::html::media_presentation::{ElementTimer, Repeats};
 use crate::html::media_statistics;
 use crate::html::window_hooks::request_animation_frame;
 use crate::page;
@@ -106,9 +105,9 @@ pub(super) struct MediaControls {
     scrubbing_timeline: Cell<Scrubbing>,
     pending_scrub_seek_time: Cell<Option<f64>>,
     #[gc(untraced)]
-    scrub_seek_preemption_timer: OnceCell<ElementTimer>,
+    scrub_seek_preemption_timer: OnceCell<NodeTimer>,
     #[gc(untraced)]
-    hover_timer: OnceCell<ElementTimer>,
+    hover_timer: OnceCell<NodeTimer>,
     /// The slider that a pointer drags, wherever it moves, until it is released.
     dragged_slider: Cell<Option<Slider>>,
     hovering_controls: Cell<bool>,
@@ -379,7 +378,7 @@ fn progress_along_element(main_thread: &mut MainThread<'_>, element: NodeRef, vi
 
 fn set_length_percentage(main_thread: &mut MainThread<'_>, element: NodeRef, property: u16, fraction: f64) {
     let value = Utf16String::from_utf8(&format!("{}%", format_f64(fraction * 100.0)));
-    hooks::set_inline_style_property(main_thread, element, property, Some(&value));
+    set_inline_style_property(main_thread, element, property, Some(&value));
 }
 
 /// A new div element with the class `class`, as the last child of `parent`.
@@ -654,7 +653,7 @@ impl Controls {
         self.state
             .scrub_seek_preemption_timer
             .get_or_init(|| {
-                ElementTimer::new(self.host, PREEMPTION_TIMEOUT_MS, Repeats::No, |main_thread, host| {
+                NodeTimer::new(self.host, PREEMPTION_TIMEOUT_MS, Repeats::No, |main_thread, host| {
                     if let Some(controls) = controls_of(host) {
                         controls.submit_pending_scrub_seek(main_thread);
                     }
@@ -729,7 +728,7 @@ impl Controls {
             let element = previous.next_sibling().unwrap_or_else(|| {
                 let element = append_div(main_thread, track, "timeline-buffered");
                 let block = Utf16String::from_ascii(b"block");
-                hooks::set_inline_style_property(main_thread, element, property_id::DISPLAY, Some(&block));
+                set_inline_style_property(main_thread, element, property_id::DISPLAY, Some(&block));
                 element
             });
             if shown_ranges.get(index) != Some(&(left, width)) {
@@ -876,7 +875,7 @@ impl Controls {
                 b"none"
             };
             let display = Utf16String::from_ascii(display);
-            hooks::set_inline_style_property(main_thread, placeholder, property_id::DISPLAY, Some(&display));
+            set_inline_style_property(main_thread, placeholder, property_id::DISPLAY, Some(&display));
         }
     }
 
@@ -894,7 +893,7 @@ impl Controls {
         self.state
             .hover_timer
             .get_or_init(|| {
-                ElementTimer::new(self.host, HOVER_TIMEOUT_MS, Repeats::No, |main_thread, host| {
+                NodeTimer::new(self.host, HOVER_TIMEOUT_MS, Repeats::No, |main_thread, host| {
                     if let Some(controls) = controls_of(host) {
                         controls.hide(main_thread);
                     }

@@ -60,7 +60,7 @@ fn has_attribute(main_thread: &MainThread<'_>, element: NodeRef, name: usize) ->
     crate::html::presentational_hints::has_attribute(element, name)
 }
 
-fn is_document_element(element: NodeRef) -> bool {
+pub(crate) fn is_document_element(element: NodeRef) -> bool {
     element
         .parent()
         .is_some_and(|parent| parent.node_type() == NodeType::DOCUMENT_NODE)
@@ -354,13 +354,6 @@ pub(crate) fn record_element_facts(main_thread: &mut MainThread<'_>, element: No
             memo.note_backing_element(node);
         }
     }
-}
-
-/// Publishes the facts of `element` that `which` names, as ELEMENT_FACTS_* bits, once it has taken its identity.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_facts(element: EntryNode<'_>, which: u8) {
-    let (mut main_thread, element) = element.enter();
-    record_element_facts(&mut main_thread, element, which);
 }
 
 /// Whether `element` asks layout for an image box.

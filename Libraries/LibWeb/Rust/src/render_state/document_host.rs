@@ -62,8 +62,7 @@ pub struct DocumentHost {
     /// How deep the document's style tree may be once the frame in flight applied what it flies with, where the host
     /// takes the frame back to run it itself.
     away_tree_depth: Cell<u32>,
-    /// Whether the host waits for the frame: it flies, or a layout round that flew with it is not paid yet. The host's
-    /// scopes of a read and its document's layout read it where it is (see [`document_host_read_scope_view`]).
+    /// Whether the host waits for the frame: it flies, or a layout round that flew with it is not paid yet.
     waits_for_frame: Cell<bool>,
     host_tables: HostTables,
     recording: RefCell<RecordingSlot>,
@@ -232,7 +231,7 @@ enum SkipsUnbegunRound {
 }
 
 impl DocumentHost {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let shared = SharedWithHost::new();
         let document = DocumentId::mint();
         Self {
@@ -598,9 +597,9 @@ impl DocumentHost {
             .follow_job(deferred_inputs, !self.changes.is_empty());
         // SAFETY: The host has its job or frame back, on its document's thread, or on the render owner in a host
         // callback of a job the host waits for, as every host callback runs.
-        let main_thread = unsafe { crate::stage::from_ffi_entry(&OWED_WORK_PAYMENT, self) };
+        let mut main_thread = unsafe { crate::stage::from_ffi_entry(&OWED_WORK_PAYMENT, self) };
         for work in work {
-            work.pay(&main_thread);
+            work.pay(&mut main_thread);
         }
     }
 
@@ -658,9 +657,9 @@ impl DocumentHost {
         self.adopts_lane_transitions.set(false);
     }
 
-    /// Notes that script changed an animation of the document: the animations of the plans sealed before no longer
-    /// stand.
-    pub(super) fn note_animation_change(&self) {
+    /// Notes that script changed an animation of the document, or that its viewport changed: the animations of the
+    /// plans sealed before no longer stand.
+    pub(crate) fn note_animation_change(&self) {
         if !self.adopts_lane_transitions.get() {
             self.ticks.note_animation_change();
         }
@@ -933,17 +932,6 @@ impl DocumentHost {
     /// began.
     pub(crate) fn layout_waits_for_no_frame(&self) -> Option<NoFrameInFlight> {
         (!self.waits_for_frame.get()).then_some(NoFrameInFlight(()))
-    }
-
-    /// The layout node C++ made for the row `id`, which the host reads without asking where it knows the row live: a
-    /// row frees only in a job or a frame, whose freed rows the host destroys the layout nodes of once it has them back,
-    /// and C++ makes a layout node only for a row the arena stamped. A queued identity write may free the row when
-    /// the next read applies it, so it must be applied before handing out the layout node.
-    pub(crate) fn held_shell(&self, id: crate::layout::node_data::NodeSlotId) -> Option<*mut std::ffi::c_void> {
-        if self.in_job.get() || self.waits_for_frame.get() || self.changes.moves().rows == RowWrite::Identities {
-            return None;
-        }
-        self.host_tables.shells.borrow().get(&id).map(|shell| shell.as_ptr())
     }
 
     /// The facts of the render state as the host's last job or frame left it, where no job runs and no write the host
@@ -1378,8 +1366,7 @@ impl DocumentHost {
         self.shared.element_random_base_values_exist.load(Ordering::Relaxed)
     }
 
-    /// Whether a job of the host made the document's render state, for a unit test.
-    #[cfg(test)]
+    /// Whether a job of the host made the document's render state.
     pub(crate) fn has_made_state(&self) -> bool {
         let seed = self.seed.take();
         let made = seed.is_none();
@@ -1933,14 +1920,6 @@ impl DocumentHost {
     }
 }
 
-/// Creates the host of a new document.
-/// The render owner makes the state with the host's first job, which waits for nothing more than the job does, and
-/// which a document nothing renders may never send.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_create() -> *mut DocumentHost {
-    Box::into_raw(Box::new(DocumentHost::new()))
-}
-
 /// What a job the host waits for carries to the render owner and back.
 struct Waited<T>(T);
 
@@ -1988,22 +1967,17 @@ impl Drop for TestHost {
     }
 }
 
-/// What a scope of a read of a document's render state reads of the document's host: whether the host waits for the
-/// frame, which it keeps up to date, and the read the scope lends.
-#[repr(C)]
-pub struct FfiReadScopeView {
-    pub waits_for_frame: *const bool,
-    pub read: *const BegunRead,
+/// The read that a scope of a read of the render state of `host`'s document lends, which lives as long as `host`.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_begun_read(host: &DocumentHost) -> &BegunRead {
+    &host.begun_read
 }
 
-/// What a scope of a read of the render state of `host`'s document reads of `host`, which stays where it is for as long
-/// as `host` lives.
+/// Whether the host waits for the document's frame: it flies beside the host, or a layout round it flew with or the
+/// ticks of a clock lease ran is not paid yet.
 #[unsafe(no_mangle)]
-pub extern "C" fn document_host_read_scope_view(host: &DocumentHost) -> FfiReadScopeView {
-    FfiReadScopeView {
-        waits_for_frame: host.waits_for_frame.as_ptr(),
-        read: std::ptr::from_ref(&host.begun_read),
-    }
+pub extern "C" fn document_host_waits_for_frame(host: &DocumentHost) -> bool {
+    host.waits_for_frame.get()
 }
 
 /// Whether the frame of `host`'s document flies, where the host has not taken it in yet, whether or not it landed.
@@ -2074,23 +2048,10 @@ pub extern "C" fn document_host_holds_publication_of_style_drain(host: &Document
     host.holds_publication_of_style_drain()
 }
 
-/// Destroys `host`, and has the render owner drop the render state of its document, where a job made one, without
-/// waiting for it.
-///
-/// # Safety
-///
-/// `host` must come from [`document_host_create`], be destroyed once, and no entry may reach the arena of its render
-/// state any more.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_destroy(host: *mut DocumentHost) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Box::from_raw(host) }.destroy();
-}
-
 impl DocumentHost {
     /// Destroys the host, and has the render owner drop the render state of its document, where a job made one,
     /// without waiting for it. No entry may reach the arena of its render state any more.
-    fn destroy(self: Box<Self>) {
+    pub(crate) fn destroy(self: Box<Self>) {
         // The document's teardown is the host's own read: a frame in flight lands first, and what it brought back for
         // the host goes unpaid, as the host made nothing of it yet.
         self.take_frame_in(ForcedRead::of_teardown());
@@ -2098,17 +2059,7 @@ impl DocumentHost {
         if self.streamed.get() {
             self.ask(ForcedRead::of_teardown(), |_| ());
         }
-        let DocumentHost {
-            document,
-            seed,
-            host_tables,
-            ..
-        } = *self;
-        assert_eq!(
-            host_tables.shells.borrow().len(),
-            0,
-            "document host destroyed with layout nodes"
-        );
+        let DocumentHost { document, seed, .. } = *self;
         // A state no job made has nothing to drop, and the writes still queued for it go with the host.
         if seed.into_inner().is_none() {
             post_to_render_side(move || owner::retire(document));
@@ -2137,7 +2088,7 @@ mod tests {
 
     fn record_input(host: &DocumentHost, node: StyleNodeID) {
         host.queue_change(ArenaChange::Style(StyleChange::RecordDerivedElementStyleInput {
-            node: Some(node),
+            node,
             reaction: STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED,
             inherited_style_groups: INHERITED_STYLE_GROUPS,
         }));

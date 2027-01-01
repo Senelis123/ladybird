@@ -52,10 +52,10 @@ use libweb_html_tokenizer::parser::DeclarativeShadowRootInit;
 use libweb_html_tokenizer::parser::ElementForToken;
 use libweb_html_tokenizer::parser::FragmentToParse;
 use libweb_html_tokenizer::parser::HostParser;
+use libweb_html_tokenizer::parser::QuirksMode;
 use libweb_html_tokenizer::parser::RunResult;
 use libweb_html_tokenizer::parser::RustFfiHtmlAttributeNamespace;
 use libweb_html_tokenizer::parser::RustFfiHtmlNamespace;
-use libweb_html_tokenizer::parser::RustFfiHtmlQuirksMode;
 use libweb_html_tokenizer::parser::RustFfiHtmlShadowRootMode;
 use libweb_html_tokenizer::parser::RustFfiHtmlSlotAssignmentMode;
 use libweb_html_tokenizer::parser::SanitizerAction as TreeSanitizerAction;
@@ -69,16 +69,16 @@ use libweb_html_tokenizer::tokenizer::HtmlTokenizer;
 use libweb_html_tokenizer::tokenizer::State;
 use smallvec::SmallVec;
 
+use crate::css::style::environment_changes::document_mode_changed;
 use crate::dom::adopt::adopt;
 use crate::dom::attributes::ParserAttribute;
 use crate::dom::attributes::append_an_attribute_with_interned_name;
-use crate::dom::attributes::append_initial_attributes;
 use crate::dom::attributes::can_batch_parser_attributes;
 use crate::dom::attributes::release_qualified_name;
 use crate::dom::attributes::reserve_attributes;
 use crate::dom::attributes::synchronize_attribute;
+use crate::dom::attributes::{append_initial_attributes, drop_shared_element_data, shared_element_data};
 use crate::dom::character_data::replace_data;
-use crate::dom::clone::copy_document_mode;
 use crate::dom::element_core::ELEMENT_STATE_OPEN_IN_PARSER;
 use crate::dom::element_factory::ElementRegistry;
 use crate::dom::element_factory::create_an_element;
@@ -109,6 +109,7 @@ use crate::dom::strings::FlyStringField;
 use crate::dom::strings::units_contain_ascii;
 use crate::dom::strings::units_equal_ascii;
 use crate::dom::trace::WrappableMember;
+use crate::dom::tree_version::bump_dom_tree_version;
 use crate::encoding_detection::extract_character_encoding_from_meta_element;
 use crate::encoding_detection::standardized_encoding;
 #[cfg(not(test))]
@@ -184,7 +185,6 @@ unsafe extern "C" {
     /// Runs rust_html_parser_run_resume_check() for the parser from a deferred invocation.
     #[expect(improper_ctypes, reason = "C++ holds the parser opaque, by pointer")]
     fn web_html_parser_defer_resume_check(parser: &HtmlParser);
-    fn web_dom_document_set_mode(document: &NodeCell, mode: RustFfiHtmlQuirksMode);
     /// Records `source`, the raw word of a live string, as the source of `document`.
     fn web_html_parser_set_document_source(document: &NodeCell, source: usize);
 }
@@ -543,10 +543,15 @@ fn create_an_element_for_the_token(host: &mut HostParser<'_>, token: ElementForT
 
     if !attributes.is_empty() {
         // SAFETY: The element is new, detached and unobserved. Its steps cannot run
-        // script here. We hold the names across them. Only this call borrows the cache.
+        // script here. We hold the names across them.
         unsafe {
-            let shared_lists = crate::dom::document::shared_element_data_cache(document);
-            append_initial_attributes(main_thread, element, &attributes, shared_lists, None);
+            append_initial_attributes(
+                main_thread,
+                element,
+                &attributes,
+                &shared_element_data(document).lists,
+                None,
+            );
         }
         for attribute in attributes {
             release_qualified_name(main_thread, attribute.name);
@@ -959,7 +964,7 @@ fn document_html_element(host: &HostParser<'_>) -> Option<TreeNode> {
     the_html_element(ParserRun::of(host).parser.document()).map(tree_node)
 }
 
-fn set_document_quirks_mode(host: &mut HostParser<'_>, mode: RustFfiHtmlQuirksMode) {
+fn set_document_quirks_mode(host: &mut HostParser<'_>, mode: QuirksMode) {
     let (parser, main_thread) = ParserRun::of_mut(host);
     let document = parser.document();
     if !document
@@ -2206,9 +2211,20 @@ pub(crate) fn set_document_encoding(document: NodeRef, encoding: &str) {
 }
 
 /// https://dom.spec.whatwg.org/#concept-document-mode
-pub(crate) fn set_document_mode(_: &mut MainThread<'_>, document: NodeRef, mode: RustFfiHtmlQuirksMode) {
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_set_mode(document.cell(), mode) };
+pub(crate) fn set_document_mode(main_thread: &mut MainThread<'_>, document: NodeRef, mode: QuirksMode) {
+    let core = document.document_core();
+    if core.mode() == mode {
+        return;
+    }
+    core.set_mode(mode);
+
+    // Quirks mode changes how id and class selectors match, so cached query results must not survive it.
+    bump_dom_tree_version(main_thread, document);
+
+    // The data that new elements can adopt holds declarations of style attributes parsed in the old mode.
+    drop_shared_element_data(main_thread, document);
+
+    document_mode_changed(document);
 }
 
 pub(crate) fn set_document_source(document: NodeRef, source: &ak::Utf16String) {
@@ -2348,7 +2364,7 @@ fn begin_fragment(
     root: NodeRef,
     root_insertion_target: NodeRef,
     context: NodeRef,
-    document_quirks_mode: RustFfiHtmlQuirksMode,
+    document_quirks_mode: QuirksMode,
 ) {
     // 19. Set the HTML parser's form element pointer to the nearest node to context that is a form element (going
     //     straight up the ancestor chain, and including the element itself, if it is a form element), if any. (If
@@ -2474,6 +2490,41 @@ pub(crate) fn parse_html_fragment(
     target: NodeRef,
     input: Utf16View<'_>,
     allow_declarative_shadow_roots: bool,
+    scripting_mode: ParserScriptingMode,
+    allow_fast_path: bool,
+    configuration: Option<Box<SanitizerConfiguration>>,
+) -> NodeRef {
+    let has_configuration = configuration.is_some();
+    let document = target.document();
+
+    // NB: Steps 1 to 21 are in parse_html_fragment_without_adopting().
+    let fragment = parse_html_fragment_without_adopting(
+        main_thread,
+        target,
+        input,
+        allow_declarative_shadow_roots,
+        scripting_mode,
+        allow_fast_path,
+        configuration,
+    );
+
+    // 22. Adopt fragment into target's node document.
+    // NB: Without a sanitizer configuration, the fragment is already in the target's node document.
+    if has_configuration {
+        adopt(main_thread, fragment, document);
+    }
+
+    // 23. Return fragment.
+    fragment
+}
+
+/// Steps 1 to 21 of parsing HTML fragments. With a sanitizer configuration, the fragment is in a temporary document until
+/// the caller adopts it.
+pub(crate) fn parse_html_fragment_without_adopting(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    input: Utf16View<'_>,
+    allow_declarative_shadow_roots: bool,
     mut scripting_mode: ParserScriptingMode,
     allow_fast_path: bool,
     configuration: Option<Box<SanitizerConfiguration>>,
@@ -2517,16 +2568,12 @@ pub(crate) fn parse_html_fragment(
         true => {
             let document = create_document_for_fragment_parsing(main_thread, context_document);
             document.document_core().add_flags(DOCUMENT_IS_HTML_DOCUMENT);
-            copy_document_mode(main_thread, document, context_document);
+            set_document_mode(main_thread, document, context_document.document_core().mode());
             document
         }
     };
 
-    // NB: Tree construction treats limited-quirks mode as it does no-quirks mode.
-    let context_document_mode = match context_document.document_core().in_quirks_mode() {
-        true => RustFfiHtmlQuirksMode::Yes,
-        false => RustFfiHtmlQuirksMode::No,
-    };
+    let context_document_mode = context_document.document_core().mode();
 
     // 8. If contextDocument's scripting is disabled, then set scriptingMode to Disabled.
     if hooks::scripting_is_disabled(main_thread, context_document) {
@@ -2617,13 +2664,6 @@ pub(crate) fn parse_html_fragment(
     //     stream.
     parser.run_until_completion(false);
 
-    // 22. Adopt fragment into target's node document.
-    // NB: Without a sanitizer configuration, the fragment is already in the target's node document.
-    if has_configuration {
-        adopt(main_thread, fragment, target.document());
-    }
-
-    // 23. Return fragment.
     fragment
 }
 

@@ -53,7 +53,7 @@ MediaReadyState media_ready_state(HTMLMediaElement const& element)
 
 Task::Source media_element_event_task_source(HTMLMediaElement const& element)
 {
-    return media_core(element).event_task_source->source;
+    return static_cast<Task::Source>(media_core(element).event_task_source);
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#attr-media-crossorigin
@@ -141,15 +141,7 @@ static void upon_has_ended_playback_possibly_changed(HTMLMediaElement& element)
 namespace Web::HTML {
 
 extern "C" {
-void web_html_media_element_queue_a_global_task(HTMLMediaElement&, EnvironmentSettingsObject&, GC::Cell*, void (*steps)(void*));
 void web_html_media_element_queue_task(HTMLMediaElement&, Task::Retention, GC::Cell*, void (*steps)(void*));
-}
-
-void web_html_media_element_queue_a_global_task(HTMLMediaElement& element, EnvironmentSettingsObject& global_settings_object, GC::Cell* cell, void (*steps)(void*))
-{
-    queue_global_task(media_element_event_task_source(element), global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps) {
-        steps(cell.ptr());
-    }));
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#queue-a-media-element-task
@@ -165,12 +157,12 @@ void web_html_media_element_queue_task(HTMLMediaElement& element, Task::Retentio
 
 namespace Web::DOM::RustFFI {
 
-Compositor::CompositorConnection const* web_html_media_element_compositor_connection(Node* element)
+Compositor::CompositorConnection const* web_dom_node_compositor_connection(Node* node)
 {
-    auto navigable = element->document().navigable();
+    auto navigable = node->document().navigable();
     if (!navigable || !navigable->has_compositor_context())
         return nullptr;
-    return element->document().page().compositor_host().compositor_connection();
+    return node->document().page().compositor_host().compositor_connection();
 }
 
 void web_html_media_element_adopting_steps(Node* element, Node* old_document)

@@ -12,7 +12,6 @@
 
 use core::cell::RefCell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use std::rc::Rc;
 
 use ak::{Span, Utf16FlyString, Utf16String};
@@ -21,6 +20,7 @@ use libhttp_rust::header_list::HeaderList;
 use libjs_rust::api::{Trace, Value, Vm};
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
+use libweb_html_tokenizer::parser::QuirksMode;
 use libweb_rust::dom::bindings::{self as dom_bindings, DocumentParser};
 use libweb_rust::dom::document_loading::{
     MediaDocumentKind, XmlScriptingSupport, decode_xml, determine_xml_encoding, parse_xml_document, populate,
@@ -33,6 +33,7 @@ use libweb_rust::incremental_document_parser::start_incremental_document_parser;
 use libwebcommon_rust::fetch::mime::extract_mime_type;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
+use super::incremental_document_parser::ParserHost;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::interface::wrap;
 use crate::bindings::promise::{
@@ -79,7 +80,12 @@ fn set_navigation_parser_is_pending(vm: &Vm, document: &CppDocument, pending: bo
     );
 }
 
-fn defer_parser_start<C: Trace + Clone + 'static>(vm: &Vm, document: &CppDocument, captures: C, steps: fn(&Vm, C)) {
+pub(super) fn defer_parser_start<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    document: &CppDocument,
+    captures: C,
+    steps: fn(&Vm, C),
+) {
     let cell = pending_steps(vm, captures, steps);
     // SAFETY: The document and the cell are live.
     unsafe { web_dom_document_set_deferred_parser_start(document.as_ptr(), cell, run_pending_steps) };
@@ -122,14 +128,14 @@ pub(crate) struct ResponseLinkHeaders {
 }
 
 impl ResponseLinkHeaders {
-    fn of(response: &InfrastructureResponse) -> Self {
+    pub(super) fn of(response: &InfrastructureResponse) -> Self {
         Self {
             header_list: response.header_list.clone(),
             url: response.url().expect("the response of a navigation has a URL").clone(),
         }
     }
 
-    fn process(&self, vm: &Vm, document: &CppDocument) {
+    pub(super) fn process(&self, vm: &Vm, document: &CppDocument) {
         process_link_headers(
             vm,
             document,
@@ -196,16 +202,13 @@ fn load_html_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     else {
         set_navigation_parser_is_pending(vm, document, true);
         let container_document = navigable.and_then(|navigable| navigable.container_document());
-        // SAFETY: The response is a live response view.
-        unsafe {
-            start_incremental_document_parser(
-                on_main_thread(vm),
-                document.cell(),
-                NonNull::new(response.as_ptr()).expect("the response is live"),
-                container_document.as_ref().map(CppDocument::cell),
-                transport_layer_charset,
-            );
-        }
+        start_incremental_document_parser(
+            on_main_thread(vm),
+            document.cell(),
+            Box::new(ParserHost::new(document.clone(), response)),
+            container_document.as_ref().map(CppDocument::cell),
+            transport_layer_charset,
+        );
     }
 
     // 4. Return document.
@@ -335,7 +338,7 @@ fn load_text_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     set_navigation_parser_is_pending(vm, document, true);
 
     // 3. Set document's mode to "no-quirks".
-    dom_bindings::set_document_to_no_quirks_mode(on_main_thread(vm), document.cell());
+    dom_bindings::set_document_mode(on_main_thread(vm), document.cell(), QuirksMode::No);
 
     // 4. Create an HTML parser and associate it with the document. Act as if the tokenizer had emitted a start tag token
     //    with the tag name "pre" followed by a single U+000A LINE FEED (LF) character, and switch the HTML parser's tokenizer
@@ -352,6 +355,10 @@ fn load_text_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     //    load event to be fired.
     // FIXME: Parse as we receive the document data, instead of waiting for the whole document to be fetched first.
     let response = navigation_params.response().describe();
+    let transport_layer_charset = extract_mime_type(&*response.header_list.borrow())
+        .as_ref()
+        .and_then(charset)
+        .map(String::from);
     let steps = LoadTextDocumentSteps {
         document: document.clone(),
         container_document: navigation_params
@@ -359,7 +366,7 @@ fn load_text_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
             .and_then(|navigable| navigable.container_document()),
         link_headers: ResponseLinkHeaders::of(&response),
         is_json: r#type.essence().is_json(),
-        transport_layer_charset: charset(r#type).map(String::from),
+        transport_layer_charset,
     };
     let body = response.body.expect("the response of a navigation has a body");
     let realm = document.relevant_settings_object().realm();
@@ -458,7 +465,7 @@ fn load_media_document(vm: &Vm, document: &CppDocument, navigation_params: &CppN
     //    navigationParams.
 
     // 2. Set document's mode to "no-quirks".
-    dom_bindings::set_document_to_no_quirks_mode(on_main_thread(vm), document.cell());
+    dom_bindings::set_document_mode(on_main_thread(vm), document.cell(), QuirksMode::No);
 
     // Steps 3 to 6 populate the document.
     let essence = r#type.essence();

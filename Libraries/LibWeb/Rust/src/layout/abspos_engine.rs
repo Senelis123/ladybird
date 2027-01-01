@@ -1751,17 +1751,17 @@ fn edge_of_own_alignment(alignment: SelfAlignment) -> AxisEdge {
     }
 }
 
-unsafe extern "C" fn resolve_anchor_non_math_function(context: *mut c_void, shell: *const c_void) -> *const c_void {
+unsafe extern "C" fn resolve_anchor_non_math_function(context: *mut c_void, value: *const c_void) -> *const c_void {
     use crate::css::style_value::StyleValueData;
     // SAFETY: The CSS calc engine calls this only during resolve_anchor_value,
     // whose stack owns this callback context.
     let context = unsafe { &mut *context.cast::<AnchorCalcCallbackContext>() };
     // SAFETY: The engine pointer is live for the enclosing resolution.
     let engine = unsafe { &*context.engine };
-    // SAFETY: `shell` is the live Rust style-value data retained by the CSS
+    // SAFETY: `value` is the live Rust style-value data retained by the CSS
     // calc core's non-math-function node for this synchronous resolution.
     let Some((has_anchor_name, explicit_anchor_name, fallback_value)) =
-        unsafe { &*shell.cast::<StyleValueData>() }.anchor_name_and_fallback()
+        unsafe { &*value.cast::<StyleValueData>() }.anchor_name_and_fallback()
     else {
         return std::ptr::null();
     };
@@ -1782,7 +1782,7 @@ unsafe extern "C" fn resolve_anchor_non_math_function(context: *mut c_void, shel
             context.entry_coordinate_space_box,
         );
         // SAFETY: As above.
-        let resolved = match unsafe { &*shell.cast::<StyleValueData>() } {
+        let resolved = match unsafe { &*value.cast::<StyleValueData>() } {
             StyleValueData::Anchor(anchor_payload) => {
                 let AnchorPayload { anchor_side, .. } = &**anchor_payload;
                 engine
@@ -1820,7 +1820,7 @@ unsafe extern "C" fn resolve_anchor_non_math_function(context: *mut c_void, shel
                     context.is_horizontal_axis,
                 ))
             }
-            _ => unreachable!("the shell was matched as an anchor function above"),
+            _ => unreachable!("the value was matched as an anchor function above"),
         };
         if let Some(resolved) = resolved {
             // SAFETY: The state pointer is live and uniquely used by this synchronous resolver.
@@ -3188,7 +3188,12 @@ impl<'pass> AbsposEngine<'pass> {
         };
         let resolved = inputs.resolved_anchor_insets.as_ref();
         let style = self.style_of(sized).with_resolved_insets(resolved);
-        if style.height().is_auto() {
+        // NB: An intrinsic size keyword that resolves through the aspect ratio is limited by the size of the content too.
+        if style.height().is_auto()
+            || self
+                .sizing()
+                .block_size_is_ratio_dependent(sized.sized_box(), available_space, constraints)
+        {
             self.compute_block_size(
                 sized,
                 available_space,
@@ -3354,6 +3359,15 @@ impl<'pass> AbsposEngine<'pass> {
                     {
                         Some(start_inset + alignment.container_start.offset(available))
                     }
+                    // https://drafts.csswg.org/css-position-3/#resolving-inset-overconstraint
+                    // otherwise the weaker inset is the inset of the end edge (where end is interpreted relative to the
+                    // writing mode of the containing block).
+                    // NB: So a box with normal alignment that doesn't fill the space between its insets keeps to the one
+                    //     at the start.
+                    None if self.own_self_alignment_keyword(sized, inline_axis).is_none() => (inline_axis
+                        && !inputs.containing_block.is_invalid()
+                        && self.style(inputs.containing_block).inline_axis_is_reverse())
+                    .then_some(start_inset + available),
                     None | Some(AbsposAxisAlignment::Grid(_)) => Some(align_within_insets(
                         self.own_self_alignment(sized, inputs.containing_block, inline_axis)?,
                         start_inset,
@@ -3568,29 +3582,26 @@ impl<'pass> AbsposEngine<'pass> {
         // NB: The box is aligned within its inset-modified containing block through its insets above. Now that it is
         //     placed, its used insets go back to the values of its inset properties.
         let info = &inputs.containing_block_info;
-        if info.derives_from_own_computed_values() {
-            let style = self
-                .style(node)
-                .with_resolved_insets(inputs.resolved_anchor_insets.as_ref());
-            // https://drafts.csswg.org/css-position-3/#resolving-inset-overconstraint
-            // AD-HOC: Normal alignment calls for the gap to the margin edge as the weaker inset. For interoperability,
-            //         getComputedStyle() preserves both specified insets even when alignment changes that gap.
-            let restore_insets =
-                |alignment, start: style_values::InsetValue<'_>, end: style_values::InsetValue<'_>| match alignment {
-                    Some(AbsposAxisAlignment::Grid(_)) => !start.is_auto() && !end.is_auto(),
-                    Some(_) => true,
-                    None => false,
-                };
-            let (left, right) = (style.inset_left(), style.inset_right());
-            if restore_insets(info.inline_placement.alignment, left, right) {
-                used_insets.left = left.to_px(info.rect.size.inline_size);
-                used_insets.right = right.to_px(info.rect.size.inline_size);
-            }
-            let (top, bottom) = (style.inset_top(), style.inset_bottom());
-            if restore_insets(info.block_placement.alignment, top, bottom) {
-                used_insets.top = top.to_px(info.rect.size.block_size);
-                used_insets.bottom = bottom.to_px(info.rect.size.block_size);
-            }
+        let style = self
+            .style(node)
+            .with_resolved_insets(inputs.resolved_anchor_insets.as_ref());
+        // https://drafts.csswg.org/css-position-3/#resolving-inset-overconstraint
+        // AD-HOC: Normal alignment calls for the gap to the margin edge as the weaker inset. For interoperability,
+        //         getComputedStyle() preserves both specified insets even when alignment changes that gap.
+        let restore_insets =
+            |alignment, start: style_values::InsetValue<'_>, end: style_values::InsetValue<'_>| match alignment {
+                None | Some(AbsposAxisAlignment::Grid(_)) => !start.is_auto() && !end.is_auto(),
+                Some(_) => true,
+            };
+        let (left, right) = (style.inset_left(), style.inset_right());
+        if restore_insets(info.inline_placement.alignment, left, right) {
+            used_insets.left = left.to_px(info.rect.size.inline_size);
+            used_insets.right = right.to_px(info.rect.size.inline_size);
+        }
+        let (top, bottom) = (style.inset_top(), style.inset_bottom());
+        if restore_insets(info.block_placement.alignment, top, bottom) {
+            used_insets.top = top.to_px(info.rect.size.block_size);
+            used_insets.bottom = bottom.to_px(info.rect.size.block_size);
         }
         let mut placed_child = laid_out.placed_child();
         if run.fragmentainer.is_none() {
@@ -4273,18 +4284,38 @@ impl<'pass> AbsposEngine<'pass> {
             self.state, &self.pass, node, false,
         );
 
-        let resolve_opposing = |first: style_values::InsetValue, second: style_values::InsetValue, basis: CssPixels| {
+        // https://drafts.csswg.org/css-position-3/#relpos-insets
+        // If neither is auto, the position is over-constrained; (with respect to the writing mode of its containing
+        // block) the computed end side value is ignored, and its used value becomes the negation of the start side.
+        let containing_block_style = self.style(self.pass.in_flow_containing_block(node));
+        let start_is_low_side = |frame_horizontal| {
+            geometry::start_is_low_side_in_frame(
+                self.pass.frame,
+                containing_block_style.writing_mode(),
+                containing_block_style.direction(),
+                frame_horizontal,
+            )
+        };
+        let resolve_opposing = |first: style_values::InsetValue,
+                                second: style_values::InsetValue,
+                                basis: CssPixels,
+                                frame_horizontal: bool| {
             let resolved_first = first.to_px(basis);
             let resolved_second = second.to_px(basis);
             if first.is_auto() && second.is_auto() {
                 (CssPixels::default(), CssPixels::default())
-            } else if first.is_auto() {
+            } else if first.is_auto() || (!second.is_auto() && !start_is_low_side(frame_horizontal)) {
                 (-resolved_second, resolved_second)
             } else {
                 (resolved_first, -resolved_first)
             }
         };
-        let (left, right) = resolve_opposing(style.inset_left(), style.inset_right(), percentage_basis.inline_size);
+        let (left, right) = resolve_opposing(
+            style.inset_left(),
+            style.inset_right(),
+            percentage_basis.inline_size,
+            true,
+        );
 
         let treat_block_axis_percentage_insets_as_auto = (style.inset_top().contains_percentage()
             || style.inset_bottom().contains_percentage())
@@ -4303,6 +4334,7 @@ impl<'pass> AbsposEngine<'pass> {
             block_axis_inset_value(style.inset_top(), treat_block_axis_percentage_insets_as_auto),
             block_axis_inset_value(style.inset_bottom(), treat_block_axis_percentage_insets_as_auto),
             percentage_basis.block_size,
+            false,
         );
         insets.used_insets = Some(run_state::UsedInsets {
             left,

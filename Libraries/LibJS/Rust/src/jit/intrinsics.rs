@@ -18,7 +18,7 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
-use crate::runtime::array_prototype::has_unobservable_element_writes;
+use crate::runtime::array_prototype::{clamp_array_index, has_unobservable_element_writes};
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::module_namespace_object::ModuleNamespaceObject;
 use crate::runtime::primitive_string::PrimitiveString;
@@ -111,11 +111,9 @@ unsafe fn splice_packed_array<const RETURNS_REMOVED: bool>(
     if !receiver.is_object() {
         return Value::EMPTY.0;
     }
-    let Some(array) = receiver.as_object().downcast::<Array>() else {
-        return Value::EMPTY.0;
-    };
+    let array = receiver.as_object();
     let realm = vm.current_realm().expect("JIT code runs in a realm");
-    if array.realm() != realm
+    if array.shape().realm() != realm
         || !has_unobservable_element_writes(&array)
         || array.shape().property_count() != 0
         || !realm_watchpoints::array_species_is_unchanged(vm, realm)
@@ -123,24 +121,21 @@ unsafe fn splice_packed_array<const RETURNS_REMOVED: bool>(
         return Value::EMPTY.0;
     }
     let length = array.indexed_array_like_size();
-    let start = if start < 0 {
-        (i64::from(length) + i64::from(start)).max(0) as u32
-    } else {
-        (start as u32).min(length)
-    };
+    let start = clamp_array_index(start, length);
     let delete_count = (delete_count.max(0) as u32).min(length - start);
-    if u64::from(length - delete_count) + u64::from(item_count) > u64::from(u32::MAX) {
+    if u64::from(length - delete_count) + u64::from(item_count) > u64::from(crate::runtime::value_storage::MAX_CAPACITY)
+    {
         return Value::EMPTY.0;
     }
     let result = if RETURNS_REMOVED {
-        Value::from_object(Array::create_from_packed_range(vm, realm, &array, start, delete_count))
+        Value::from_object(Array::create_from_dense_range(vm, realm, &array, start, delete_count))
     } else {
         Value::UNDEFINED
     };
     // SAFETY: The caller keeps these values on its native stack, which GC
     // scans while allocating the result. Element storage growth does not collect.
     let items = unsafe { ak::slice_from_raw_parts(items, item_count as usize) };
-    array.splice_packed_indexed_elements(start, delete_count, items.iter().copied());
+    array.splice_indexed_elements(start, delete_count, items.iter().copied());
     result.0
 }
 
@@ -219,7 +214,7 @@ fn has_own_property(vm: &Vm, object: Gc<Object>, key: &PropertyKey) -> Option<bo
     if has_lazy_function_property(object, key) {
         return Some(true);
     }
-    if key.is_string() && object.has_intrinsic_accessors() {
+    if object.property_may_wait_for_value(key) {
         return None;
     }
     object.has_own_property(vm, key).ok()
@@ -279,7 +274,7 @@ pub extern "C" fn libjs_jit_open_array_iteration(vm: &Vm, iterable: u64) -> u64 
         return Value::EMPTY.0;
     }
     let array = iterable.as_object();
-    if array.downcast::<Array>().is_none() {
+    if !array.is_array_exotic_object() {
         return Value::EMPTY.0;
     }
     let realm = vm.current_realm().expect("JIT code runs in a realm");

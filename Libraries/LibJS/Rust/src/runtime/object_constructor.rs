@@ -27,10 +27,10 @@ use crate::runtime::native_function::{NativeFunction, define_constructor, raw_na
 use crate::runtime::object::{
     CopyPropertiesWith, IndexedStorageKind, IntegrityLevel, NewElements, PropertyKind, ShouldThrowExceptions,
 };
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_descriptor::{from_property_descriptor, to_property_descriptor};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::static_properties::{length, method, prototype, static_property_table, string};
 use crate::runtime::value::same_value;
 
 define_constructor!(ObjectConstructor, Object);
@@ -56,57 +56,47 @@ pub(crate) static GET_OWN_PROPERTY_DESCRIPTOR_FUNCTION: RawNativeFunctionPointer
     raw_native!(ObjectConstructor::get_own_property_descriptor);
 
 impl ObjectConstructor {
-    fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &NAMES;
-
-        // 20.1.2.21 Object.prototype, https://tc39.es/ecma262/#sec-object.prototype
-        object.define_constructor_prototype(vm, realm.object_prototype());
-
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        let define_native_function = |property_key: &PropertyKey, function, length| {
-            object.define_native_function(vm, realm, property_key, function, length, attr, None);
-        };
-        define_native_function(&names.defineProperty, DEFINE_PROPERTY_FUNCTION, 3);
-        define_native_function(
-            &names.defineProperties,
-            raw_native!(ObjectConstructor::define_properties),
-            2,
+    fn initialize(object: &Object, vm: &Vm, _realm: Gc<Realm>) {
+        object.define_static_properties(
+            vm,
+            static_property_table!([
+                // 20.1.2.21 Object.prototype, https://tc39.es/ecma262/#sec-object.prototype
+                prototype(|_vm, realm| { Value::from_object(realm.object_prototype()) }),
+                method("defineProperty", DEFINE_PROPERTY_FUNCTION, 3),
+                method("defineProperties", raw_native!(ObjectConstructor::define_properties), 2),
+                method("is", IS_FUNCTION, 2),
+                method("getOwnPropertyDescriptor", GET_OWN_PROPERTY_DESCRIPTOR_FUNCTION, 2),
+                method(
+                    "getOwnPropertyDescriptors",
+                    raw_native!(ObjectConstructor::get_own_property_descriptors),
+                    1
+                ),
+                method("getOwnPropertyNames", GET_OWN_PROPERTY_NAMES_FUNCTION, 1),
+                method("getOwnPropertySymbols", GET_OWN_PROPERTY_SYMBOLS_FUNCTION, 1),
+                method("getPrototypeOf", GET_PROTOTYPE_OF_FUNCTION, 1),
+                method("groupBy", raw_native!(ObjectConstructor::group_by), 2),
+                method("setPrototypeOf", raw_native!(ObjectConstructor::set_prototype_of), 2),
+                method("isExtensible", IS_EXTENSIBLE_FUNCTION, 1),
+                method("isFrozen", IS_FROZEN_FUNCTION, 1),
+                method("isSealed", IS_SEALED_FUNCTION, 1),
+                method(
+                    "preventExtensions",
+                    raw_native!(ObjectConstructor::prevent_extensions),
+                    1
+                ),
+                method("freeze", raw_native!(ObjectConstructor::freeze), 1),
+                method("fromEntries", raw_native!(ObjectConstructor::from_entries), 1),
+                method("seal", raw_native!(ObjectConstructor::seal), 1),
+                method("keys", KEYS_FUNCTION, 1),
+                method("values", VALUES_FUNCTION, 1),
+                method("entries", ENTRIES_FUNCTION, 1),
+                method("create", CREATE_FUNCTION, 2),
+                method("hasOwn", HAS_OWN_FUNCTION, 2),
+                method("assign", ASSIGN_FUNCTION, 2),
+                length(1),
+                string("name", "Object"),
+            ]),
         );
-        define_native_function(&names.is, IS_FUNCTION, 2);
-        define_native_function(&names.getOwnPropertyDescriptor, GET_OWN_PROPERTY_DESCRIPTOR_FUNCTION, 2);
-        define_native_function(
-            &names.getOwnPropertyDescriptors,
-            raw_native!(ObjectConstructor::get_own_property_descriptors),
-            1,
-        );
-        define_native_function(&names.getOwnPropertyNames, GET_OWN_PROPERTY_NAMES_FUNCTION, 1);
-        define_native_function(&names.getOwnPropertySymbols, GET_OWN_PROPERTY_SYMBOLS_FUNCTION, 1);
-        define_native_function(&names.getPrototypeOf, GET_PROTOTYPE_OF_FUNCTION, 1);
-        define_native_function(&names.groupBy, raw_native!(ObjectConstructor::group_by), 2);
-        define_native_function(
-            &names.setPrototypeOf,
-            raw_native!(ObjectConstructor::set_prototype_of),
-            2,
-        );
-        define_native_function(&names.isExtensible, IS_EXTENSIBLE_FUNCTION, 1);
-        define_native_function(&names.isFrozen, IS_FROZEN_FUNCTION, 1);
-        define_native_function(&names.isSealed, IS_SEALED_FUNCTION, 1);
-        define_native_function(
-            &names.preventExtensions,
-            raw_native!(ObjectConstructor::prevent_extensions),
-            1,
-        );
-        define_native_function(&names.freeze, raw_native!(ObjectConstructor::freeze), 1);
-        define_native_function(&names.fromEntries, raw_native!(ObjectConstructor::from_entries), 1);
-        define_native_function(&names.seal, raw_native!(ObjectConstructor::seal), 1);
-        define_native_function(&names.keys, KEYS_FUNCTION, 1);
-        define_native_function(&names.values, VALUES_FUNCTION, 1);
-        define_native_function(&names.entries, ENTRIES_FUNCTION, 1);
-        define_native_function(&names.create, CREATE_FUNCTION, 2);
-        define_native_function(&names.hasOwn, HAS_OWN_FUNCTION, 2);
-        define_native_function(&names.assign, ASSIGN_FUNCTION, 2);
-
-        object.define_function_length(vm, 1);
     }
 
     // 20.1.1.1 Object ( [ value ] ), https://tc39.es/ecma262/#sec-object-value
@@ -741,11 +731,10 @@ pub(crate) fn try_own_property_keys_without_running_code(
 /// their check that the target is an object, where they run no code and throw nothing other than the TypeError of
 /// Object.defineProperty for a property it cannot define: the key is a string or a symbol, and not an array index,
 /// the fields of the attributes are found without running code (see to_property_descriptor_without_running_code()),
-/// the target has the ordinary internal methods for the key (see has_ordinary_own_property_methods_for()) and no
-/// intrinsic accessors, so they run no code, and the property is no accessor whose functions were not made yet, so
-/// they make none. Returns whether [[DefineOwnProperty]]
-/// defined the property, or None, having done nothing, where the steps need more. This runs no code, so JIT code calls
-/// it without a native frame.
+/// the target has the ordinary internal methods for the key (see has_ordinary_own_property_methods_for()), and the
+/// property neither waits for its value nor is an accessor whose functions were not made yet, so they run no code and
+/// make nothing. Returns whether [[DefineOwnProperty]] defined the property, or None, having done nothing, where the
+/// steps need more. This runs no code, so JIT code calls it without a native frame.
 #[cfg(feature = "jit")]
 pub(crate) fn try_define_property_without_running_code(
     vm: &Vm,
@@ -753,9 +742,7 @@ pub(crate) fn try_define_property_without_running_code(
     key: Value,
     attributes: Value,
 ) -> Option<bool> {
-    // NB: Properties that wait for their values, and intrinsic accessors, make their values when [[GetOwnProperty]]
-    //     reads them.
-    if !(key.is_string() || key.is_symbol()) || !attributes.is_object() || target.has_intrinsic_accessors() {
+    if !(key.is_string() || key.is_symbol()) || !attributes.is_object() {
         return None;
     }
     // NB: ToPropertyKey of a string or a symbol runs no code.
@@ -765,8 +752,8 @@ pub(crate) fn try_define_property_without_running_code(
     }
     let mut descriptor =
         crate::runtime::property_descriptor::to_property_descriptor_without_running_code(&attributes.as_object())?;
-    // NB: The storage of the target decides what its [[GetOwnProperty]] gives for the key. Making the functions of a
-    //     native accessor is left to the builtin.
+    // NB: The storage of the target decides what its [[GetOwnProperty]] gives for the key. Making the value of a
+    //     property that waits for it, and the functions of a native accessor, is left to the builtin.
     let current = target.ordinary_get_own_property_making_nothing(vm, &key)?;
     // NB: The ordinary [[IsExtensible]] and [[DefineOwnProperty]] never throw, and ValidateAndApplyPropertyDescriptor
     //     changes nothing where it returns false.
@@ -778,9 +765,9 @@ pub(crate) fn try_define_property_without_running_code(
 }
 
 /// Object.getOwnPropertyDescriptor(object, key) for an object, where the steps run no code and make no shape: the key
-/// is no object, the object has the ordinary internal methods for the key (see has_ordinary_own_property_methods_for())
-/// and no intrinsic accessors, the property is no accessor whose functions were not made yet, and the current realm has
-/// made the shape of the descriptor object (see from_property_descriptor_with_premade_shape()). None otherwise, having
+/// is no object, the object has the ordinary internal methods for the key (see has_ordinary_own_property_methods_for()),
+/// the property neither waits for its value nor is an accessor whose functions were not made yet, and the current realm
+/// has made the shape of the descriptor object (see from_property_descriptor_with_premade_shape()). None otherwise, having
 /// done nothing. JIT code calls this without a native frame.
 #[cfg(feature = "jit")]
 pub(crate) fn try_own_property_descriptor_without_running_code(
@@ -788,7 +775,7 @@ pub(crate) fn try_own_property_descriptor_without_running_code(
     object: Gc<Object>,
     key: Value,
 ) -> Option<Value> {
-    if key.is_object() || object.has_intrinsic_accessors() {
+    if key.is_object() {
         return None;
     }
     // NB: ToPropertyKey of a primitive runs no code.
@@ -796,8 +783,8 @@ pub(crate) fn try_own_property_descriptor_without_running_code(
     if !object.has_ordinary_own_property_methods_for(&key) {
         return None;
     }
-    // NB: The storage of the object decides what its [[GetOwnProperty]] gives for the key. Making the functions of a
-    //     native accessor is left to the builtin.
+    // NB: The storage of the object decides what its [[GetOwnProperty]] gives for the key. Making the value of a
+    //     property that waits for it, and the functions of a native accessor, is left to the builtin.
     let descriptor = object.ordinary_get_own_property_making_nothing(vm, &key)?;
     crate::runtime::property_descriptor::from_property_descriptor_with_premade_shape(vm, &descriptor)
 }
@@ -815,7 +802,7 @@ pub(crate) fn try_values_from_storage(vm: &Vm, object: Gc<Object>, kind: Propert
         && shape.property_count() == 0
         && object.indexed_storage_kind() == IndexedStorageKind::Packed
     {
-        return Some(Value::from_object(Array::create_from_packed_range(
+        return Some(Value::from_object(Array::create_from_dense_range(
             vm,
             realm,
             &object,

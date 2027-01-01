@@ -77,6 +77,7 @@ use crate::selection::caret_navigation::{
     CharacterArrowStep, SelectionAlteration, SelectionDirection, SelectionGranularity, character_arrow_origin,
     character_arrow_step, grapheme_boundary, selection_runs_opposite,
 };
+use crate::selection::changes;
 use crate::selection::core::{BoundaryPoint, get_selection};
 use crate::selection::modifier::{
     collapsed_deletion_target, modify, move_editing_host_cursor, select_all_in_editing_host,
@@ -768,7 +769,7 @@ impl InputEventsTarget {
     fn handle_insert(self, main_thread: &mut MainThread<'_>, input_type: InputType, value: &ak::Utf16String) {
         match self.kind {
             InputEventsTargetKind::EditingHost => {
-                let services = hooks::editing_services(main_thread, self.node);
+                let services = page::editing_services(self.node);
                 insert_text_for_the_user(main_thread, self.node, value, &input_type.name(), services);
             }
             InputEventsTargetKind::TextControl => {
@@ -798,17 +799,17 @@ impl InputEventsTarget {
 
         // SAFETY: The caller keeps the HTML alive.
         let html = unsafe { ak::Utf16String::from_raw_borrowed(data.html) };
-        let Some(fragment) = sanitize_clipboard_html(main_thread, range, &html).filter(|it| it.first_child().is_some())
-        else {
+        let fragment = sanitize_clipboard_html(main_thread, range, &html);
+        if fragment.first_child().is_none() {
             self.handle_insert(main_thread, input_type, &plain_text);
             return;
-        };
+        }
 
         // INTEROP: Rich editing hosts prefer text/html over text/plain when both clipboard representations are present.
         //          Run insertHTML as one user edit so its DOM mutations and final selection form one undo unit.
         // NB: insertHTML inserts the sanitized fragment itself. Serializing and reparsing it could produce a different
         //     tree from the one the sanitizer inspected.
-        let services = hooks::editing_services(main_thread, document);
+        let services = page::editing_services(document);
         let _ = run_user_edit(
             main_thread,
             document,
@@ -852,7 +853,7 @@ impl InputEventsTarget {
         };
         // NB: Use the internal entry point like the other user edits, so that a script that focuses a text control
         //     during the key press does not redirect this edit to that text control.
-        let services = hooks::editing_services(main_thread, self.node);
+        let services = page::editing_services(self.node);
         let empty = ak::Utf16String::from_ascii(b"");
         run_user_edit(main_thread, self.node, command, &empty, None, services, None, None) == Ok(true)
     }
@@ -896,7 +897,7 @@ impl InputEventsTarget {
         } else {
             EditingCommand::Delete
         };
-        let services = hooks::editing_services(main_thread, self.node);
+        let services = page::editing_services(self.node);
         let empty = ak::Utf16String::from_ascii(b"");
         let _ = run_user_edit(
             main_thread,
@@ -2897,7 +2898,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
                     CharacterArrowStep::Position { node, offset, upstream } => {
                         target.set_selection_anchor(self.main_thread, node, offset, upstream);
                         if !target.is_text_control() {
-                            hooks::selection_moved_by_user(self.main_thread, document, false);
+                            changes::selection_moved_by_user(self.main_thread, document, false);
                         }
                         return EventResult::Handled;
                     }
@@ -3175,12 +3176,21 @@ pub fn handle_keyup(cx: impl OnMainThread, handler: EventHandlerRef, key: &KeySt
 /// https://w3c.github.io/input-events/#interface-InputEvent-Attributes
 pub fn insert_replacement_text(cx: impl OnMainThread, document: &NodeCell, text: &ak::Utf16String) -> EventResult {
     let (mut main_thread, document) = bindings::main_thread_and_node(cx, document);
-    let Some(handler) = hooks::event_handler_of_document(&mut main_thread, document).non_null() else {
+    replace_selected_text(&mut main_thread, document, text)
+}
+
+/// See [`insert_replacement_text`].
+pub(crate) fn replace_selected_text(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    text: &ak::Utf16String,
+) -> EventResult {
+    let Some(handler) = hooks::event_handler_of_document(main_thread, document).non_null() else {
         return EventResult::Dropped;
     };
     // FIXME: For an editing host, data should be null and dataTransfer should hold the text, but InputEvent has no
     //        dataTransfer yet.
-    KeyInput::new(&mut main_thread, handler).insert_text(InputType::InsertReplacementText, InputData::string(text))
+    KeyInput::new(main_thread, handler).insert_text(InputType::InsertReplacementText, InputData::string(text))
 }
 
 /// Performs the clipboard action, copy or cut, in the navigable of `document`, as the trigger asks. Answers what the

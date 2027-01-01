@@ -66,9 +66,10 @@ use crate::runtime::date::Date;
 use crate::runtime::function_environment::{
     FUNCTION_ENVIRONMENT_FUNCTION_OBJECT_OFFSET, FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET,
 };
-use crate::runtime::object::{ObjectMethods, PropertyKind};
+use crate::runtime::object::ObjectMethods;
 use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::shape::{SHAPE_EXTRA_PROPERTY_ITERATOR_CACHE_OFFSET, SHAPE_EXTRA_TAG};
+use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::value_storage;
 
 // JIT code compresses and decodes the compressed cell pointers of cells like the runtime does.
@@ -241,7 +242,11 @@ fn runtime_layout() -> RuntimeLayout {
         primitive_string_is_interned: offset(offset_of!(PrimitiveString, deferred_kind_and_flags)),
         primitive_string_interned_mask: INTERNED_FLAG,
         primitive_string_deferred_kind_mask: DEFERRED_KIND_MASK,
+        primitive_string_deferred_kind_substring: DeferredKind::Substring as u8,
+        substring_source: offset(crate::runtime::primitive_string::SUBSTRING_SOURCE_OFFSET),
+        substring_start: offset(crate::runtime::primitive_string::SUBSTRING_START_OFFSET),
         primitive_string_deferred_kind_inline: DeferredKind::Inline as u8,
+        primitive_string_deferred_kind_inline_utf16: DeferredKind::InlineUtf16 as u8,
         primitive_string_inline_storage: offset(offset_of!(InlineString, characters)),
         utf16_short_string_flag: ak::SHORT_STRING_FLAG as u8,
         utf16_short_string_length_shift: ak::SHORT_STRING_LENGTH_SHIFT as u8,
@@ -252,7 +257,7 @@ fn runtime_layout() -> RuntimeLayout {
         utf16_string_data_has_utf16_storage: ak::HAS_UTF16_STORAGE,
         utf16_string_data_storage: offset(size_of::<ak::Utf16StringDataHeader>()),
         // NB: Filled in by runtime_info().
-        single_ascii_character_strings: 0,
+        single_latin1_character_strings: 0,
         function_object_builtin: offset(offset_of!(Object, class_bits)),
         // NB: Filled in by runtime_info().
         empty_string: 0,
@@ -276,11 +281,13 @@ fn runtime_layout() -> RuntimeLayout {
         environment_outer: offset(offset_of!(Environment, outer)),
         native_function_realm: offset(offset_of!(NativeFunction, realm)),
         realm_random_number_generator_state: offset(offset_of!(Realm, random_number_generator_state)),
+        string_iterator_class: core::ptr::from_ref(StringIterator::CLASS) as u64,
+        string_iterator_string: offset(offset_of!(StringIterator, string)),
+        string_iterator_position: offset(offset_of!(StringIterator, position)),
         array_iterator_class: core::ptr::from_ref(ArrayIterator::CLASS) as u64,
         array_iterator_array: offset(offset_of!(ArrayIterator, array)),
         array_iterator_index: offset(offset_of!(ArrayIterator, index)),
         array_iterator_kind: offset(offset_of!(ArrayIterator, iteration_kind)),
-        array_iterator_kind_value: PropertyKind::Value as u8,
         proxy_object_class: core::ptr::from_ref(ProxyObject::CLASS) as u64,
         proxy_target: offset(ProxyObject::TARGET_OFFSET),
         proxy_handler: offset(ProxyObject::HANDLER_OFFSET),
@@ -403,7 +410,7 @@ pub fn runtime_info(
     layout.keyed_lookup_cache_entries = keyed_lookup_cache.entries;
     layout.keyed_store_cache_entries = vm.keyed_property_store_cache().jit_layout().entries;
     layout.keyed_lookup_cache_name = keyed_lookup_cache.property_name;
-    layout.single_ascii_character_strings = vm.single_ascii_character_strings_address();
+    layout.single_latin1_character_strings = vm.single_latin1_character_strings_address();
     layout.utf16_static_string_data = ak::static_string_data_address().expose_provenance() as u64;
     layout.fly_string_cache = vm.fly_string_cache().as_ptr().expose_provenance() as u64;
     layout.key_concatenation_cache = vm.key_concatenation_cache().as_ptr().expose_provenance() as u64;
@@ -458,7 +465,8 @@ pub fn runtime_info(
         set_iterator_next: None,
         string_iterator_next: None,
         array_iterator_return_watchpoint_set: None,
-        string_iteration_watchpoint_set: None,
+        string_iterator_return_watchpoint_set: None,
+        string_iteration: None,
         map_iteration_watchpoint_set: None,
         set_iteration_watchpoint_set: None,
         array_iterator_iteration_watchpoint_set: None,
@@ -484,6 +492,7 @@ pub fn runtime_info(
         object_allocation: allocation.object,
         array_allocation: allocation.array,
         rope_allocation: allocation.rope,
+        substring_allocation: allocation.substring,
         function_allocation: allocation.function,
         create_lexical_environment: jit_function_address!(super::allocation::libjs_jit_create_lexical_environment),
         realm: CellId::from_address(realm.as_ptr() as u64),

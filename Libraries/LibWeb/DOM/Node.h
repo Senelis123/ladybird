@@ -24,7 +24,6 @@
 #include <LibWeb/DOM/FragmentSerializationMode.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
-#include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/TraversalDecision.h>
 #include <LibWeb/TreeNode.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
@@ -39,12 +38,6 @@ class Document;
 namespace Web::CSS {
 
 enum class UserSelect : u8;
-
-}
-
-namespace Web::Layout::RustFFI {
-
-struct FfiBoxMarks;
 
 }
 
@@ -117,8 +110,6 @@ public:
     ParentNode* parent_or_shadow_host();
     ParentNode const* parent_or_shadow_host() const { return const_cast<Node*>(this)->parent_or_shadow_host(); }
     Node const* parent_or_shadow_host_node() const;
-    Element* parent_or_shadow_host_element();
-    Element const* parent_or_shadow_host_element() const { return const_cast<Node*>(this)->parent_or_shadow_host_element(); }
     ParentNode* flat_tree_parent();
     ParentNode const* flat_tree_parent() const { return const_cast<Node*>(this)->flat_tree_parent(); }
     Element* flat_tree_parent_element();
@@ -224,10 +215,6 @@ public:
     Node& root() { return *m_core.root; }
     Node const& root() const { return *m_core.root; }
 
-    // https://dom.spec.whatwg.org/#concept-closed-shadow-hidden
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
-    bool is_closed_shadow_hidden_from(Node const& other) const { return RustFFI::rust_dom_is_closed_shadow_hidden_from(this, &other); }
-
     bool is_connected() const { return m_core.flags & RustFFI::NODE_IS_CONNECTED; }
 
     // The node's identity in its document's style engine, which only an element, a text node, a shadow root or a
@@ -252,26 +239,12 @@ public:
     GC::Ptr<Element> parent_element();
     GC::Ptr<Element const> parent_element() const;
 
-    Layout::Node const* layout_node(Layout::BegunRead const& read) const;
-    Layout::Node* layout_node(Layout::BegunRead const& read);
-
-    Layout::Node const* unsafe_layout_node(Layout::BegunRead const& read) const;
-    Layout::Node* unsafe_layout_node(Layout::BegunRead const& read) { return const_cast<Layout::Node*>(static_cast<Node const*>(this)->unsafe_layout_node(read)); }
     // Whether the last layout tree build gave this node a box, and whether layout committed geometry for it. Code
-    // that only needs to know whether there is a box should ask these instead of reaching for the box. The layout
-    // node arena writes both as it changes the boxes they describe, so asking reads the node, not the arena.
+    // that only needs to know whether there is a box should ask these instead of reaching for the box. libweb_rust
+    // writes both after it changed the boxes they describe, so asking reads the node, not the layout arena.
     [[nodiscard]] bool has_layout_box() const { return m_core.cpp_flags.has_layout_box; }
     [[nodiscard]] bool may_have_layout_box() const;
     [[nodiscard]] bool is_rendered() const { return m_core.cpp_flags.has_committed_box; }
-    void set_box_presence(Badge<Layout::NodeArena>, bool has_layout_box, bool has_committed_box)
-    {
-        m_core.cpp_flags.has_layout_box = has_layout_box;
-        m_core.cpp_flags.has_committed_box = has_committed_box;
-    }
-    void set_needs_repaint(InvalidateDisplayList = InvalidateDisplayList::PaintCommandsAndHitTestList);
-    // Queues `marks` for the node's box, which the render state finds as it applies them: the marks may be made beside a
-    // frame in flight, which holds the boxes.
-    void mark_box(Layout::RustFFI::FfiBoxMarks);
     void set_needs_layout_update(RustFFI::LayoutUpdateReason);
 
     // Does what a removal does to the layout nodes of this subtree that stay until the parent's layout is rebuilt,
@@ -280,7 +253,6 @@ public:
     // The layout tree update marks live in the layout arena, keyed by the node's identity in the style mirror. A node
     // the style mirror has not named holds none.
     [[nodiscard]] bool needs_layout_tree_update() const;
-    void set_needs_layout_tree_update(RustFFI::LayoutTreeUpdateReason);
 
     // The number of animations associated with this node's shadow-including inclusive subtree. A
     // synchronous read of layout geometry has to catch up the style of a throttled animation that
@@ -312,10 +284,6 @@ public:
     bool is_scripting_enabled() const;
     bool is_scripting_disabled() const;
 
-    // Used for dumping the DOM Tree
-    void serialize_tree_as_json(JsonObjectSerializer<Utf16StringBuilder>&) const;
-    IterationDecision serialize_child_as_json(JsonArraySerializer<Utf16StringBuilder>& children_array, Node const& child) const;
-
     bool is_shadow_including_inclusive_descendant_of(Node const&) const;
     bool is_shadow_including_inclusive_ancestor_of(Node const&) const;
 
@@ -324,8 +292,6 @@ public:
 
     // NB: Empty if the steps threw.
     Optional<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
-
-    bool is_uninteresting_whitespace_node() const;
 
     Utf16String debug_description() const;
 
@@ -343,8 +309,6 @@ public:
 
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
     bool is_default_namespace(Optional<Utf16View> namespace_) const;
-
-    bool is_inert() const;
 
     GC::Ptr<ShadowRoot> containing_shadow_root();
     GC::Ptr<ShadowRoot const> containing_shadow_root() const

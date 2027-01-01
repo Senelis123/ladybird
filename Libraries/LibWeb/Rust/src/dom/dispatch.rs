@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 
 use super::document::{UpdateLayoutReason, update_layout};
 use super::element_steps;
-use super::element_steps::ActivationBehaviorStep;
+use super::element_steps::{ActivationBehaviorStep, ActivationEventTarget};
 use super::event::EVENT_PHASE_AT_TARGET;
 use super::event::EVENT_PHASE_BUBBLING;
 use super::event::EVENT_PHASE_CAPTURING;
@@ -984,20 +984,57 @@ fn link_activation_target_above_button(
     None
 }
 
-/// The activation target of `event` once its listeners have run, for `activation_target`: a link that contains a
-/// button that neither submits nor resets a form as the activation target is, as other browsers have it.
+/// The first activation target above `node` in the path of `event`, if any.
+///
+/// Runs no script, and leaves the tree as it is.
+fn activation_target_above(
+    main_thread: &mut MainThread<'_>,
+    event: EventRef,
+    node: NodeRef,
+) -> Option<ActivationTarget> {
+    // SAFETY: The event's path keeps the targets of its items alive.
+    let targets: Vec<EventTargetRef> = event
+        .core()
+        .path()
+        .items()
+        .iter()
+        .map(|item| unsafe { item.invocation_target() })
+        .collect();
+    targets
+        .into_iter()
+        .skip_while(|target| target.as_node() != Some(node))
+        .skip(1)
+        .find_map(|target| as_activation_target(main_thread, target))
+}
+
+/// The activation target of `event` once its listeners have run, for `activation_target`: what contains a label without
+/// a labeled control, or a link that contains a button that neither submits nor resets a form as the activation target
+/// is, as other browsers have it.
 ///
 /// Runs no script, and leaves the tree as it is.
 fn activation_target_after_listeners(
     main_thread: &mut MainThread<'_>,
     event: EventRef,
-    activation_target: ActivationTarget,
+    mut activation_target: ActivationTarget,
 ) -> ActivationTarget {
-    let button = activation_target.node;
-    if !is_button(button) {
+    if !event.core().bubbles() {
         return activation_target;
     }
-    if !event.core().bubbles() {
+    // INTEROP: A label without a labeled control has nothing to activate. In other engines, a click on one activates
+    //          the button or the link that the label is in. A label around it does nothing, as the label in it is
+    //          interactive content.
+    if activation_target.node.class_id() == NodeClassId::HTMLLabelElement
+        && label::control(main_thread, activation_target.node).is_none()
+        && let Some(target_above) = activation_target_above(main_thread, event, activation_target.node)
+        && target_above.node.class_id() != NodeClassId::HTMLLabelElement
+        // NB: It is too late to run the legacy-pre-activation behavior of a target, such as a checkbox that a script
+        //     put the label in.
+        && element_steps::legacy_activation_behaviors(target_above.node.class_id()).is_none()
+    {
+        activation_target = target_above;
+    }
+    let button = activation_target.node;
+    if !is_button(button) {
         return activation_target;
     }
     let Some(link_activation_target) = link_activation_target_above_button(main_thread, event, button) else {
@@ -1031,14 +1068,9 @@ fn run_activation_behavior(
     main_thread: &mut MainThread<'_>,
     event: EventRef,
     activation_target: ActivationTarget,
-    is_interactive_label_descendant: bool,
+    event_target: ActivationEventTarget,
 ) {
-    (activation_target.activation_behavior)(
-        main_thread,
-        activation_target.node,
-        event,
-        is_interactive_label_descendant,
-    );
+    (activation_target.activation_behavior)(main_thread, activation_target.node, event, event_target);
 }
 
 /// Step 12.2 of dispatching an event: runs `activation_target`'s legacy-canceled-activation behavior, if it has one.
@@ -1269,7 +1301,8 @@ pub(crate) fn dispatch(
 
     // 3. Let activationTarget be null.
     let mut activation_target: Option<ActivationTarget> = None;
-    // NB: Labels need the click target relative to their tree, even after dispatch retargets or clears event.target.
+    let mut target_is_input_without_activation_behavior = false;
+    // NB: Activation behaviors need the click target relative to their tree, even after dispatch retargets or clears event.target.
     let mut activation_event_target = target;
     let mut is_interactive_label_descendant = false;
 
@@ -1350,9 +1383,13 @@ pub(crate) fn dispatch(
         // NB: C++ tells whether it is, see DISPATCH_IS_ACTIVATION_EVENT.
 
         // 5. If isActivationEvent is true and target has activation behavior, then set activationTarget to target.
-        if is_activation_event && let Some(target_as_activation_target) = as_activation_target(main_thread, target) {
-            activation_target = Some(target_as_activation_target);
-            activation_event_target = target;
+        if is_activation_event {
+            if let Some(target_as_activation_target) = as_activation_target(main_thread, target) {
+                activation_target = Some(target_as_activation_target);
+                activation_event_target = target;
+            } else {
+                target_is_input_without_activation_behavior = target.class_id() == NodeClassId::HTMLInputElement;
+            }
         }
 
         // 6. Let slottable be target, if target is a slottable and is assigned, and null otherwise.
@@ -1575,9 +1612,9 @@ pub(crate) fn dispatch(
         }
     }
 
-    // INTEROP: Buttons inside links that neither submit nor reset a form allow the link's default action. Check after
-    //          event listeners have run, since a click listener can give the button a submit, reset, command, or
-    //          popover action.
+    // INTEROP: Buttons inside links that neither submit nor reset a form allow the link's default action, and labels
+    //          without a labeled control that of what they are in. Check after event listeners have run, since a click
+    //          listener can give the button a submit, reset, command, or popover action, or the label a control.
     if let Some(current_activation_target) = activation_target {
         let new_activation_target = activation_target_after_listeners(main_thread, event, current_activation_target);
         // NB: An input that leaves its activation to the link runs neither its activation behavior nor its
@@ -1587,6 +1624,21 @@ pub(crate) fn dispatch(
             forget_legacy_pre_activation_state(node);
         }
         activation_target = Some(new_activation_target);
+    }
+
+    // INTEROP: An input button has no activation behavior, so that what it is in can have it, but a click listener can
+    //          make it a submit button, for example, which then has its own.
+    // NB: For anything but a button, such as a checkbox, it is too late to run the legacy-pre-activation behavior.
+    if target_is_input_without_activation_behavior
+        && let Some(target_as_activation_target) = as_activation_target(main_thread, target)
+        && is_button(target_as_activation_target.node)
+    {
+        activation_target = Some(activation_target_after_listeners(
+            main_thread,
+            event,
+            target_as_activation_target,
+        ));
+        activation_event_target = target;
     }
 
     // NB: The last target of the event, which finalizing event timing uses, is cleared by the next steps.
@@ -1630,7 +1682,11 @@ pub(crate) fn dispatch(
     if let Some(activation_target) = activation_target {
         // 1. If event's canceled flag is unset, then run activationTarget's activation behavior with event.
         if !event.core().canceled() {
-            run_activation_behavior(main_thread, event, activation_target, is_interactive_label_descendant);
+            let event_target = ActivationEventTarget {
+                node: activation_event_target.as_node(),
+                is_interactive_label_descendant,
+            };
+            run_activation_behavior(main_thread, event, activation_target, event_target);
         }
         // 2. Otherwise, if activationTarget has legacy-canceled-activation behavior, then run activationTarget's
         //    legacy-canceled-activation behavior.

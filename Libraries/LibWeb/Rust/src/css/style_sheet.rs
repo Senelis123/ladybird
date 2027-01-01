@@ -5,8 +5,9 @@
  */
 
 use crate::css::container_conditions::ContainerConditionsData;
+use crate::css::media_features::{FfiViewportSize, MediaFeatureEnvironment};
 use crate::css::media_list::MediaList;
-use crate::css::parser::query_parser::{FfiMediaEnvironment, MediaEnvironment};
+use crate::css::parser::query_parser::MediaEnvironment;
 use crate::css::rule::read::RuleRef;
 use crate::css::rule::{FfiRuleTraversalOrder, NativeRule, NativeRuleList, NativeRuleType};
 use crate::css::static_data::UserAgentStyleSheetKind;
@@ -880,11 +881,11 @@ pub(crate) fn style_sheet_matches_dark_color_scheme(
 pub(crate) fn publish_conditions(
     sheet: &NativeStyleSheet,
     host: &crate::render_state::DocumentHost,
-    environment: FfiMediaEnvironment<'_>,
+    environment: MediaEnvironment<'_>,
     gates_non_author_sheet: bool,
 ) {
     let mut conditions = Vec::new();
-    sheet.visit_conditions(environment.borrow(), true, &mut |identity, holds| {
+    sheet.visit_conditions(environment, true, &mut |identity, holds| {
         conditions.push((identity, holds));
     });
     write_rule_conditions(host, conditions);
@@ -901,7 +902,7 @@ pub(crate) fn user_agent_style_sheet_attach(
     sheet: &NativeStyleSheet,
     host: &crate::render_state::DocumentHost,
     successor: u32,
-    environment: FfiMediaEnvironment<'_>,
+    environment: MediaEnvironment<'_>,
 ) -> u32 {
     let sheet_id = crate::css::style::rule_writes::add_user_agent_sheet(host, sheet.identity);
     crate::css::style::sheet_input::attach_sheet(
@@ -911,7 +912,7 @@ pub(crate) fn user_agent_style_sheet_attach(
         successor,
     );
     let mut conditions = Vec::new();
-    sheet.visit_conditions(environment.borrow(), true, &mut |identity, holds| {
+    sheet.visit_conditions(environment, true, &mut |identity, holds| {
         if !holds {
             conditions.push((identity, holds));
         }
@@ -921,10 +922,8 @@ pub(crate) fn user_agent_style_sheet_attach(
 }
 
 /// The thread that builds a user agent index ahead of the documents that need it.
-#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "C++ constructs the variants")]
-pub enum UserAgentIndexThread {
+pub(crate) enum UserAgentIndexThread {
     /// One of its own, so that the calling thread goes on meanwhile.
     OfItsOwn,
     /// The calling one, which a process uses that must not start a thread yet.
@@ -934,20 +933,38 @@ pub enum UserAgentIndexThread {
 /// Have the process keep the rules of the default user agent sheet, where it does not yet, and build the user agent
 /// index of the documents deciding with that sheet alone, as `environment` says its conditions, ahead of the document
 /// that would otherwise build it as it first needs it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_user_agent_style_sheet_prepare(
-    environment: FfiMediaEnvironment<'_>,
-    index_on: UserAgentIndexThread,
-) {
+pub(crate) fn prepare_user_agent_style_sheet(environment: MediaEnvironment<'_>, index_on: UserAgentIndexThread) {
     let sheet = &*user_agent_sheet(UserAgentStyleSheetKind::Default);
     crate::css::rule::compilation::user_agent_style_sheet_publish(sheet, environment);
     let mut failing = Vec::new();
-    sheet.visit_conditions(environment.borrow(), true, &mut |identity, holds| {
+    sheet.visit_conditions(environment, true, &mut |identity, holds| {
         if !holds {
             failing.push(identity);
         }
     });
     crate::render_state::process_style().index_user_agent_sheet_ahead(sheet.identity(), &failing, index_on);
+}
+
+/// The same, on this thread, for the documents of a page that runs scripts and that nothing else is known of yet: the
+/// conditions of the sheet ask no more than that.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_css_prepare_user_agent_rules_before_any_document() {
+    let features = MediaFeatureEnvironment {
+        inner_width: 800,
+        inner_height: 600,
+        viewport: FfiViewportSize {
+            width: 800.0,
+            height: 600.0,
+        },
+        screen_width: 800,
+        screen_height: 600,
+        web_exposed_screen_width: 800.0,
+        web_exposed_screen_height: 600.0,
+        device_pixel_ratio: 1.0,
+        scripting_is_enabled: true,
+        ..Default::default()
+    };
+    prepare_user_agent_style_sheet(MediaEnvironment::new(Some(&features)), UserAgentIndexThread::Calling);
 }
 
 /// Lets go of the parsed sheets and sheet segments only the process keeps and nothing asked for lately.
@@ -1260,7 +1277,7 @@ mod tests {
 
         let evaluate = || {
             plain.with_document_media_state(&first, |state| {
-                plain.evaluate_media_queries(FfiMediaEnvironment::new(None).borrow(), state, &mut |_, _| {})
+                plain.evaluate_media_queries(MediaEnvironment::new(None), state, &mut |_, _| {})
             })
         };
         set_media(&plain, "not all");
@@ -1284,16 +1301,16 @@ mod tests {
     fn an_inserted_media_rule_preserves_other_results_and_leaves_on_removal() {
         let sheet = sheet(&parse(&"@media all { .a {} }".repeat(4096)));
         let document = Rc::new(());
-        let environment = FfiMediaEnvironment::new(None);
+        let environment = MediaEnvironment::new(None);
         let rules = sheet.rules();
         let first = rules.rule_at(0);
         let last = rules.rule_at(4095);
         sheet.with_document_media_state(&document, |state| {
-            sheet.evaluate_media_queries(environment.borrow(), state, &mut |_, _| {});
+            sheet.evaluate_media_queries(environment, state, &mut |_, _| {});
             assert_eq!(state.rules.len(), 4096);
             state.rules.insert(first.identity, false);
             state.rules.remove(&last.identity);
-            sheet.evaluate_inserted_media(environment.borrow(), state, RuleRef::Materialized(&last));
+            sheet.evaluate_inserted_media(environment, state, RuleRef::Materialized(&last));
             assert_eq!(state.rules.get(&first.identity), Some(&false));
             assert_eq!(state.rules.get(&last.identity), Some(&true));
         });
@@ -1313,7 +1330,7 @@ mod tests {
         root.set_import(import.identity, Some(child.clone()));
         let document = Rc::new(());
         root.with_document_media_state(&document, |state| {
-            root.evaluate_media_queries(FfiMediaEnvironment::new(None).borrow(), state, &mut |_, _| {});
+            root.evaluate_media_queries(MediaEnvironment::new(None), state, &mut |_, _| {});
             assert_eq!(state.imports.len(), 1);
             assert_eq!(state.rules.len(), 2);
         });
@@ -1327,7 +1344,7 @@ mod tests {
 
     #[test]
     fn media_cache_invalidation_reads_shared_rules_without_owners() {
-        let environment = FfiMediaEnvironment::new(None);
+        let environment = MediaEnvironment::new(None);
         for (text, reaches_cache) in [
             ("@media all { .target { color: red; } }", false),
             ("@media all { @keyframes motion { from { opacity: 0; } } }", true),
@@ -1337,11 +1354,11 @@ mod tests {
             let sheet = sheet(&parse(text));
             let owners = crate::css::rule::RULE_OWNER_ALLOCATIONS.get();
             let mut state = NativeMediaEvaluationState::default();
-            let initial = sheet.evaluate_media_queries(environment.borrow(), &mut state, &mut |_, _| {});
+            let initial = sheet.evaluate_media_queries(environment, &mut state, &mut |_, _| {});
             assert!(!initial.any_changed);
             assert!(!initial.style_cache_inputs_changed);
             set_media(&sheet, "not all");
-            let changed = sheet.evaluate_media_queries(environment.borrow(), &mut state, &mut |_, _| {});
+            let changed = sheet.evaluate_media_queries(environment, &mut state, &mut |_, _| {});
             assert!(changed.sheet_changed);
             assert_eq!(changed.style_cache_inputs_changed, reaches_cache);
             assert_eq!(crate::css::rule::RULE_OWNER_ALLOCATIONS.get(), owners);

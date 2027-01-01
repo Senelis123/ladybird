@@ -117,7 +117,7 @@ can resume inside the callee. Speculation gates identify the executable as well 
 ### 3.2 Refinements
 
 A node that relies on a check takes the check's value as its input, never the checked value
-itself. Checks that exit (`CheckObject`, `CheckObjectOrNull`, `CheckShape`, `CheckValue`, `CheckClosure`,
+itself. Checks that exit (`CheckString`, `CheckObject`, `CheckObjectOrNull`, `CheckShape`, `CheckValue`, `CheckClosure`,
 `CheckAccessorFunction`, `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckDate`,
 `CheckNonNegativeInt32`, `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
 `CheckTypedArrayStorage`, `CheckNotHole`, `CheckInitialized`) have their input 0 as their value,
@@ -194,6 +194,7 @@ names every op.
 | CallArraySplice | `Array.prototype.splice` of a plain packed array with int32 start and delete count and up to three inserted values, through the runtime without a native frame. The inserted values are passed on the native stack, where GC can see them. The helper checks the receiver, prototype chain and default species before allocating the removed-elements array and moving the suffix in bulk; it returns the empty value without observable effects for other cases, which take the call's slow path. |
 | ArrayCreate | `new Array(length)` as the running realm's `Array` constructor makes it, through the runtime. |
 | **Checks** | |
+| CheckString | Exit unless input 0 is a primitive string. The value is input 0, refined (section 3.2). |
 | CheckObject, CheckObjectOrNull, CheckValue, CheckClosure, CheckIdentityComparable | Exit unless input 0 is an object, an object or null, a given value, a closure of a given function, or identity comparable. The value is input 0, refined (section 3.2). |
 | CheckShape | Exits unless the object has one of the shapes. The value is the object, refined. |
 | CheckPrototypeChainValid | Exits unless a prototype chain validity cell is still valid. |
@@ -250,8 +251,8 @@ names every op.
 | CallArrayPush | Appends an element, growing the elements, preserving every register. Pushes of several values that do not fit call it for each, and so do stores at the length that do not fit. |
 | CallStoreHoleyElement | Stores an element below the length of the holey elements of an array that `BranchCondition::HoleFillableArray` established runs no code, growing the elements where they have no room for it (or making them a dictionary, where the store is sparse), and making them packed where it filled their last hole, preserving every register. |
 | **Strings and for-in** | |
-| StringLength, LoadStringCodeUnit | The length of a string, and a code unit of a readable string at an index in bounds, which the refinements of their branches establish. Strings never change. |
-| SingleCharacterString | The VM's string of an ASCII code unit (refined below 128). |
+| StringLength, LoadStringCodeUnit, LoadStringCodePoint | The length of a string, or a code unit or code point at an index in bounds. Reads return -1 if the storage requires a helper. Code points respect the logical length of a substring. Strings never change. |
+| SingleCharacterString | The VM's cached string for a Latin-1 code unit (refined below 256). |
 | StringOrder | Code unit order of two strings given their cell pointers. Returns -1, 0 or 1. |
 | StringsEqual | Equality or inequality of two strings. May compare their contents out of line through the runtime. |
 | StringEqualsValue | StringsEqual for a string and a value, which need not be a string. |

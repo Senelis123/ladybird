@@ -71,6 +71,7 @@ pub(crate) mod element_parts;
 mod engine;
 pub mod engine_calls;
 pub(crate) mod engine_sample;
+pub mod environment_changes;
 #[cfg(test)]
 pub mod exact_matcher;
 pub(crate) mod host_atoms;
@@ -101,6 +102,7 @@ pub mod applied_rules;
 pub(crate) mod arrival_walk;
 pub(crate) mod arrivals;
 pub(crate) mod departure_walk;
+pub mod inspected_style;
 pub mod instrumentation;
 pub(crate) mod language_inputs;
 pub(crate) mod layout_style;

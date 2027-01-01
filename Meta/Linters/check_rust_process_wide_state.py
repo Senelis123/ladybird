@@ -64,6 +64,7 @@ ALLOWED = {
     "Libraries/LibMedia/Rust/src/readonly_bytes_cursor.rs:NO_CONTROL": "the control that every cursor over bytes in memory shares, which has no state and never aborts or blocks; a second copy is one more such control",
     "Libraries/LibMediaCodecs/Rust/src/video_toolbox/video_toolbox_video_decoder.rs:CAPABILITIES_BY_FORMAT": "memo of what VideoToolbox answers for a format, which is the same in every copy; a second copy costs a probe, never an answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
     "Libraries/LibMediaCodecs/Rust/src/video_toolbox/video_toolbox_video_decoder.rs:RUNNING_IN_VIRTUAL_MACHINE": "immutable cache of whether the process runs in a virtual machine; each copy reads the same answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
+    "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/mod.rs:LOADED": "each copy keeps mfplat.dll loaded for the life of the process, so a second copy only adds another reference",
     "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/mod.rs:STARTED": "calls CoIncrementMTAUsage() and MFStartup() once for this copy of the crate; COM counts the users of the multithreaded apartment and Media Foundation counts its startups, so a second copy only counts one more. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
     "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/windows_media_foundation_audio_decoder.rs:TRANSFORM_IS_AVAILABLE": "memo of whether Media Foundation activates an AAC decoder, which is the same in every copy; a second copy costs a probe, never an answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
     "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/windows_media_foundation_video_decoder.rs:SUPPORT_BY_CODEC": "memo of whether Media Foundation activates a decoder for each codec, which is the same in every copy; a second copy costs a probe, never an answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
@@ -196,6 +197,7 @@ RENDER_STATE_ALLOWED = {
     **render_state_entries(
         ENVIRONMENT_SWITCH,
         [
+            "html/event_loop/clock_plan.rs:ENABLED",
             "layout/parallel_layout.rs:FORK_SETTINGS",
             "layout/parallel_layout.rs:SUBTREE_LEASES_ARE_VERIFIED",
             "layout/run_repeatability.rs:ENABLED",
@@ -249,6 +251,7 @@ RENDER_STATE_ALLOWED = {
     f"{CSS_PARSER_CRATE}/src/css/parser/value_parser.rs:INITIAL_VALUES": "per-thread cache of the initial values of longhands, parsed outside any document; every thread parses the same values",
     f"{RENDER_STATE_CRATE}/src/bindings_hooks.rs:HOOKS": "the table of what the Rust bindings do for this crate, which the first agent registers as it starts and which never changes after; only the main thread, which owns the DOM, calls through it",
     f"{RENDER_STATE_CRATE}/src/html/custom_element_reactions.rs:CUSTOM_ELEMENT_REACTIONS_STACK": "the custom element reactions stack, which only the main thread, which owns the DOM, reads and writes, as its token proves",
+    f"{RENDER_STATE_CRATE}/src/css/style/computed_style_read.rs:LONGHANDS_IN_ORDER": "the immutable list of the longhands sorted by name, made once from generated tables; every thread would make the same list",
     f"{RENDER_STATE_CRATE}/src/css/style/non_author_sheets.rs:USER_AGENT_SHEETS": "the user agent style sheets, which the documents of the main thread share and which never change once made; only the main thread reaches them, as it does every sheet of a document",
     f"{RENDER_STATE_CRATE}/src/css/style/sheet_input.rs:SHEET_FONTS_CHANGE_HANDLER": "the handler of the Rust bindings for a change of the fonts of a sheet, which the font computer of the first document installs and which never changes after; only the main thread, which owns the sheets of documents, calls through it",
     f"{RENDER_STATE_CRATE}/src/dom/document.rs:FULL_ACTIVITY_EPOCH": "counts the changes to which documents are fully active; only the main thread, which owns the navigables, changes or reads it",
@@ -276,6 +279,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/html/parser.rs:PARSER_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every HTML parser with",
     f"{RENDER_STATE_CRATE}/src/incremental_document_parser.rs:ALLOCATOR": "the allocator of incremental document parsers, which only the main thread, which makes every parser, makes and reads, as its token proves",
     f"{RENDER_STATE_CRATE}/src/incremental_document_parser.rs:TYPE_INFO": "the immutable type info LibGC allocates and dispatches every incremental document parser with",
+    f"{RENDER_STATE_CRATE}/src/html/document_lifecycle.rs:TERMINATION_NESTING_LEVEL": "the termination nesting level of the event loop, which only the main thread, which unloads every document, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/title.rs:TITLE_TEXT_REPLACEMENT": "the title element whose text the text attribute's setter is replacing, which only the main thread, which owns the DOM, reads and writes, as its token proves",
     f"{RENDER_STATE_CRATE}/src/dom/node_directory.rs:DIRECTORY": "the node directory, which only the main thread, which owns the DOM, reads and writes, as its token proves",
     f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:LAST_STAMP": "the last stamp of the DOM's tree versions, which only the main thread, which owns the DOM, reads and writes, as its token proves; the unit tests keep one per thread",

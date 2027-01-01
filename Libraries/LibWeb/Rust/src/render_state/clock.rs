@@ -297,7 +297,8 @@ impl LaneState {
                 fork,
                 state_moved_on: true,
             } => {
-                super::owner::drop_after_hold(fork);
+                // The Paint thread runs its jobs in order, so the fork stays until the lane's recording is done.
+                crate::paint_stage::paint_thread().post(move || drop(fork));
                 true
             }
             forked @ Self::Forked { .. } => {
@@ -524,7 +525,7 @@ impl CommittedFrame {
                     relay.land(RecordingAnswer::nothing_recorded(recorder, Some(presentation)));
                     return;
                 };
-                let inputs = inputs.for_frame(frozen.tree_inputs, frozen.root_background_source);
+                let inputs = inputs.for_frame(&frozen);
                 if !inputs.records_whole_document && !inputs.records_without_visual_contexts {
                     frozen.held = held_for_lane(state, &frozen.frame, viewport);
                 }
@@ -1987,13 +1988,6 @@ impl ClockRecorder {
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_drop_clock_plan(host: &DocumentHost, update: u64) {
     host.seal_clock_plan(None, update);
-}
-
-/// Notes that script changed an animation of `host`'s document, or that its viewport changed: the animations of the
-/// plans sealed before no longer stand, and the lanes' hover goes on.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_note_animation_change(host: &DocumentHost) {
-    host.note_animation_change();
 }
 
 /// Takes in what the lanes of `host`'s document did, as a rendering update begins, and answers whether a tick of a lane

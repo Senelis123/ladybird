@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 
 use crate::css::css_pixels::CssPixels;
 use crate::css::media_list::MediaList;
-use crate::css::parser::query_parser::{FfiMediaEnvironment, source_size_in_pixels};
+use crate::css::parser::query_parser::{MediaEnvironment, source_size_in_pixels};
 use crate::css::style::sheet_input::{media_features, media_queries_match};
 use crate::dom::bindings;
 use crate::dom::bindings::OnMainThread;
@@ -392,7 +392,7 @@ fn parse_a_sizes_attribute(
     let features = media_features(node.document());
     Some(source_size_in_pixels(
         sizes.as_units().into(),
-        FfiMediaEnvironment::new(features.as_ref()).borrow(),
+        MediaEnvironment::new(features.as_ref()),
         auto_width,
     ))
 }
@@ -785,7 +785,7 @@ pub(crate) fn update_the_source_set(main_thread: &mut MainThread<'_>, element: N
 
 /// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#matches-the-environment
 pub(crate) fn media_matches_the_environment(document: NodeRef, media: &ak::Utf16String) -> bool {
-    media_queries_match(document, &MediaList::parse(media.as_units()).queries(), false)
+    media_queries_match(document, &MediaList::parse(media.as_units()).queries(), None)
 }
 
 /// Whether the user agent supports the image MIME type whose `length` code units are Latin-1 at `latin1`, where it is

@@ -113,7 +113,9 @@ use libweb_rust::dom::collection::has_valid_cache;
 use libweb_rust::dom::node_directory::live_node_from_unique_id;
 use libweb_rust::editing::document_editing::{EDITING_SERVICE_SPELL_CHECKING, EDITING_SERVICE_WRITING_SUGGESTIONS};
 use libweb_rust::editing::spelling;
-use libweb_rust::web_animations::{TimelineDescription, TimelineRecordRef, associated_animations, pseudo_element_name};
+use libweb_rust::web_animations::{
+    self, TimelineDescription, TimelineRecordRef, associated_animations, pseudo_element_name,
+};
 
 #[repr(u8)]
 #[derive(Clone, Copy)]
@@ -432,7 +434,8 @@ unsafe extern "C" {
     );
     safe fn web_internals_disconnect_media_server();
     safe fn web_internals_disconnect_audio_server();
-    fn web_internals_dump_layout_tree(node: *mut c_void) -> usize;
+    /// Brings the layout of the document of the node and of the documents nested in it up to date.
+    fn web_internals_update_layout_of_hosted_documents(node: *mut c_void);
     fn web_internals_dump_gc_graph() -> usize;
     fn web_internals_heap_census() -> usize;
     fn web_internals_has_populated_document(window: *mut c_void, iframe: *mut c_void) -> bool;
@@ -461,11 +464,6 @@ unsafe extern "C" {
     fn web_internals_synchronize_compositor(window: *mut c_void);
     safe fn web_internals_hold_next_frame(layout: bool);
     fn web_internals_wheel_event_listener_state_generation(window: *mut c_void) -> u64;
-    fn web_internals_compositor_animation_timers(
-        window: *mut c_void,
-        wakeup_is_armed: &mut bool,
-        observation_is_armed: &mut bool,
-    );
     /// Hands `append` the active document of each local navigable of the document of the window and its descendants.
     fn web_internals_for_each_active_document_of_frames(
         window: *mut c_void,
@@ -477,13 +475,7 @@ unsafe extern "C" {
     fn web_internals_last_frame_keyboard_scroll_state_is_current(window: *mut c_void) -> bool;
     safe fn web_internals_release_held_frame();
     fn web_internals_rendering_update_holds_tasks_of(document: *mut c_void) -> bool;
-    fn web_internals_update_compositor_animations(window: *mut c_void);
     fn web_internals_run_empty_animation_style_update_for_testing(window: *mut c_void) -> bool;
-    fn web_internals_arm_compositor_animation_timers_for_testing(window: *mut c_void);
-    fn web_internals_fire_compositor_animation_wakeup_for_testing(window: *mut c_void, frame_time_ms: f64);
-    fn web_internals_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing(
-        window: *mut c_void,
-    );
     fn web_internals_request_reentrant_animation_style_flush_for_testing(window: *mut c_void, node: *mut c_void);
     fn web_internals_request_full_layout_tree_update(window: *mut c_void);
     fn web_internals_did_finish_test(window: *mut c_void, text: usize);
@@ -513,7 +505,6 @@ unsafe extern "C" {
     fn web_internals_set_page_focus(window: *mut c_void, has_focus: bool);
     safe fn web_internals_task_queue_length() -> u64;
     fn web_internals_canvas_color_scheme(window: *mut c_void) -> usize;
-    fn web_internals_viewport_overflow_x(window: *mut c_void) -> usize;
     fn web_internals_dictionary_lookup_at(window: *mut c_void, x: f64, y: f64) -> usize;
     safe fn web_internals_gc();
     safe fn web_internals_gc_young();
@@ -1119,13 +1110,10 @@ impl InputTraceRecord {
 }
 
 /// The dump of the layout tree of the node, whose own layout is not brought up to date.
-fn layout_tree_dump(node: &NodeCell) -> Utf16String {
-    // SAFETY: The node is live, and the callee gives up the string.
-    unsafe {
-        Utf16String::from_raw_owned(web_internals_dump_layout_tree(
-            core::ptr::from_ref(node).cast_mut().cast(),
-        ))
-    }
+fn dump_layout_tree(cx: impl dom_bindings::OnMainThread, node: &NodeCell) -> Utf16String {
+    // SAFETY: The node is live.
+    unsafe { web_internals_update_layout_of_hosted_documents(core::ptr::from_ref(node).cast_mut().cast()) };
+    render_state_testing::dump_layout_tree(cx, node).unwrap_or_else(|| Utf16String::from_ascii(b"(no layout node)"))
 }
 
 struct DisplayListDumpForChanges {
@@ -1156,7 +1144,7 @@ impl Internals {
         let document = document(cx);
         let dump_layout_tree = || {
             render_state_testing::update_layout(&*cx, document.cell());
-            layout_tree_dump(document.cell())
+            dump_layout_tree(&*cx, document.cell())
         };
 
         let incremental = dump_layout_tree();
@@ -1232,7 +1220,6 @@ impl Internals {
         define_on_report(cx, report, "owners", Value::from_object(owners));
         define_on_report(cx, report, "slots", Value::from_f64(memory.slots as f64));
         define_on_report(cx, report, "liveRows", Value::from_f64(memory.live_rows as f64));
-        define_on_report(cx, report, "layoutNodes", Value::from_f64(memory.layout_nodes as f64));
         Ok(of_world_of_call(cx, report))
     }
 
@@ -3484,8 +3471,12 @@ impl Internals {
         ))
     }
 
-    pub(crate) fn dump_layout_tree(&self, _: &BrandedCallContext<'_>, node: CppInterface) -> WebIdlResult<Utf16String> {
-        Ok(layout_tree_dump(node_of(&node)))
+    pub(crate) fn dump_layout_tree(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        node: CppInterface,
+    ) -> WebIdlResult<Utf16String> {
+        Ok(dump_layout_tree(cx, node_of(&node)))
     }
 
     pub(crate) fn dump_stacking_context_tree(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
@@ -3803,9 +3794,8 @@ impl Internals {
         Ok(unsafe { web_internals_rendering_update_holds_tasks_of(document.cell().as_ptr()) })
     }
 
-    pub(crate) fn update_compositor_animations(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe { web_internals_update_compositor_animations(self.window.as_ptr()) };
+    pub(crate) fn update_compositor_animations(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        web_animations::update_compositor_animations(cx, self.window.associated_document().cell());
         Ok(())
     }
 
@@ -3828,32 +3818,29 @@ impl Internals {
         Ok(unsafe { web_internals_run_empty_animation_style_update_for_testing(self.window.as_ptr()) })
     }
 
-    pub(crate) fn arm_compositor_animation_timers_for_testing(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe { web_internals_arm_compositor_animation_timers_for_testing(self.window.as_ptr()) };
+    pub(crate) fn arm_compositor_animation_timers_for_testing(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        web_animations::arm_compositor_animation_timers_for_testing(cx, self.window.associated_document().cell());
         Ok(())
     }
 
     pub(crate) fn fire_compositor_animation_wakeup_for_testing(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         frame_time_ms: f64,
     ) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe { web_internals_fire_compositor_animation_wakeup_for_testing(self.window.as_ptr(), frame_time_ms) };
+        let document = self.window.associated_document();
+        web_animations::fire_compositor_animation_wakeup_for_testing(cx, document.cell(), frame_time_ms);
         Ok(())
     }
 
     pub(crate) fn force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
     ) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe {
-            web_internals_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing(
-                self.window.as_ptr(),
-            );
-        }
+        web_animations::force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing(
+            cx,
+            self.window.associated_document().cell(),
+        );
         Ok(())
     }
 
@@ -3948,15 +3935,8 @@ impl Internals {
 
     pub(crate) fn dump_compositor_animations(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         let animations = render_state_testing::dump_compositor_animations(cx, associated_document(cx));
-        let (mut wakeup_is_armed, mut observation_is_armed) = (false, false);
-        // SAFETY: The window is live.
-        unsafe {
-            web_internals_compositor_animation_timers(
-                self.window.as_ptr(),
-                &mut wakeup_is_armed,
-                &mut observation_is_armed,
-            );
-        }
+        let (wakeup_is_armed, observation_is_armed) =
+            web_animations::armed_compositor_animation_timers(cx, self.window.associated_document().cell());
         let mut dump = animations.to_utf16().into_owned();
         if wakeup_is_armed {
             dump.extend("wakeup timer armed\n".encode_utf16());
@@ -4200,9 +4180,9 @@ impl Internals {
         Ok(unsafe { Utf16String::from_raw_owned(web_internals_canvas_color_scheme(self.window.as_ptr())) })
     }
 
-    pub(crate) fn viewport_overflow_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        // SAFETY: The window is live, and the callee gives up the string.
-        Ok(unsafe { Utf16String::from_raw_owned(web_internals_viewport_overflow_x(self.window.as_ptr())) })
+    pub(crate) fn viewport_overflow_x(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+        let value = render_state_testing::viewport_overflow_x(cx, document(cx).cell());
+        Ok(Utf16String::from_utf8(value))
     }
 
     pub(crate) fn message_port_pending_outgoing_message_count(

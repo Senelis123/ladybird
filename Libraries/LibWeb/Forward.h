@@ -18,7 +18,6 @@
 #include <LibURL/Forward.h>
 #include <LibWeb/Bindings/Forward.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
-#include <LibWeb/CSS/StyleRecordID.h>
 #include <LibWeb/Export.h>
 #include <LibWebCommon/Forward.h>
 
@@ -73,15 +72,6 @@ namespace Web::Painting {
 
 class BackingStore;
 enum class PaintCommandCacheMode : u8;
-
-}
-
-namespace Web::Animations {
-
-class Animatable;
-class AnimationRef;
-class EffectRef;
-class TimelineView;
 
 }
 
@@ -174,16 +164,6 @@ class SubtleCrypto;
 
 namespace Web::CSS {
 
-class CustomPropertyData;
-class ComputedValues;
-class ComputedStyleRecordView;
-class CSSStyleProperties;
-class RustDeclarationBlock;
-class CursorStyleValue;
-class Display;
-class PropertyNameAndID;
-class StyleComputer;
-
 enum class PropertyID : u16;
 
 enum class AbsoluteSize : u8;
@@ -207,7 +187,6 @@ enum class EastAsianWidth : u8;
 enum class FontDisplay : u8;
 enum class FontKerning : u8;
 enum class FontOpticalSizing : u8;
-enum class FontStyleKeyword : u8;
 enum class FontTech : u8;
 enum class FontVariantCaps : u8;
 enum class FontVariantEmoji : u8;
@@ -239,8 +218,6 @@ enum class TransitionBehavior : u8;
 enum class WritingMode : u8;
 
 class RustStyleValueHandle;
-struct ColorResolutionStyle;
-struct StyleProperty;
 
 using PaintOrderList = Array<PaintOrder, 3>;
 
@@ -267,13 +244,11 @@ namespace Web::DOM {
 
 class AbortController;
 class AbortSignal;
-class AbstractElement;
 class AbstractRange;
 class Attr;
 class CDATASection;
 class CharacterData;
 class Comment;
-class CommitMessages;
 class Document;
 class DocumentFragment;
 class DocumentObserver;
@@ -284,16 +259,13 @@ class EventHandler;
 class EventTarget;
 class NamedNodeMap;
 class Node;
-class NodeIdentity;
 class ParentNode;
-class Position;
 class ProcessingInstruction;
 class Range;
 class ShadowRoot;
 class Text;
 class XMLDocument;
 
-enum class QuirksMode;
 enum class StyleEnvironmentChange : u8;
 using UpdateLayoutReason = RustFFI::UpdateLayoutReason;
 
@@ -534,9 +506,6 @@ struct BegunRead;
 namespace Web::Layout {
 
 class ForcedReadScope;
-class Node;
-class NodeArena;
-class NodeWithStyle;
 
 using BegunRead = RustFFI::BegunRead;
 
@@ -573,12 +542,6 @@ struct NotificationData;
 
 }
 
-namespace Web::Painting {
-
-class BoxViewRepaintAccess;
-
-}
-
 namespace Web::PerformanceTimeline {
 
 class PerformanceEntry;
@@ -598,12 +561,6 @@ namespace Web::ReferrerPolicy {
 namespace Web::ResourceTiming {
 
 class PerformanceResourceTiming;
-
-}
-
-namespace Web::Selection {
-
-class Selection;
 
 }
 
@@ -660,7 +617,6 @@ class SVGGElement;
 class SVGGeometryElement;
 class SVGGraphicsElement;
 class SVGImageElement;
-class SVGLength;
 class SVGLineElement;
 class SVGMaskElement;
 class SVGMetadataElement;

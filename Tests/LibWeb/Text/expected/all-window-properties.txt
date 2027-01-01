@@ -634,6 +634,8 @@ UserActivation
 VTTCue
 VTTRegion
 ValidityState
+VideoColorSpace
+VideoFrame
 VideoPlaybackQuality
 VideoTrack
 VideoTrackList

@@ -11,6 +11,8 @@ use crate::css::style_compute::FfiLengthResolutionContext;
 use crate::dom::node_ref::NodeRef;
 use crate::fast_hash::FastMap;
 use crate::layout::used_transform;
+use crate::stage::MainThread;
+use crate::svg::ParsedPath;
 use crate::svg::marker::{MarkerVertex, SegmentDirection, line_direction, orient_subpath};
 use ak::unicode_utils::{is_utf16_high_surrogate, is_utf16_low_surrogate};
 use libgfx_rust::{FloatPoint, FloatRect, FloatSize};
@@ -479,6 +481,8 @@ pub(crate) struct RarerSvgAttributeFacts {
     /// The current translate of an `<svg>`, which pans the content of an outermost svg element.
     pub current_translate_x: f32,
     pub current_translate_y: f32,
+    /// The current scale of an `<svg>` that is the document element, which magnifies its content.
+    pub current_scale: f32,
     pub marker: SvgMarkerAttributes,
 }
 
@@ -621,6 +625,7 @@ static DEFAULT_RARER_SVG_ATTRIBUTE_FACTS: RarerSvgAttributeFacts = RarerSvgAttri
     view_box_aspect_ratio_denominator: CssPixels::from_raw(0),
     current_translate_x: 0.0,
     current_translate_y: 0.0,
+    current_scale: 1.0,
     marker: {
         const NO_LENGTH: FfiSvgLengthValue = FfiSvgLengthValue {
             value: 0.0,
@@ -1803,9 +1808,7 @@ impl SvgShapeGeometry {
         match attributes.geometry_kind {
             // NB: For <path>, use the original SVG commands. LibGfx can split arcs into several curves
             //     and merge consecutive moveto commands.
-            SVG_GEOMETRY_KIND_PATH => Self::svg_path_shape(style).map_or_else(Vec::new, |shape| {
-                shape.path.parsed().expect("a path() has parsed commands").vertices()
-            }),
+            SVG_GEOMETRY_KIND_PATH => path_commands(style).map_or_else(Vec::new, ParsedPath::vertices),
             SVG_GEOMETRY_KIND_LINE | SVG_GEOMETRY_KIND_POLYLINE | SVG_GEOMETRY_KIND_POLYGON => {
                 // NB: LibGfx's close() appends the polygon's starting point, which takes marker-end.
                 let points = path.points();
@@ -1850,43 +1853,27 @@ impl SvgShapeGeometry {
     }
 }
 
-/// A shape element whose geometry the DOM measures: the element, whose attributes name its shape, the computed style in
-/// `style`, and the size of the viewport the element sits in.
-#[repr(C)]
-pub struct FfiSvgGeometryElementShape {
-    pub element: NodeRef,
-    pub style: *const c_void,
-    pub viewport_size: FfiCssPixelSize,
+/// The commands of the path() that the `d` property of `style` has.
+pub(crate) fn path_commands(style: StyleValues<'_>) -> Option<&ParsedPath> {
+    SvgShapeGeometry::svg_path_shape(style)?.path.parsed()
 }
 
-impl FfiSvgGeometryElementShape {
-    /// What `measure` answers of the geometry the element draws, in the user units of its viewport, built by the same
-    /// shape builders layout uses, of the element's style, and of what its attributes give its geometry.
-    ///
-    /// # Safety
-    /// `element` must be live, `style` must point at the groups of a live style record, and the call must be made on
-    /// the main thread.
-    pub(crate) unsafe fn measure<R>(
-        &self,
-        measure: impl FnOnce(&libgfx_rust::path::Path, StyleValues<'_>, &SvgAttributeFacts) -> R,
-    ) -> R {
-        // SAFETY: Guaranteed by the caller.
-        let style = unsafe { crate::layout::node_data::LayoutStyleRef::from_raw(self.style) }
-            .expect("an SVG geometry element's style record is not null");
-        // SAFETY: Guaranteed by the caller.
-        let (geometry, points) = unsafe { crate::svg::geometry::shape_of(self.element) };
-        let shape_geometry = SvgShapeGeometry {
-            viewport_width: self.viewport_size.width,
-            viewport_height: self.viewport_size.height,
-        };
-        // SAFETY: Guaranteed by the caller.
-        let style = StyleValues::new(unsafe { style.view() });
-        measure(
-            &shape_geometry.path(&geometry, style, || Some(points)),
-            style,
-            &geometry,
-        )
-    }
+/// What `measure` answers of the geometry the shape element `element`, with the style `style` in a viewport of
+/// `viewport_size`, draws in the user units of the viewport, built by the same shape builders layout uses, and of what
+/// its attributes give its geometry.
+pub(crate) fn measure_shape<R>(
+    main_thread: &MainThread<'_>,
+    element: NodeRef,
+    style: StyleValues<'_>,
+    viewport_size: FfiCssPixelSize,
+    measure: impl FnOnce(&libgfx_rust::path::Path, &SvgAttributeFacts) -> R,
+) -> R {
+    let (geometry, points) = crate::svg::geometry::shape_of(main_thread, element);
+    let shape_geometry = SvgShapeGeometry {
+        viewport_width: viewport_size.width,
+        viewport_height: viewport_size.height,
+    };
+    measure(&shape_geometry.path(&geometry, style, || Some(points)), &geometry)
 }
 
 impl<'pass> SvgFormattingContext<'pass> {
@@ -3899,8 +3886,18 @@ impl<'pass> SvgFormattingContext<'pass> {
                 },
             );
             // https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__currentTranslate
-            // The current translate pans the content of the outermost svg element, after its viewBox transform.
+            // The current translate pans the content of the outermost svg element, after its viewBox transform and the
+            // current scale.
             if formatting_context::is_outermost_svg_box(&self.run.pass, self.run.box_) {
+                let current_scale = attributes.rarer().current_scale;
+                viewport_transform = FfiAffineTransform {
+                    a: viewport_transform.a * current_scale,
+                    b: viewport_transform.b * current_scale,
+                    c: viewport_transform.c * current_scale,
+                    d: viewport_transform.d * current_scale,
+                    e: viewport_transform.e * current_scale,
+                    f: viewport_transform.f * current_scale,
+                };
                 viewport_transform.e += attributes.rarer().current_translate_x;
                 viewport_transform.f += attributes.rarer().current_translate_y;
             }
@@ -4747,7 +4744,8 @@ pub(crate) fn svg_root_natural_size(
 }
 
 /// Overwrites the content size of the document element's `<svg>`, which the layout entry sized as the viewport in
-/// `cells`, with its styled width and height (from <svg width height ...>) where they are lengths.
+/// `cells`, with its styled width and height (from <svg width height ...>) where they are lengths or percentages of
+/// the size of the viewport.
 pub(crate) fn size_document_element_svg_from_its_width_and_height(
     pass: &LayoutPass<'_>,
     svg: Node,
@@ -4758,13 +4756,12 @@ pub(crate) fn size_document_element_svg_from_its_width_and_height(
     }
     // NOTE: If a height had not been provided by the svg element, it was set to the height of the container
     let style = StyleValues::for_node(pass, svg);
-    if style.width().is_length() {
-        cells.set_content_inline_size(style.width().to_px(CssPixels::default()));
+    if style.width().is_length_percentage() {
+        cells.set_content_inline_size(style.width().to_px(cells.content_inline_size()));
     }
-    if style.height().is_length() {
-        cells.set_content_block_size(style.height().to_px(CssPixels::default()));
+    if style.height().is_length_percentage() {
+        cells.set_content_block_size(style.height().to_px(cells.content_block_size()));
     }
-    // FIXME: In SVG 2, length can also be a percentage. We'll need to support that.
 }
 
 /// The intrinsic aspect ratio must be calculated using the following algorithm. If the algorithm returns null, then

@@ -20,7 +20,6 @@ use crate::dom::clone::{Cloning, clone_a_node};
 use crate::dom::document::is_temporary_document_for_fragment_parsing;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::as_element;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks::{HookException, IsSubtreeRoot};
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, set_needs_layout_tree_update};
@@ -37,7 +36,7 @@ use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::dom::slots::set_uses_document_style_sheets;
 use crate::dom::strings::BorrowedString;
 use crate::dom::trace::WrappableMember;
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::WeakNode;
 use crate::html::hyperlink::href_or_xlink_href_value;
 use crate::html::image_provider::SharedResourceRequestMember;
 use crate::html::microsyntaxes::code_units;
@@ -1023,12 +1022,10 @@ fn would_create_circular_reference_or_too_many_instances_from(
 
 /// Runs the steps of `use_element` for its preparation for its style computation, which clone its shadow tree anew
 /// where it waits for that.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_use_element_prepare_for_style_computation(use_element: EntryNode<'_>) {
-    let (mut main_thread, use_element) = use_element.enter();
+pub(crate) fn prepare_for_style_computation(main_thread: &mut MainThread<'_>, use_element: NodeRef) {
     if use_state(use_element).reclone_pending.get() {
         let to_clone = referenced_element(use_element);
-        clone_element_tree_as_our_shadow_tree(&mut main_thread, use_element, to_clone);
+        clone_element_tree_as_our_shadow_tree(main_thread, use_element, to_clone);
     }
 }
 
@@ -1142,7 +1139,7 @@ fn remove_from_use_elements_that_reference(main_thread: &mut MainThread<'_>, ele
 
 /// Has the element instances of `element`, an SVG element that changed, and the use elements that reference it, follow
 /// the change.
-pub(super) fn svg_element_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn svg_element_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     invalidate_element_instances(main_thread, element, ElementInstancesToInvalidate::All);
     update_use_elements_that_reference(main_thread, element);
 }

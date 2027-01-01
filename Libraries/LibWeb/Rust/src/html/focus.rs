@@ -24,10 +24,11 @@ use crate::css::state_invalidation::{
 };
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
+use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use crate::dom::cssom_view::{document_element, host_of, layout_node};
 use crate::dom::dispatch::relevant_window;
 use crate::dom::dispatch::{self, FocusEventAt, FocusEventType, retarget_node};
-use crate::dom::document::{UpdateLayoutReason, is_fully_active, update_layout_if_needed_for_node};
+use crate::dom::document::{UpdateLayoutReason, is_active, is_fully_active, update_layout_if_needed_for_node};
 use crate::dom::editability;
 use crate::dom::element::as_element;
 use crate::dom::element_core::ELEMENT_IS_INERT;
@@ -52,6 +53,7 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodeType;
+use crate::dom::node_directory::unique_id;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::node_ref::RawNodeRef;
 use crate::dom::node_ref::RawNullableNodeRef;
@@ -66,12 +68,15 @@ use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::slots;
 use crate::dom::slots::NodeListField;
 use crate::dom::top_layer;
+use crate::editing::document_editing;
+use crate::editing::document_editing::host_outside_user_agent_shadow_trees;
 use crate::html::body::body_element;
 use crate::html::date_time_fields;
 use crate::html::dialog;
 use crate::html::form_controls::is_actually_disabled;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::html_canvas_element::is_being_used_as_relevant_canvas_fallback_content;
+use crate::html::html_element::input_method_context_changed;
 use crate::html::hyperlink;
 use crate::html::image::area_has_rendered_associated_image;
 use crate::html::inertness::{content_blocker_may_change_visibility, modal_dialogs};
@@ -101,8 +106,8 @@ use crate::svg;
 unsafe extern "C" {
     /// Runs the steps for the focused area of `document` before it changes.
     fn web_dom_document_will_change_focused_area(document: NonNull<NodeCell>);
-    /// Runs the steps for the focused area of `document` once it changed.
-    fn web_dom_document_did_change_focused_area(document: NonNull<NodeCell>);
+    /// Tells the accessibility tree of the page of `document` that the node with the ID has the focus.
+    fn web_dom_document_accessibility_focus_changed(document: NonNull<NodeCell>, node_id: i64);
     fn web_html_document_allow_focus(document: RawNodeRef) -> bool;
 }
 
@@ -863,20 +868,6 @@ fn is_sequential_focus_navigation_focusable_area(main_thread: &mut MainThread<'_
 pub(crate) fn tabindex_value(main_thread: &MainThread<'_>, element: NodeRef) -> Option<i32> {
     let element = as_element(main_thread, element);
     parse_integer_units(attribute(element, ak::fly_string_raw!("tabindex"))?.units())
-}
-
-/// Whether `node` is inert, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_is_inert(node: EntryNode<'_>) -> bool {
-    let (_, node) = node.enter();
-    is_inert(node)
-}
-
-/// See [`is_focusable`], for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_is_focusable(node: EntryNode<'_>) -> bool {
-    let (mut main_thread, node) = node.enter();
-    is_focusable(&mut main_thread, node)
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
@@ -1708,8 +1699,51 @@ pub(crate) fn set_focused_area(
     if let Some(focused_element) = focused_area.filter(|area| area.is_element()) {
         run_focus_change_steps(main_thread, focused_element, true);
     }
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_did_change_focused_area(document.cell().into()) };
+
+    document.document_core().reset_cursor_blink_cycle();
+    request_document_repaint(main_thread, document, DisplayListInvalidation::PaintCommands);
+    report_accessibility_focus(main_thread, document);
+    document_editing::did_focus(main_thread, document, focused_area);
+    if node_navigable(document).is_some() {
+        input_method_context_changed(document);
+    }
+}
+
+fn report_accessibility_focus(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // Tell the accessibility tree which node has the focus — once an assistive technology reads the tree. The first
+    // tree it gets already marks the focused node (AccessibilityNodeData::is_focused), so staying quiet until then
+    // loses nothing. Gecko, WebKit, and Blink also skip this until an assistive technology turns accessibility on:
+    // nsFocusManager::FireFocusOrBlurEvent() checks GetAccService(), Document::setFocusedElement() checks
+    // existingAXObjectCache(), and Document::NotifyFocusedElementChanged() checks ExistingAXObjectCache().
+    if !document.document_core().accessibility_interested() {
+        return;
+    }
+
+    // The node with the focus is the focused element while an element has it (or the host of a user agent shadow root
+    // it's in, since the tree leaves those out), and the document element — the tree's root — once nothing does.
+    // activeElement falls back to body then, but body isn't focused; Gecko, WebKit, and Blink all put the focus on the
+    // document instead (FocusManager::FocusedDOMNode(), AXObjectCache::focusedObjectForPage(), AXObjectCacheImpl::
+    // FocusedNode()), and the bridges hand the AT the document root when no node is focused.
+    let focused_node = match focused_area(document).filter(|area| area.is_element()) {
+        Some(area) => Some(host_outside_user_agent_shadow_trees(area)),
+        None => document_element(document),
+    };
+    // Only the top-level traversable's active document reports: the accessibility tree is built from that document
+    // alone (it doesn't descend into iframes yet), so a same-process iframe document's focused element — or its
+    // root, once nothing in it is focused — would name a node the tree doesn't have, and the bridges would drop the
+    // focus altogether. Focus moving into an iframe reports the iframe element instead, which the focus update steps
+    // focus in the top-level document in the same pass. Gecko (FocusManager::FocusedDOMNode()) and WebKit
+    // (AXObjectCache::focusedObjectForPage() asks the focused frame) report the innermost focused node, since their
+    // trees include the child documents; Blink gives each document its own AXObjectCacheImpl, and the browser
+    // stitches the iframe's tree under the iframe element.
+    if let Some(focused_node) = focused_node
+        && is_top_level_document(document)
+        && is_active(document)
+    {
+        let node_id = unique_id(main_thread, focused_node);
+        // SAFETY: The document is live.
+        unsafe { web_dom_document_accessibility_focus_changed(document.cell().into(), node_id) };
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#register-an-autofocus-candidate
@@ -2373,7 +2407,16 @@ pub(crate) fn run_focus_update_steps(
                     designate_document_viewport_as_focused_area(main_thread, entry);
                 } else if focused_area(document) != Some(entry) {
                     transition.restore_focus_state_for_focusability_check();
-                    if is_focusable_area(main_thread, entry) {
+                    // INTEROP: A container that has focus somewhere in its content navigable is the focused area of its
+                    //          document in other engines even if it is inert, and so no focusable area. Its content
+                    //          navigable's active document isn't inert then.
+                    let is_inert_container_with_focus_inside = |main_thread: &mut MainThread<'_>| {
+                        index > 0
+                            && entry.class_id().is_a(NodeClassId::NavigableContainer)
+                            && is_inert(entry)
+                            && is_being_rendered(main_thread, entry)
+                    };
+                    if is_focusable_area(main_thread, entry) || is_inert_container_with_focus_inside(main_thread) {
                         set_focus_changed_during_ongoing_navigation(main_thread, entry, true);
 
                         // 2. Designate entry as the focused area of the document.
@@ -3352,10 +3395,5 @@ pub(crate) fn publish_is_in_focused_text_control(
     let (Some(style_node), Some(host)) = (read.core().style_node_id(), read.document_core().style_engine_host()) else {
         return;
     };
-    // A node that is not in the focused text control is published as such only once a layout tree exists, before which
-    // nothing has published that it is.
-    if !is_in_focused_text_control && !host.host_tables().has_layout_arena() {
-        return;
-    }
     crate::layout::layout_changes::set_identity_in_focused_text_control(host, style_node, is_in_focused_text_control);
 }

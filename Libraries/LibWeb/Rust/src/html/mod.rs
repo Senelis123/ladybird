@@ -6,6 +6,7 @@
 
 //! The steps of HTML elements that Rust runs, see dom/element_steps.rs.
 
+pub(crate) mod accessibility_actions;
 pub(crate) mod accessibility_changes;
 pub(crate) mod accessibility_data;
 pub(crate) mod accessibility_testing;
@@ -28,6 +29,7 @@ pub(crate) mod button;
 pub(crate) mod close_watcher;
 pub(crate) mod color_well;
 pub(crate) mod constraint_validation;
+mod content_viewport;
 pub mod context_menu;
 pub mod cursor;
 pub mod custom_element_algorithms;
@@ -84,7 +86,7 @@ pub(crate) mod image_button;
 pub mod image_hooks;
 pub mod image_provider;
 pub(crate) mod inertness;
-pub(crate) mod inner_text;
+pub mod inner_text;
 pub(crate) mod input;
 pub(crate) mod input_activation;
 pub(crate) mod input_attributes;
