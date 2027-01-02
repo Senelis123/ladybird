@@ -19,6 +19,7 @@
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
+#include <AK/Time.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
@@ -40,7 +41,6 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/DocumentReadyState.h>
-#include <LibWeb/HTML/GlobalEventHandlers.h>
 #include <LibWeb/HTML/PaintConfig.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/ScriptRegistry.h>
@@ -50,10 +50,10 @@
 #include <LibWeb/Painting/Forward.h>
 #include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/ValueParserRustFFI.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/Bindings/Document.h>
 #include <LibWebCommon/Bindings/NavigationType.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
+#include <LibWebCommon/CSS/PseudoElement.h>
 #include <LibWebCommon/DOM/AncestorOrigins.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
@@ -62,6 +62,7 @@
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
+#include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 
 namespace Web {
@@ -244,6 +245,9 @@ public:
     bool has_flown_style_update() const { return m_document_core.style_update_flags & RustFFI::DOCUMENT_STYLE_UPDATE_HAS_FLOWN; }
     // Restyle the elements whose style computed from what `changes` names of the document's environment.
     void record_style_environment_change(StyleEnvironmentChange changes);
+
+    // The device pixels per CSS pixel of the page, which the zoom of the containers around the document multiplies.
+    double device_pixels_per_css_pixel() const;
     void update_layout(UpdateLayoutReason);
     [[nodiscard]] bool layout_is_up_to_date() const;
     bool reads_layout_as_it_flew() const { return m_document_core.reads_layout_as_it_flew; }
@@ -277,7 +281,6 @@ public:
     HTML::ScriptRegistry const& script_registry() const { return m_script_registry; }
 
     bool in_quirks_mode() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_IN_QUIRKS_MODE; }
-    bool in_limited_quirks_mode() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::InLimitedQuirksMode); }
 
     // The used `color-scheme` of the element referencing this document, when it is an SVG being
     // used as an image. `prefers-color-scheme` inside such a document answers with it rather than
@@ -319,9 +322,6 @@ public:
 
     void set_window(HTML::Window&);
 
-    GC::Ptr<HTML::WindowProxy const> default_view() const;
-    GC::Ptr<HTML::WindowProxy> default_view();
-
     Utf16FlyString const& content_type() const { return m_document_core.content_type; }
     void set_content_type(Utf16FlyString content_type) { m_document_core.content_type = move(content_type); }
 
@@ -359,10 +359,7 @@ public:
     // destroyed, or its active document, or a document's navigable or unload counter.
     static void invalidate_full_activity();
 
-    void set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots allow_declarative_shadow_roots);
-
-    GC::Ref<HTML::History> history();
-    GC::Ref<HTML::History> history() const;
+    void set_history_index_and_length(u64 index, u64 length);
 
     bool hidden() const;
     // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
@@ -438,7 +435,6 @@ public:
     void set_policy_container(NonnullRefPtr<HTML::PolicyContainer>);
 
     Vector<GC::Root<HTML::Navigable>> descendant_navigables() const;
-    Vector<GC::Root<HTML::Navigable>> inclusive_descendant_navigables() const;
     Vector<GC::Root<HTML::Navigable>> ancestor_navigables() const;
     Vector<GC::Root<HTML::Navigable>> document_tree_child_navigables() const;
 
@@ -590,7 +586,6 @@ public:
     bool content_blocking_enabled() const;
 
     GC::Ptr<HTML::CustomElementRegistry> custom_element_registry() const;
-    void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
 
     Optional<ContainerDocumentOrigins> const& container_document_origins() const { return m_container_document_origins; }
     void set_container_document_origins(Optional<ContainerDocumentOrigins> origins) { m_container_document_origins = move(origins); }
@@ -708,6 +703,7 @@ private:
 
     Core::SharedVersion m_cookie_version { Core::INVALID_SHARED_VERSION };
     Optional<Core::SharedVersionIndex> m_cookie_version_index;
+    Optional<UnixDateTime> m_cookie_expiry;
     Utf16String m_cookie;
 
     Vector<GC::Ref<GC::Cell>> m_web_extension_contexts;

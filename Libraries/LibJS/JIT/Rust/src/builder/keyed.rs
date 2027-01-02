@@ -380,7 +380,15 @@ impl<'a> GraphBuilder<'a, '_> {
                         builder.end_hot_path(slow_paths, &[element]);
                         return;
                     }
-                    let (storage, bound) = builder.element_storage_and_bound(kind, address);
+                    // A read that checks for holes already handles the empty slots past the length.
+                    // Check only the capacity where the guard excludes shared storage, which can
+                    // still hold elements after a truncation.
+                    let (storage, bound) = if conditions[case] == BranchCondition::ElementsKind(ElementsKind::Holey) {
+                        let capacity = builder.emit(Op::LoadElementsCapacity, &[address], Some(Repr::Int32));
+                        (address, capacity)
+                    } else {
+                        builder.element_storage_and_bound(kind, address)
+                    };
                     let (inside, outside) = builder.branch_both_ways(BranchCondition::IndexInBounds, &[index, bound]);
                     builder.block = outside;
                     let zero = builder.int32_constant(0);
@@ -783,6 +791,10 @@ impl<'a> GraphBuilder<'a, '_> {
             Some(index) => (self.constant(value::int32(index)), 0),
             None => (self.read(key)?, short_name),
         };
+        if test == PropertyTest::Any {
+            self.embed(self.runtime.array_prototype);
+            self.embed(self.runtime.object_prototype);
+        }
         Ok(self.emit(
             Op::ProbeHasProperty { test, short_name },
             &[object, key],

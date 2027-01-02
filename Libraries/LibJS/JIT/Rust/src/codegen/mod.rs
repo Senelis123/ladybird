@@ -30,7 +30,6 @@ mod call_stub;
 mod entry;
 pub mod lowering_info;
 pub use arrays::MAX_INPUT_VALUES;
-pub use call::DIRECT_CALL_MAX_INPUTS;
 pub use call::DIRECT_CALL_TEMPS;
 
 /// Where a node finds an input that may be an immediate.
@@ -738,7 +737,6 @@ impl CodeDump<'_> {
                 (runtime.jit_exit, "libjs_jit_exit"),
                 (runtime.finish_direct_call, "libjs_jit_finish_direct_call"),
                 (runtime.finish_async_call, "libjs_jit_finish_async_call"),
-                (runtime.to_boolean, "asm_helper_to_boolean"),
                 (runtime.strictly_equals, "asm_helper_strictly_equals"),
                 (runtime.heap_region_base, "js_heap_region_base"),
                 (
@@ -1345,6 +1343,19 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         }
     }
 
+    /// Tests two tagged values for equality. Either operand can come first in the comparison.
+    fn branch_on_tagged_equality(&mut self, condition: Condition, lhs: Gpr, node: NodeId, index: usize, target: Label) {
+        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        if let Some(address) = self.input_address(node, index) {
+            self.masm.branch64_memory(condition, &address, lhs, target);
+            return;
+        }
+        match self.input_value(node, index) {
+            InputValue::Register(rhs) => self.masm.branch64(condition, lhs, rhs, target),
+            InputValue::Constant(bits) => self.branch64_value(condition, lhs, bits, target),
+        }
+    }
+
     fn frame_field(&self, offset: u32) -> StoreAddress {
         StoreAddress::outside_heap(Address::new(self.pinned.frame, offset as i32))
     }
@@ -1899,6 +1910,19 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         }
     }
 
+    /// The address of an input that can stay in its slot, if it is in one.
+    fn input_address(&self, node: NodeId, index: usize) -> Option<Address> {
+        match self.allocation.inputs(node)[index] {
+            Location::Stack(slot) => Some(*self.spill_address(slot)),
+            Location::Frame(slot) => {
+                // The frame register must still hold the compiled function's frame.
+                debug_assert!(!self.publishes_frames(node));
+                Some(*self.frame_home_address(self.pinned.frame, slot))
+            }
+            Location::Register(_) | Location::Constant(..) => None,
+        }
+    }
+
     fn input(&self, node: NodeId, index: usize) -> Gpr {
         match self.allocation.inputs(node)[index] {
             Location::Register(register) => match register_of(register) {
@@ -2096,8 +2120,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::CheckNumber => self.emit_check_number(node_id),
             Op::CheckNoAlias => {
                 let exit = self.exit_site(node_id);
-                self.masm
-                    .branch64(Condition::Equal, self.input(node_id, 0), self.input(node_id, 1), exit);
+                self.branch_on_tagged_equality(Condition::Equal, self.input(node_id, 1), node_id, 0, exit);
             }
             Op::CheckIdentityComparable => self.emit_check_identity_comparable(node_id),
             Op::BoxInt32 => {
@@ -2185,8 +2208,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 }
             }
             Op::CheckBounds => self.emit_check_bounds(node_id, Condition::AboveOrEqual, Condition::BelowOrEqual),
-            Op::CheckLoopLimit => self.emit_check_bounds(node_id, Condition::Above, Condition::Below),
+            Op::CheckLoopLimit | Op::CheckSliceLimit => {
+                self.emit_check_bounds(node_id, Condition::Above, Condition::Below);
+            }
             Op::CheckBothBounds => self.emit_check_both_bounds(node_id),
+            Op::CheckTypedArrayBounds => self.emit_check_typed_array_bounds(node_id),
             Op::LoadElementAt { kind } => self.emit_load_element_at(node_id, *kind),
             Op::StoreElementAt { kind } => self.emit_store_element_at(node_id, *kind),
             Op::LoadDataViewValue { element } => self.emit_load_data_view_value(node_id, *element),
@@ -2216,11 +2242,9 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     InputValue::Constant(bits) => self.masm.compare64_imm_set(condition, output, lhs, bits as i64),
                 }
             }
-            Op::ToBoolean => {
-                self.masm.call_absolute(self.runtime.to_boolean);
-            }
-            Op::PrimitiveToString | Op::CallIntrinsic { .. } | Op::ToObject | Op::ArrayCreate => {
+            Op::TryAwait | Op::PrimitiveToString | Op::CallIntrinsic { .. } | Op::ToObject | Op::ArrayCreate => {
                 let function = match node.op {
+                    Op::TryAwait => self.runtime.try_await,
                     Op::PrimitiveToString => self.runtime.primitive_to_string,
                     Op::CallIntrinsic { intrinsic } => (self.runtime.helper_calls.0)(intrinsic),
                     Op::ToObject => self.runtime.to_object,
@@ -2343,11 +2367,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 if_true,
                 if_false,
             } => self.emit_branch(node_id, *condition, *if_true, *if_false),
-            Op::BranchTruthy {
-                if_true,
-                if_false,
-                fallback,
-            } => self.emit_branch_truthy(node_id, *if_true, *if_false, *fallback),
             Op::BranchOnPc { pc, if_true, if_false } => {
                 let input = self.input(node_id, 0);
                 let label = self.label(*if_true);
@@ -3299,6 +3318,13 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         let when = |condition: Condition| if invert { condition.invert() } else { condition };
         let scratch = self.pinned.scratch;
         match condition {
+            BranchCondition::Truthy => {
+                let low_bits = self.masm.new_label();
+                self.emit_truthiness(input, low_bits, self.label(if_true), self.label(if_false));
+                self.masm.bind(low_bits);
+                self.masm
+                    .branch_test32(when(Condition::NonZero), input, u32::MAX, target);
+            }
             BranchCondition::Bool => self.masm.branch_test64(when(Condition::NonZero), input, 1, target),
             BranchCondition::Int32(comparison) => {
                 let condition = when(speculation::int32_condition(comparison));
@@ -3316,10 +3342,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             BranchCondition::TaggedEquals { equal } => {
                 let condition = when(if equal { Condition::Equal } else { Condition::NotEqual });
-                match self.input_value(node, 1) {
-                    InputValue::Register(rhs) => self.masm.branch64(condition, input, rhs, target),
-                    InputValue::Constant(bits) => self.branch64_value(condition, input, bits, target),
-                }
+                self.branch_on_tagged_equality(condition, input, node, 1, target);
             }
             BranchCondition::Undefined => {
                 self.masm
@@ -3425,7 +3448,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 );
             }
             BranchCondition::NoInheritedElements => {
-                self.emit_branch_on_no_inherited_elements(node, input, target, invert);
+                self.emit_branch_on_no_inherited_elements(input, self.temp(node, 0), target, invert);
             }
             BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => {
                 self.emit_branch_on_array_with_realm_array_prototype_and_no_named_properties(
@@ -3522,17 +3545,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         if !invert {
             self.jump_to(if_false);
         }
-    }
-
-    fn emit_branch_truthy(&mut self, node: NodeId, if_true: BlockId, if_false: BlockId, fallback: BlockId) {
-        let input = self.input(node, 0);
-        let (true_label, false_label, fallback_label) =
-            (self.label(if_true), self.label(if_false), self.label(fallback));
-        let low_bits = self.masm.new_label();
-        self.emit_truthiness(input, low_bits, true_label, false_label, fallback_label);
-        self.masm.bind(low_bits);
-        self.masm.branch_test32(Condition::NonZero, input, u32::MAX, true_label);
-        self.jump_to(if_false);
     }
 
     // Generic nodes.

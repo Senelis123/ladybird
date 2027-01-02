@@ -39,21 +39,14 @@
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
-#include <LibWeb/HTML/HTMLBodyElement.h>
-#include <LibWeb/HTML/HTMLDialogElement.h>
-#include <LibWeb/HTML/HTMLFieldSetElement.h>
-#include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLOptGroupElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
-#include <LibWeb/HTML/HTMLTemplateElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
-#include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
@@ -69,13 +62,7 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/AttributeNames.h>
-#include <LibWeb/SVG/SVGAElement.h>
-#include <LibWeb/SVG/SVGMaskElement.h>
-#include <LibWeb/SVG/SVGPatternElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
-#include <LibWeb/SVG/SVGTextPositioningElement.h>
-#include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/Bindings/CSS.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
@@ -107,26 +94,6 @@ Element::Element(RustMadePrefix prefix)
 void Element::synchronize_all_attributes() const
 {
     synchronize_style_attribute();
-}
-
-// Defined in Bindings/Rust/src/trusted_types/trusted_type_policy.rs.
-extern "C" u8 web_rust_trusted_types_get_trusted_types_compliant_attribute_value(Node* element, size_t attribute_name, size_t attribute_ns, size_t value, size_t* string);
-
-bool RustAttributeHooks::trusted_types_compliant_attribute_value(RustFFI::HookException* exception, Node* node, QualifiedName::Impl* name_parts, size_t value, size_t* verified_value)
-{
-    // OPTIMIZATION: Where no require-trusted-types-for directive was ever made, every value is compliant.
-    if (!ContentSecurityPolicy::Directives::Directive::a_require_trusted_types_for_directive_was_made()) {
-        *verified_value = Utf16String::from_raw(value).into_raw();
-        return true;
-    }
-
-    // NB: The result is 0 for the compliant value, 1 for a pending exception, and 2 for the message of a TypeError.
-    auto result = web_rust_trusted_types_get_trusted_types_compliant_attribute_value(node, name_parts->local_name.raw_identity(), name_parts->namespace_.has_value() ? name_parts->namespace_->raw_identity() : 0, value, verified_value);
-    if (result == 1)
-        store_hook_exception(*exception, WebIDL::PendingJavaScriptException {});
-    else if (result == 2)
-        store_hook_exception(*exception, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::adopt_raw(*verified_value) });
-    return result == 0;
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
@@ -246,26 +213,6 @@ void Element::request_fullscreen_for_webdriver(GC::Ref<WebIDL::Promise> promise)
     web_page_request_fullscreen_for_webdriver(*this, *promise);
 }
 
-void Element::for_each_attribute(Function<void(Utf16FlyString, Utf16String)> callback) const
-{
-    synchronize_all_attributes();
-    for (size_t index = 0; index < m_element_core.data.size(); ++index) {
-        auto name = m_element_core.data.at(index).name.as_string();
-        auto value = m_element_core.data.at(index).value;
-        callback(move(name), move(value));
-    }
-}
-
-void Element::for_each_attribute(Function<void(QualifiedName, Utf16String)> callback) const
-{
-    synchronize_all_attributes();
-    for (size_t index = 0; index < m_element_core.data.size(); ++index) {
-        auto name = m_element_core.data.at(index).name;
-        auto value = m_element_core.data.at(index).value;
-        callback(move(name), move(value));
-    }
-}
-
 size_t Element::attribute_list_size() const
 {
     synchronize_all_attributes();
@@ -278,29 +225,12 @@ ReadonlySpan<Element::Attribute> Element::attribute_list() const
     return m_element_core.data.span();
 }
 
-Optional<CSS::PseudoElement> Element::associated_shadow_host_pseudo_element() const
-{
-    auto pseudo_element_plus_one = RustFFI::rust_dom_element_associated_shadow_host_pseudo_element_plus_one(this);
-    if (pseudo_element_plus_one == 0)
-        return {};
-    return static_cast<CSS::PseudoElement>(pseudo_element_plus_one - 1);
-}
-
 Optional<Utf16FlyString> Element::name() const
 {
     auto name = get_attribute_ns({}, HTML::AttributeNames::name);
     if (!name.has_value() || name->is_empty())
         return {};
     return Utf16FlyString::from_utf16(name->utf16_view());
-}
-
-// https://dom.spec.whatwg.org/#element-html-uppercased-qualified-name
-Utf16FlyString const& Element::html_uppercased_qualified_name() const
-{
-    // This is allowed by the spec: "User agents could optimize qualified name and HTML-uppercased qualified name by storing them in internal slots."
-    if (namespace_uri() != Namespace::HTML || document().document_type() != Document::Type::HTML)
-        return qualified_name();
-    return m_element_core.qualified_name.ascii_uppercased_as_string();
 }
 
 // NB: A plain HTML element can run the rest of its removing steps in Rust, see Rust/src/dom/steps.rs.

@@ -221,6 +221,7 @@ impl RenderState {
                 may_have_auto_content_visibility: arena.may_have_auto_content_visibility(),
                 may_skip_contents: arena.may_skip_contents(),
                 may_have_position_options: arena.may_have_position_options(),
+                may_lay_out_boxes_by_scrolled_anchors: arena.may_lay_out_boxes_by_scrolled_anchors(),
                 may_have_default_scroll_shift_anchor: arena.has_default_scroll_shift_anchor(),
             },
             selector_attribute_value_text_requirements_version: engine
@@ -393,6 +394,7 @@ pub(crate) struct ArenaFacts {
     pub(crate) may_skip_contents: bool,
     /// Whether a box was laid out with position options, or has a last successful position option.
     pub(crate) may_have_position_options: bool,
+    pub(crate) may_lay_out_boxes_by_scrolled_anchors: bool,
     /// Whether a box was ever laid out with a default anchor box.
     pub(crate) may_have_default_scroll_shift_anchor: bool,
 }
@@ -698,6 +700,23 @@ impl ChangeQueue {
 
     fn moves(&self) -> Moves {
         self.moves.get()
+    }
+
+    /// Whether a write set aside marks the box of the row `row`, or the box `marked_box`, for layout.
+    fn sets_aside_layout_of(
+        &self,
+        row: crate::layout::node_data::NodeSlotId,
+        marked_box: crate::layout::tree_update_marks::MarkedBox,
+    ) -> bool {
+        use crate::layout::layout_changes::LayoutChange;
+        use crate::layout::tree_update_marks::MarkedBox;
+        self.set_aside.borrow().iter().any(|change| match change {
+            ArenaChange::Layout(LayoutChange::SetNeedsLayoutUpdate { node }) => *node == row,
+            ArenaChange::Layout(LayoutChange::MarkBox { target, marks }) => {
+                marks.layout_update && (*target == marked_box || *target == MarkedBox::Row(row))
+            }
+            _ => false,
+        })
     }
 
     /// Notes what `change`, a write queued, may move.

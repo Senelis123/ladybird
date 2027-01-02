@@ -29,7 +29,10 @@ use super::tree_update_marks::{
     render_state_layout_tree_update_marks_need_build, render_state_needs_layout_tree_update,
 };
 use super::{ArenaHandle, LayoutNodeArena};
-use crate::animations::animated_style_updates::{needs_animated_style_update, note_layout_tree_build};
+use crate::animations::animated_style_updates::{
+    has_animations_resolving_transform_percentages, needs_animated_style_update, note_layout_tree_build,
+    resample_transforms_of_resized_boxes,
+};
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect};
 use crate::css::style::engine_calls::{
     evaluate_size_containers_needing_evaluation_after_layout, has_size_containers_needing_evaluation_after_layout,
@@ -41,6 +44,7 @@ use crate::css::style::style_update::update_style;
 use crate::css::style::transaction;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_value::StyleValueData;
+use crate::dom::cssom_view::page_scales;
 use crate::dom::cssom_view::report_clamped_scroll_offset;
 use crate::dom::cssom_view::viewport_scroll_offset;
 use crate::dom::document_highlights::update_highlights_after_layout_commit;
@@ -54,9 +58,9 @@ use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::top_layer::{has_pending_top_layer_changes, process_pending_top_layer_changes};
 use crate::html::html_image_element::images_did_set_viewport_rect;
 use crate::html::navigable_container::{is_top_level_document, node_navigable};
-use crate::layout::layout_changes::relayout_position_options_after_scroll;
+use crate::layout::layout_changes::relayout_anchored_boxes_after_scroll;
 use crate::painting::host::FfiNodeIdentity;
-use crate::painting::paint_changes::set_viewport_scroll_offset;
+use crate::painting::paint_changes::{publish_device_pixels_per_css_pixel, set_viewport_scroll_offset};
 use crate::painting::recording_slot::FlightLicense;
 use crate::painting::style_queries::is_abstract_image;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
@@ -277,13 +281,14 @@ fn prepare_layout_tree_build(
 }
 
 /// Refreshes every structure derived from committed layout results, shared by the partial and full layout paths so
-/// neither can forget one. `layout_tree_changed` says whether the round built the tree.
+/// neither can forget one. `layout_tree_changed` says whether the round built the tree. Answers whether the layout has
+/// the next style update sample animations again.
 fn after_layout_commit(
     main_thread: &mut MayRunScript<'_>,
     host: &DocumentHost,
     read: &BegunRead,
     layout_tree_changed: bool,
-) {
+) -> bool {
     let document = document_of(host);
     // The round that committed the layout prepared it for rendering, but for the visual contexts, which update next.
     host.paint_preparation().visual_contexts_need_update.set(true);
@@ -317,6 +322,7 @@ fn after_layout_commit(
         });
         *host.host_tables().boxes_with_auto_content_visibility.borrow_mut() = boxes;
     }
+    resample_transforms_of_resized_boxes(main_thread, document, host, read)
 }
 
 /// Hands the boxes the tree builds of the update stamped the image resources they are owed,
@@ -364,7 +370,7 @@ fn attach_owed_image_resources(main_thread: &mut MainThread, host: &DocumentHost
                 row,
                 document,
                 image,
-                paint_timing_element_of_generated_image(host, owed, node, generator, generated_for),
+                paint_timing_element_of_generated_image(host, row, owed, node, generator, generated_for),
             )
         {
             document.document_core().owed_image_arrived.set(true);
@@ -388,6 +394,7 @@ fn attach_owed_image_resources(main_thread: &mut MainThread, host: &DocumentHost
 /// is from the content of an element or pseudo-element.
 fn paint_timing_element_of_generated_image(
     host: &DocumentHost,
+    row: NodeSlotId,
     owed: OwedImageResources,
     node: Option<NodeRef>,
     generator: Option<NodeRef>,
@@ -399,7 +406,8 @@ fn paint_timing_element_of_generated_image(
             generator,
             image: GeneratedImage::Content(_),
             ..
-        } => PaintTimingElement::of_box(None, host.engine_memo().style_nodes.node(generator), generated_for),
+        } => PaintTimingElement::of_box(None, host.engine_memo().style_nodes.node(generator), generated_for)
+            .map(|element| element.for_generated_content(row)),
         OwedImageResources::GeneratedImage { .. } => None,
     }
 }
@@ -1260,7 +1268,8 @@ pub(crate) fn run_layout_update(
     let main_thread = &mut main_thread.with_host(host);
     let running = &host.host_tables().update_layout_running;
     assert!(!running.replace(true), "a layout update is already running");
-    relayout_position_options_after_scroll(host);
+    publish_device_pixels_per_css_pixel(host, page_scales(document_of(host)).device_pixels_per_css_pixel);
+    relayout_anchored_boxes_after_scroll(host);
     update_layout(main_thread, host, read, collects_inspection_data);
     attach_owed_image_resources(main_thread, host, read);
     assert!(running.replace(false), "no layout update is running");
@@ -1277,7 +1286,8 @@ pub(crate) fn let_first_layout_round_fly(
     license: &FlightLicense,
 ) -> FirstLayoutRoundFlight {
     let main_thread = &mut main_thread.with_host(host);
-    relayout_position_options_after_scroll(host);
+    publish_device_pixels_per_css_pixel(host, page_scales(document_of(host)).device_pixels_per_css_pixel);
+    relayout_anchored_boxes_after_scroll(host);
     // NB: A read that finds the round unbegun has it skipped, but where an element may remember its size, that is the
     //     one this round gives it.
     let keeps_unbegun_round = crate::css::style::engine_calls::may_have_elements_remembering_size(host, read);
@@ -1331,8 +1341,11 @@ fn fly_first_round(
     }
     let round = next_round(main_thread, document_host, read, facts, false);
     // A build may ask for another pass, for list item counters to be reconciled, or for the images of the boxes it
-    // builds, and a size container that the round resizes restyles what its queries decide.
-    let may_not_be_the_last = round.rebuilds_tree || may_have_styles_decided_by_size_containers(document_host, read);
+    // builds, and a size container that the round resizes restyles what its queries decide, as an animated box that it
+    // resizes may be transformed otherwise.
+    let may_not_be_the_last = round.rebuilds_tree
+        || may_have_styles_decided_by_size_containers(document_host, read)
+        || has_animations_resolving_transform_percentages(document);
     crate::render_state::fly(document_host, crate::render_state::FrameJob::Round(round), license);
     if may_not_be_the_last {
         FirstLayoutRoundFlight::FliesAndMayNotBeTheLast
@@ -1376,17 +1389,20 @@ fn take_flown_layout_in(main_thread: &mut MayRunScript<'_>, document_host: &Docu
     {
         return false;
     }
-    match answer.end {
+    let samples_animations_again = match answer.end {
         LayoutRoundEnd::Built { .. } | LayoutRoundEnd::NeedsDocumentStyle => return false,
         LayoutRoundEnd::PartialLayout => after_layout_commit(main_thread, document_host, read, rebuilds_tree),
         LayoutRoundEnd::FullLayout => {
-            after_layout_commit(main_thread, document_host, read, true);
+            let samples_animations_again = after_layout_commit(main_thread, document_host, read, true);
             evaluate_size_containers_needing_evaluation_after_layout(main_thread, document, document_host, read);
+            samples_animations_again
         }
-    }
-    // The style written since the round flew is the next layout update's; only container queries the layout decides
-    // restyle what the round laid out.
-    !resized_size_container && !has_size_containers_needing_evaluation_after_layout(document_host, read)
+    };
+    // The style written since the round flew is the next layout update's; only container queries the layout decides, and
+    // animated transforms of boxes it resized, restyle what the round laid out.
+    !resized_size_container
+        && !samples_animations_again
+        && !has_size_containers_needing_evaluation_after_layout(document_host, read)
 }
 
 fn update_layout(

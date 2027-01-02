@@ -24,7 +24,6 @@
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/TagNames.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
@@ -61,14 +60,10 @@ class WEB_API AK_COMPACT_EMPTY_BASES Element
 
 public:
     Utf16FlyString const& qualified_name() const { return m_element_core.qualified_name.as_string(); }
-    Utf16FlyString const& html_uppercased_qualified_name() const;
 
     Utf16FlyString const& local_name() const { return m_element_core.qualified_name.local_name(); }
 
     Utf16FlyString const& lowercased_local_name() const { return m_element_core.qualified_name.lowercased_local_name(); }
-
-    // NOTE: This is for the JS bindings
-    Utf16FlyString const& tag_name() const { return html_uppercased_qualified_name(); }
 
     Optional<Utf16FlyString> const& prefix() const { return m_element_core.qualified_name.prefix(); }
 
@@ -96,11 +91,7 @@ public:
     // The element's attributes in order, borrowed until they next change.
     ReadonlySpan<Attribute> attribute_list() const;
 
-    void for_each_attribute(Function<void(QualifiedName, Utf16String)>) const;
-    void for_each_attribute(Function<void(Utf16FlyString, Utf16String)>) const;
     void synchronize_all_attributes() const;
-
-    Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element() const;
 
     void request_fullscreen_for_webdriver(GC::Ref<WebIDL::Promise>);
 
@@ -140,15 +131,8 @@ private:
         RustFFI::ElementCore m_element_core;
     };
 
-    friend struct RustAttributeHooks;
     friend struct RustNodeObjectHooks;
     friend class RustDOMHooks;
-};
-
-// The callbacks of the attribute algorithms in libweb_rust (see Rust/src/dom/attributes.rs), which DOM::Node registers
-// with the other DOM hooks.
-struct RustAttributeHooks {
-    static bool trusted_types_compliant_attribute_value(RustFFI::HookException*, Node*, QualifiedName::Impl*, size_t value, size_t* verified_value);
 };
 
 }

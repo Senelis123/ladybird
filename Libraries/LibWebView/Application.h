@@ -135,6 +135,12 @@ public:
 
     static BrowserOptions const& browser_options() { return the().m_browser_options; }
     static RequestServerOptions const& request_server_options() { return the().m_request_server_options; }
+    // The proxies that requests go through: those that an extension set, or else those of the environment.
+    static HTTP::ProxyConfiguration const& proxy_configuration()
+    {
+        auto const& set_by_extension = the().m_proxy_configuration_set_by_extension;
+        return set_by_extension.has_value() ? *set_by_extension : request_server_options().proxy_configuration;
+    }
     static WebContentOptions& web_content_options() { return the().m_web_content_options; }
 
     struct HelperProcessPaths {
@@ -163,7 +169,8 @@ public:
     // Loads the extension in the directory, which must be an absolute path, and starts its background page.
     ErrorOr<NonnullRefPtr<Extension>, String> load_extension(StringView directory);
     // Stops the extension with the ID: its popups and the tabs that show its pages close, without a prompt to unload,
-    // its ports, messages and listeners go away, and requests that wait for it go on as if it had none. A tab that is
+    // its ports, messages and listeners go away, and requests that wait for it go on as if it had none, except that
+    // those that wait for the proxy it chooses fail. A tab that is
     // still on its way to a page of the extension stays, and the load of that page fails, as for any page of an
     // extension that is not loaded. Its pages in frames of other pages stay, as do its content scripts in their
     // documents, but none of them can use its API any more. Its UUID and the storage it keeps stay.
@@ -600,7 +607,6 @@ public:
 
     bool devtools_enabled() const { return m_devtools; }
     Optional<u16> bound_devtools_port() const { return m_bound_devtools_port; }
-    void dump_cookies() const;
     void crash_compositor_process();
     bool has_compositor_process() const { return m_compositor_client; }
 
@@ -956,6 +962,12 @@ private:
     // Whether the extensions that load now do so as the browser starts.
     bool m_loads_extensions_at_start { false };
     bool m_network_prediction_enabled { true };
+    bool m_webrtc_may_use_network { true };
+    void update_proxy_configuration_set_by_extension();
+    Optional<HTTP::ProxyConfiguration> m_proxy_configuration_set_by_extension;
+    bool m_proxy_configuration_may_have_changed { false };
+    // Whether an extension is unloaded only to load again at once.
+    bool m_extension_loads_again { false };
     // The extensions whose background pages wait for start_extension_background_page_for_testing().
     HashTable<String> m_extensions_held_from_start_for_testing;
     // The popup that each tab has open, by the ID of the tab's view.

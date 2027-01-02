@@ -85,7 +85,7 @@ use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferr
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::promise::{Promise, PromiseState, RejectionOperation};
+use crate::runtime::promise::{FastPathCaller, Promise, PromiseState, RejectionOperation};
 use crate::runtime::promise_jobs::PromiseJob;
 use crate::runtime::property_descriptor::DescriptorFieldCache;
 use crate::runtime::property_key::PropertyKey;
@@ -192,7 +192,8 @@ pub type HostEnqueuePromiseJob = fn(&Vm, PromiseJob, Option<Gc<Realm>>);
 pub type HostMakeJobCallback = fn(&Vm, Gc<FunctionObject>) -> Gc<JobCallback>;
 
 /// Whether the host's promise job queue is empty, which the synchronous await fast path checks.
-pub type HostPromiseJobQueueIsEmpty = fn(&Vm) -> bool;
+/// A JIT helper may only ask hosts that can answer without running code or allocating.
+pub type HostPromiseJobQueueIsEmpty = fn(&Vm, FastPathCaller) -> bool;
 
 /// HostSystemUTCEpochNanoseconds ( global ), which hosts may override.
 pub type HostSystemUTCEpochNanoseconds = fn(&Vm, &Object) -> SignedBigInteger;
@@ -297,7 +298,7 @@ pub(crate) fn default_host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: 
     vm.enqueue_promise_job(job, realm);
 }
 
-pub(crate) fn default_host_promise_job_queue_is_empty(vm: &Vm) -> bool {
+pub(crate) fn default_host_promise_job_queue_is_empty(vm: &Vm, _: FastPathCaller) -> bool {
     vm.job_queues().promise_jobs.borrow().is_empty()
 }
 
@@ -591,6 +592,8 @@ pub struct CachedStrings {
     pub boolean: Gc<PrimitiveString>,
     pub bigint: Gc<PrimitiveString>,
     pub function: Gc<PrimitiveString>,
+    pub fulfilled: Gc<PrimitiveString>,
+    pub rejected: Gc<PrimitiveString>,
     pub object_Object: Gc<PrimitiveString>,
     pub object_Undefined: Gc<PrimitiveString>,
     pub object_Null: Gc<PrimitiveString>,
@@ -1019,6 +1022,8 @@ impl Vm {
             boolean: create_interned("boolean"),
             bigint: create_interned("bigint"),
             function: create_interned("function"),
+            fulfilled: create_interned("fulfilled"),
+            rejected: create_interned("rejected"),
             object_Object: create_interned("[object Object]"),
             object_Undefined: create_interned("[object Undefined]"),
             object_Null: create_interned("[object Null]"),
@@ -1743,7 +1748,7 @@ impl Vm {
         let mut realm = None;
         let mut code_runs = false;
         self.for_each_stack_frame_top_to_bottom(|frame| {
-            if frame.function.is_none() && frame.executable.is_none() {
+            if !frame.runs_code() {
                 return ControlFlow::Continue(());
             }
             code_runs = true;
@@ -2349,7 +2354,7 @@ impl Vm {
         self.running_promise_jobs.set(true);
         let job_queues = self.job_queues();
         while !self.interrupt_requested() {
-            let Some(job) = job_queues.promise_jobs.borrow_mut(self).pop_front() else {
+            let Some(job) = job_queues.promise_jobs.pop_front() else {
                 break;
             };
             let _ = job.run(self);
@@ -2368,7 +2373,7 @@ impl Vm {
         // - FIXME: Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is invoked. If realm is not null, each time job is invoked the implementation must perform implementation-defined steps
         //          such that scriptOrModule is the active script or module at the time of job's invocation.
         // - Jobs must run in the same order as the HostEnqueuePromiseJob invocations that scheduled them.
-        self.job_queues().promise_jobs.borrow_mut(self).push_back(job);
+        self.job_queues().promise_jobs.push_back(job);
     }
 
     pub fn run_queued_finalization_registry_cleanup_jobs(&self) {
@@ -2726,22 +2731,36 @@ impl Vm {
 
     // 9.4.1 GetActiveScriptOrModule ( ), https://tc39.es/ecma262/#sec-getactivescriptormodule
     pub fn get_active_script_or_module(&self) -> ScriptOrModule {
+        self.active_script_or_module_visible_to(self.current_realm())
+    }
+
+    /// GetActiveScriptOrModule(), as code of the realm sees it.
+    pub fn active_script_or_module_visible_to(&self, observer: Option<Gc<Realm>>) -> ScriptOrModule {
         // 1. If the execution context stack is empty, return null.
         if self.running_execution_context().is_none() {
             return ScriptOrModule::Empty;
         }
 
-        // 2. Let ec be the topmost execution context on the execution context stack whose ScriptOrModule component is not null.
+        // 2. Let executionContext be the topmost execution context on the execution context stack whose ScriptOrModule
+        //    component is not null.
+        // AD-HOC: Skip the scripts of isolated realms, whose URLs the observer must not see.
         let mut script_or_module = ScriptOrModule::Empty;
         self.for_each_execution_context_top_to_bottom(|execution_context| {
-            script_or_module = execution_context.script_or_module();
-            if matches!(script_or_module, ScriptOrModule::Empty) {
+            let candidate = execution_context.script_or_module();
+            let script_realm = match candidate {
+                ScriptOrModule::Empty => return ControlFlow::Continue(()),
+                ScriptOrModule::Script(script) => script.realm(),
+                ScriptOrModule::Module(module) => module.realm(),
+            };
+            if observer.is_some_and(|observer| script_realm.is_isolated_from(observer)) {
                 return ControlFlow::Continue(());
             }
+            script_or_module = candidate;
             ControlFlow::Break(())
         });
 
-        // 3. If no such execution context exists, return null. Otherwise, return ec's ScriptOrModule.
+        // 3. If no such execution context exists, return null.
+        // 4. Return executionContext's ScriptOrModule.
         script_or_module
     }
 
@@ -3086,6 +3105,11 @@ pub struct StackFrame<'a> {
 }
 
 impl StackFrame<'_> {
+    /// Whether the frame is of a function or a script, rather than an execution context that the host runs steps in.
+    pub fn runs_code(&self) -> bool {
+        self.function.is_some() || self.executable.is_some()
+    }
+
     /// The executable whose source the frame is in, or none for a frame that runs no bytecode.
     fn executable_with_source(&self) -> Option<Gc<Executable>> {
         // NB: Builtins written in JavaScript show up like other builtins, without a position in their source.

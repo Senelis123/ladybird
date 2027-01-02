@@ -134,6 +134,8 @@ impl FrameField {
 /// What `Op::Branch` tests its inputs for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchCondition {
+    /// Is the tagged input truthy?
+    Truthy,
     /// The input is a `Repr::Bool`.
     Bool,
     /// The input is a tagged value: is it `undefined` or `null`?
@@ -694,12 +696,11 @@ define_ops! {
         KeepOwnEnvironments,
         /// The `IsCallable` bytecode: a boolean value telling whether input 0 is a function object.
         IsCallable,
-        /// Truthiness of the tagged input 0 as a `Repr::Bool`, computed by the
-        /// runtime's `to_boolean` helper. This is the slow path of `BranchTruthy`.
-        ToBoolean,
         /// `String(value)` of the primitive input 0, through the runtime:
         /// ToString, but the descriptive string of a symbol, or the empty value on overflow.
         PrimitiveToString,
+        /// Value of a fulfilled await that may continue in this frame, or the empty value.
+        TryAwait,
         /// The builtin `intrinsic` of the `this` value input 0 and the
         /// arguments in the other inputs, of the kinds and representations its
         /// `HelperCall` says, through its runtime helper.
@@ -752,10 +753,8 @@ define_ops! {
         /// where its slow paths materialize them.
         ///
         /// The node's inputs are the callee, the `this` value and the arguments,
-        /// in registers or as constants (see `codegen::DIRECT_CALL_MAX_INPUTS`), or with
-        /// `stores_operands`, all of the instruction's operands (callee, `this`,
-        /// arguments) anywhere, which its code stores to their frame slots before
-        /// it reads them from there.
+        /// wherever the register allocator left them. With `stores_operands`,
+        /// the node stores them to their frame slots and reads them from there.
         /// The node's value is the call's result. Without inputs (for operands
         /// holding an arguments object the code never created), the node reads
         /// its operands from the frame and writes the result there, like a
@@ -780,7 +779,10 @@ define_ops! {
         /// lightweight frame the interpreter's `Call` fast path builds for raw
         /// native functions. Other callees go through the `Generic` slow path.
         /// `inlined_frame_bytes`, `stores_operands` and the inputs are like
-        /// `CallDirect`'s, but with the `this` value.
+        /// those of a direct call, except that a native call can also take
+        /// the arguments straight from spill slots and the compiled
+        /// function's frame. Calls without inlined frames check the callee
+        /// before this node.
         ///
         /// For a `CallConstruct` instruction, the node constructs its call
         /// feedback's `NativeCallTarget`, whose entry constructs it, in that
@@ -977,9 +979,15 @@ define_ops! {
         CheckBounds,
         /// Exits unless the unsigned limit (input 0) is at most the unsigned count (input 1).
         CheckLoopLimit,
+        /// Like `CheckLoopLimit`, but a failure only disables guards for
+        /// indices relative to the start of the loop.
+        CheckSliceLimit,
         /// Like `CheckBounds`, with two counts, the `Repr::Int32` inputs 1 and
         /// 2, which the index must both be below.
         CheckBothBounds,
+        /// Like `CheckBounds`, comparing the index (input 0) directly with
+        /// the cached length of the typed array at the address in input 1.
+        CheckTypedArrayBounds,
         /// Element input 1 (a `Repr::Int32` index, which must be below the
         /// object's `LoadElementsLength` and `LoadElementsCapacity`, or its
         /// `LoadTypedArrayLength`) of the object at the `Repr::Pointer` input 0,
@@ -1290,13 +1298,6 @@ define_ops! {
             condition: BranchCondition,
             if_true: BlockId,
             if_false: BlockId,
-        },
-        /// Branches on the truthiness of the tagged input 0. Booleans and int32
-        /// values are tested inline; everything else continues at `fallback`.
-        BranchTruthy {
-            if_true: BlockId,
-            if_false: BlockId,
-            fallback: BlockId,
         },
         /// Continues at `if_true` if the `Repr::Int32` input 0 equals `pc`, and
         /// at `if_false` otherwise.
@@ -1871,7 +1872,7 @@ impl<'z> Op<'z> {
     #[inline]
     pub fn successors(&self) -> Successors<'z> {
         let inline = |blocks: &[BlockId]| {
-            let mut inline = [BlockId(0); 3];
+            let mut inline = [BlockId(0); 2];
             inline[..blocks.len()].copy_from_slice(blocks);
             Successors::Inline {
                 blocks: inline,
@@ -1883,11 +1884,6 @@ impl<'z> Op<'z> {
             Op::Branch { if_true, if_false, .. } | Op::BranchOnPc { if_true, if_false, .. } => {
                 inline(&[*if_true, *if_false])
             }
-            Op::BranchTruthy {
-                if_true,
-                if_false,
-                fallback,
-            } => inline(&[*if_true, *if_false, *fallback]),
             Op::ShapeSwitch { targets, .. } | Op::Int32Switch { targets, .. } => Successors::Cases(targets),
             _ => inline(&[]),
         }
@@ -1901,15 +1897,6 @@ impl<'z> Op<'z> {
             Op::Branch { if_true, if_false, .. } | Op::BranchOnPc { if_true, if_false, .. } => {
                 visit(*if_true);
                 visit(*if_false);
-            }
-            Op::BranchTruthy {
-                if_true,
-                if_false,
-                fallback,
-            } => {
-                visit(*if_true);
-                visit(*if_false);
-                visit(*fallback);
             }
             Op::ShapeSwitch { targets, .. } | Op::Int32Switch { targets, .. } => {
                 for block in *targets {
@@ -1929,15 +1916,6 @@ impl<'z> Op<'z> {
                 *if_true = map(*if_true);
                 *if_false = map(*if_false);
             }
-            Op::BranchTruthy {
-                if_true,
-                if_false,
-                fallback,
-            } => {
-                *if_true = map(*if_true);
-                *if_false = map(*if_false);
-                *fallback = map(*fallback);
-            }
             Op::ShapeSwitch { targets, .. } | Op::Int32Switch { targets, .. }
                 if targets.iter().any(|block| map(*block) != *block) =>
             {
@@ -1952,7 +1930,7 @@ impl<'z> Op<'z> {
 /// those of jumps and branches inline, and the cases of switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Successors<'z> {
-    Inline { blocks: [BlockId; 3], count: u8 },
+    Inline { blocks: [BlockId; 2], count: u8 },
     Cases(&'z [BlockId]),
 }
 

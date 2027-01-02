@@ -170,7 +170,6 @@ class Comment;
 class Document;
 class DocumentFragment;
 class DocumentObserver;
-class DocumentType;
 class Element;
 class Event;
 class EventHandler;
@@ -251,12 +250,6 @@ class FileList;
 
 }
 
-namespace Web::Geolocation {
-
-struct GeolocationPositionResult;
-
-}
-
 namespace Web::Geometry {
 
 class DOMMatrix;
@@ -283,48 +276,24 @@ class DocumentState;
 class DOMStringList;
 class EventLoop;
 class FormAssociatedTextControlElement;
-class History;
 class HistoryExecutor;
 class HTMLAnchorElement;
 class HTMLAreaElement;
-class HTMLBodyElement;
-class HTMLBRElement;
-class HTMLButtonElement;
 class HTMLCanvasElement;
-class HTMLDataListElement;
-class HTMLDialogElement;
 class HTMLDivElement;
 class HTMLElement;
 class HTMLEmbedElement;
-class HTMLFieldSetElement;
 class HTMLFormElement;
 class HTMLFrameElement;
-class HTMLHeadElement;
-class HTMLHtmlElement;
 class HTMLIFrameElement;
 class HTMLImageElement;
 class HTMLInputElement;
-class HTMLLabelElement;
-class HTMLLegendElement;
 class HTMLMediaElement;
-class HTMLMetaElement;
 class HTMLObjectElement;
-class HTMLOptGroupElement;
 class HTMLOptionElement;
-class HTMLParagraphElement;
 class HTMLParser;
-class HTMLSelectElement;
 class HTMLSlotElement;
-class HTMLSummaryElement;
-class HTMLTableCaptionElement;
-class HTMLTableCellElement;
-class HTMLTableColElement;
-class HTMLTableElement;
-class HTMLTableRowElement;
-class HTMLTableSectionElement;
-class HTMLTemplateElement;
 class HTMLTextAreaElement;
-class HTMLTitleElement;
 class HTMLVideoElement;
 class ImageBitmap;
 class LocalNavigable;
@@ -338,11 +307,9 @@ struct NavigationAPIMethodTracker;
 class NavigationObserver;
 class OffscreenCanvas;
 class RemoteNavigable;
-class RemoteWindow;
 class ScriptRegistry;
 class SessionHistoryEntry;
 class SharedWorkerGlobalScope;
-class Storage;
 class Window;
 class WindowEnvironmentSettingsObject;
 class WindowProxy;
@@ -406,12 +373,6 @@ class PerformanceNavigationTiming;
 
 }
 
-namespace Web::NotificationsAPI {
-
-struct NotificationData;
-
-}
-
 namespace Web::PerformanceTimeline {
 
 class PerformanceEntry;
@@ -448,10 +409,7 @@ class ReadRequest;
 namespace Web::SVG {
 
 class SVGElement;
-class SVGForeignObjectElement;
 class SVGImageElement;
-class SVGMaskElement;
-class SVGPatternElement;
 class SVGSVGElement;
 
 }
@@ -468,9 +426,6 @@ namespace Web::WebIDL {
 
 class CallbackType;
 class DOMException;
-
-template<typename ValueType>
-class ExceptionOr;
 
 class Promise;
 

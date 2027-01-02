@@ -23,6 +23,7 @@
 #include <LibCamera/Forward.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/Forward.h>
+#include <LibGC/Function.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
 #include <LibGfx/Bitmap.h>
@@ -35,7 +36,6 @@
 #include <LibGfx/Size.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Forward.h>
-#include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibHTTP/Header.h>
 #include <LibIPC/ChannelEnd.h>
 #include <LibIPC/Forward.h>
@@ -43,7 +43,6 @@
 #include <LibRequests/CacheState.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
-#include <LibScreenCapture/DisplayCaptureRequest.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Bindings/AgentType.h>
@@ -59,7 +58,6 @@
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/TokenizedFeatures.h>
 #include <LibWeb/Loader/FileRequest.h>
-#include <LibWeb/MediaClient/Forward.h>
 #include <LibWeb/Page/PageCursor.h>
 #include <LibWeb/Painting/ChromeMetrics.h>
 #include <LibWebCommon/Bindings/Navigation.h>
@@ -71,7 +69,6 @@
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/FileSystem/FileSystemRequest.h>
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
-#include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
@@ -81,14 +78,12 @@
 #include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
-#include <LibWebCommon/HTML/InputMode.h>
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/HTML/PostedMessageDescriptor.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
 #include <LibWebCommon/HTML/ResourceRequestSettings.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/SelectItem.h>
-#include <LibWebCommon/HTML/UserActivationConsumption.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
 #include <LibWebCommon/HTML/WebViewHints.h>
@@ -102,22 +97,16 @@
 #include <LibWebCommon/Page/MediaContextMenu.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/PendingDialog.h>
-#include <LibWebCommon/Page/PointerLockResponse.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
-#include <LibWebCommon/Page/SpellingError.h>
 #include <LibWebCommon/Page/TextEditingCommand.h>
-#include <LibWebCommon/Page/TextReplacement.h>
-#include <LibWebCommon/Page/Translation.h>
 #include <LibWebCommon/Page/ViewportIsFullscreen.h>
-#include <LibWebCommon/Page/WritingSuggestion.h>
 #include <LibWebCommon/Permissions/Permissions.h>
 #include <LibWebCommon/PixelUnits.h>
 #include <LibWebCommon/ServiceWorker/CacheStorageTypes.h>
 #include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 #include <LibWebCommon/StorageAPI/StorageEndpoint.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
-#include <LibWebCommon/WebAuthentication/AuthenticatorMessages.h>
 #include <LibWebCommon/WebExtensions/ExtensionViewType.h>
 #include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <LibWebCommon/WebView/DictionaryLookup.h>
@@ -158,18 +147,6 @@ enum class ScreenshotOrigin : u8 {
 enum class HubWillReply : u8 {
     No,
     Yes,
-};
-
-// What the input method of the platform needs to know of the page.
-struct InputMethodState {
-    Optional<DevicePixelRect> caret_rect {};
-    bool is_enabled { false };
-    bool is_sensitive { false };
-    HTML::InputMode input_mode { HTML::InputMode::Text };
-    i32 cursor { 0 };
-    i32 anchor { 0 };
-    Utf16String text_before_cursor {};
-    Utf16String text_after_cursor {};
 };
 
 class WEB_API Page final : public GC::Cell {
@@ -225,21 +202,30 @@ public:
     HTML::VisibilityState system_visibility_state() const { return m_system_visibility_state; }
     void set_system_visibility_state(HTML::VisibilityState visibility_state) { m_system_visibility_state = visibility_state; }
     bool top_level_traversable_has_user_attention() const;
-    void notify_document_about_user_activation(HTML::CrossProcessId document_id);
     void unfullscreen_descendant_documents(Vector<GC::Root<HTML::Navigable>> const&);
-    // Makes a container of a navigable that another process hosts fullscreen, and the containers above it. Answers the ID
-    // of the navigable whose container yet another process holds, if any.
-    Optional<HTML::CrossProcessId> fullscreen_container(HTML::NavigableContainer&, Fullscreen::RequestType);
+    // Makes a container of a navigable that another process hosts fullscreen, and the containers above it. Answers whether
+    // yet another process holds one of those, which is then asked to go on.
+    bool fullscreen_container(HTML::NavigableContainer&, HTML::CrossProcessId requesting_navigable_id, Fullscreen::RequestType);
+
+    // A frozen page stands still while the other pages of the process go on: no task, timer, callback or animation frame
+    // of its documents runs, and its input events wait. Its documents hear a freeze event first. Once the page goes on,
+    // they hear a resume event before anything that has waited happens. A page that is discarded goes without it.
+    // To be called from a task without a document, since one with a document of the page would wait as well.
+    // https://wicg.github.io/page-lifecycle/#frozenness-state
+    // FIXME: Script of the page still runs for tasks that were queued without a document, for what the UI process asks of
+    //        the page directly, such as the choice in the menu of a select element, and for calls from other pages.
+    // FIXME: Media elements and workers of the page go on, unlike in the specification. Only what they tell the page waits.
+    // NB: This freezes the documents that this process hosts. The frames of a tab that another process hosts belong to a
+    //     page of that process.
+    void freeze();
+    void resume();
+    bool is_frozen() const { return m_frozenness != Frozenness::Unfrozen; }
+    bool holds_microtasks() const { return m_frozenness == Frozenness::Frozen; }
 
     void discard();
     bool has_been_discarded() const { return m_has_been_discarded; }
 
     HTML::HistoryExecutor& history_executor();
-
-    void set_has_picture_in_picture_support(bool);
-    void did_open_picture_in_picture_window(Gfx::IntSize);
-    void picture_in_picture_window_did_resize(Gfx::IntSize);
-    void picture_in_picture_window_did_close(bool pause_video);
 
     GC::Ptr<HTML::Navigable> focused_navigable() const;
     GC::Ptr<HTML::LocalNavigable> hosted_focused_navigable() const;
@@ -251,7 +237,7 @@ public:
     bool perform_accessibility_action(UniqueNodeID, StringView action, WebView::AccessibilityActionValue const&);
 
     // Brings the layout of the document with the focus up to date.
-    InputMethodState input_method_state();
+    void update_input_method_state();
     void update_focused_navigable(GC::Ptr<HTML::Navigable>);
     void focused_navigable_changed_in_another_page(HTML::CrossProcessId);
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
@@ -290,10 +276,6 @@ public:
 
     EventResult handle_keydown(Web::KeyEvent const&);
     EventResult handle_keyup(Web::KeyEvent const&);
-
-    void handle_gamepad_connected(Gamepad::GamepadDescription const&);
-    void handle_gamepad_updated(Gamepad::GamepadState const&);
-    void handle_gamepad_disconnected(Gamepad::GamepadHandle);
 
     Gfx::Palette palette() const;
     CSSPixelRect web_exposed_screen_area() const;
@@ -341,7 +323,6 @@ public:
 
     bool enable_primary_paste() const { return m_enable_primary_paste; }
     void set_enable_primary_paste(bool b) { m_enable_primary_paste = b; }
-    void update_primary_selection();
 
     // Whether the UI process replaces self-signed certificate error pages with trust prompts.
     bool offers_to_trust_self_signed_certificates() const { return m_offers_to_trust_self_signed_certificates; }
@@ -408,44 +389,13 @@ public:
     void dismiss_dialog(GC::Ref<GC::Function<void()>> on_dialog_closed);
     void accept_dialog(GC::Ref<GC::Function<void()>> on_dialog_closed);
 
-    void color_picker_update(u64 request_id, Optional<Color> picked_color, HTML::ColorPickerUpdateState state);
-
     // Has the client show the items below the element, in the drop-down box that already shows if the ID is 0.
     CSSPixelRect request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items, CSSPixelRect target_rect, CSSPixels item_font_size, u64 request_id);
 
-    using SpellCheckRequest = GC::Ref<GC::Function<void(Vector<SpellingError>)>>;
-    void set_spell_checking_available(bool available);
-    // NB: The bindings translate the documents of the page, see Bindings/Rust/src/page/translation.rs.
-    using TranslationCallback = GC::Ref<GC::Function<void(Optional<Vector<TranslationRun>>)>>;
-    TranslationLanguageSample translation_language_sample();
-    void start_translation(String const& source_language, String const& target_language);
-    void stop_translation();
-    using WritingSuggestionRequest = GC::Ref<GC::Function<void(Optional<WritingSuggestion>)>>;
-    void set_writing_suggestions_available(bool available);
-    using TextReplacementRequest = GC::Ref<GC::Function<void(Optional<TextReplacement>)>>;
-    void receive_geolocation_position(u64 request_id, Geolocation::GeolocationPositionResult const&);
+    void cancel_geolocation_position_request();
 
-    // Asks the UI process to have the user select a display to capture for the document, of the kinds of surface given,
-    // of which there is at least one, and says whether the page wants the cursor in the frames. A grant names the
-    // session that the process may open streams of on its connection to its ScreenCaptureServer, and never the source.
-    using DisplayCaptureOutcome = Variant<ScreenCapture::DisplayCaptureGrant, ScreenCapture::DisplayCaptureDenial>;
-    using DisplayCaptureCallback = GC::Ref<GC::Function<void(DisplayCaptureOutcome)>>;
-    void request_display_capture(HTML::CrossProcessId requesting_document_id, ScreenCapture::SelectionOptions, bool show_cursor, DisplayCaptureCallback);
-
-    // What the UI process reports back about a notification that it was asked to show.
-    enum class NotificationReport : u8 {
-        Shown,
-        FailedToShow,
-        Clicked,
-        Closed,
-    };
-    void receive_notification_report(u64 notification_id, NotificationReport);
-
-    // https://w3c.github.io/geolocation/#dfn-emulated-position-data
-    // NB: The top-level traversable's, which the UI process tells every page representing it.
-    void set_emulated_position_data(Geolocation::GeolocationPositionResult const*);
-
-    void handle_media_session_action(Bindings::MediaSessionAction, Optional<double> seek_offset = {}, Optional<double> seek_time = {}, Optional<bool> fast_seek = {});
+    // Has Rust handle a message of WebContentServer about this page.
+    void handle_message_from_browser(IPC::FfiRawMessage);
 
     void restore_all_media_element_video_sinks();
     void detach_all_media_element_video_sinks_after_compositor_lost();
@@ -489,11 +439,7 @@ public:
     };
     void record_context_menu_request(Badge<EventHandler>, ContextMenuRequest);
     void clear_context_menu_request() { m_context_menu_request.clear(); }
-    void replace_context_menu_misspelling(Utf16String const& replacement);
-    void accept_spelling_word(Utf16String const& word);
-    void forget_accepted_spelling_words();
 
-    void did_complete_spelling_menu_action_for_testing(String const& menu);
     Optional<ContextMenuRequest> take_context_menu_request();
 
     // The routing decisions this process makes for input events, which a test can trace.
@@ -504,9 +450,6 @@ public:
     void copy_context_menu_image();
 
     using MediaContextMenu = Web::MediaContextMenu;
-    void run_media_context_menu_action(MediaContextMenuAction);
-    void set_media_context_menu_playback_rate(double);
-    void set_picture_in_picture_window_controls_in_use(bool);
 
     static void set_autoplay_settings(HTML::AutoplayPolicy, OrderedHashMap<String, HTML::AutoplayPolicy> const& site_policies);
 
@@ -529,22 +472,6 @@ public:
 
     bool pdf_viewer_supported() const { return m_pdf_viewer_supported; }
 
-    struct FindInPageQuery {
-        Utf16String string {};
-        CaseSensitivity case_sensitivity { CaseSensitivity::CaseInsensitive };
-        bool highlight_all_matches { false };
-        bool dim_page { false };
-    };
-    struct FindInPageResult {
-        size_t current_match_index { 0 };
-        Optional<size_t> total_match_count {};
-    };
-    // These values match FindInPageStep in Bindings/Rust/src/page/find_in_page.rs.
-    enum class FindInPageStep : u8 {
-        NextMatch,
-        PreviousMatch,
-        End,
-    };
     // Mirrors FindInPageDim in Bindings/Rust/src/page/find_in_page.rs.
     struct FindInPageDim {
         bool is_dimmed { false };
@@ -552,8 +479,6 @@ public:
         float opacity { 0 };
         float current_match_scale { 1 };
     };
-    FindInPageResult find_in_page(FindInPageQuery const&);
-    FindInPageResult continue_find_in_page(FindInPageStep);
     FindInPageDim find_in_page_dim(DOM::Document const&) const;
     void stop_dimming_for_find_in_page();
 
@@ -571,11 +496,7 @@ public:
     // DOCUMENT_HAS_MUTATION_LISTENER.
     void update_documents_with_mutation_listeners();
 
-    void container_fullscreen_complete(HTML::CrossProcessId hosted_root_id);
-    void container_unfullscreen_complete(HTML::CrossProcessId hosted_root_id);
-
     void set_viewport_is_fullscreen(ViewportIsFullscreen);
-    void did_deny_fullscreen_window();
 
 private:
     DOM::Node* node_for_accessibility(UniqueNodeID) const;
@@ -593,6 +514,7 @@ private:
     void own_dialog_closed();
     void run_steps_after_dialog_closed();
     void finish_discarding();
+    Vector<GC::Root<DOM::Document>> fully_active_hosted_documents() const;
 
     GC::Ref<PageClient> m_client;
     // What the page asked its client for, see Bindings/Rust/src/page/state.rs.
@@ -623,6 +545,16 @@ private:
     size_t m_local_roots_left_to_discard { 0 };
 
     HTML::VisibilityState m_system_visibility_state { HTML::VisibilityState::Hidden };
+
+    enum class Frozenness : u8 {
+        Unfrozen,
+        // The documents hear the freeze event. Their microtasks still run, as those of the listeners do.
+        Freezing,
+        Frozen,
+    };
+    void set_frozenness(Frozenness);
+    Frozenness m_frozenness { Frozenness::Unfrozen };
+    bool m_had_system_focus_when_frozen { false };
 
     GC::Ref<HTML::HistoryExecutor> m_history_executor;
 
@@ -715,6 +647,15 @@ public:
     virtual bool is_connection_open() const = 0;
     virtual bool has_focus() const { return true; }
     virtual void set_has_focus([[maybe_unused]] bool has_focus) { }
+
+    // The connections over which Rust speaks to the Browser, if this is the client of a page of a tab: that of the page,
+    // and that of the tests, which the Browser only makes when it runs them.
+    virtual IPC::ConnectionBase* connection_to_browser() { return nullptr; }
+    virtual IPC::ConnectionBase* test_connection() { return nullptr; }
+    // Sends a request that Rust encoded, whose callback gets the response, or an error once the page or the Browser is
+    // gone. The request ends with the scope if there is one, and with the page if not.
+    virtual void request_from_browser(IPC::MessageBuffer&, [[maybe_unused]] i32 response_message_id, IPC::ReplyScope*, Function<void(IPC::ReplyOr<IPC::FfiRawMessage>)>) { }
+
     virtual bool has_active_devtools_client() const { return false; }
 
     // The output of the DevTools consoles of the page's documents, see HTML/Scripting/DevToolsConsole.h.
@@ -765,7 +706,7 @@ public:
     virtual CSS::PreferredMotion preferred_motion() const = 0;
     virtual size_t screen_count() const = 0;
     virtual Queue<QueuedInputEvent>& input_event_queue() = 0;
-    virtual void did_handle_input_event([[maybe_unused]] Web::PageId page_id, [[maybe_unused]] InputEvent const&) { }
+    virtual void did_handle_input_event([[maybe_unused]] InputEvent const&) { }
     virtual void report_finished_handling_input_event(Web::PageId page_id, u64 event_id, EventResult event_was_handled) = 0;
     virtual void forward_hover_to_remote_navigable(HTML::CrossProcessId, Optional<CSSPixelPoint>, CSSPixelPoint, u32, u32) { }
     // The event lands on content another process hosts, which handles it and finishes it.
@@ -803,13 +744,7 @@ public:
     virtual void page_did_request_restore_window() { }
     virtual void page_did_request_maximize_window(Function<void()>) { }
     virtual void page_did_request_minimize_window() { }
-    virtual void page_did_request_fullscreen_window() { }
-    virtual void page_did_request_exit_fullscreen() { }
-    virtual void page_did_exit_picture_in_picture() { }
-    virtual void page_did_change_picture_in_picture_video_size(Gfx::IntSize) { }
     virtual void page_did_stop_middle_button_scroll(u64) { }
-    virtual void page_did_request_pointer_lock([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] bool has_transient_activation, Function<void(Web::PointerLockResponse)>) { }
-    virtual void page_did_release_pointer_lock([[maybe_unused]] bool released_by_document) { }
     virtual void page_did_change_picture_in_picture_player_controls_visibility(bool) { }
     virtual void page_did_change_active_document_in_top_level_browsing_context(Web::DOM::Document&) { }
     virtual void page_did_change_active_document_in_child_navigable(Web::DOM::Document&) { }
@@ -848,10 +783,6 @@ public:
     virtual void page_did_update_cookie(HTTP::Cookie::Cookie const&) { }
     virtual void page_did_delete_all_cookies(URL::URL const&, GC::Ref<GC::Function<void(bool)>> callback) { callback->function()(false); }
     virtual void page_did_lose_request_server_connection([[maybe_unused]] Optional<Utf16String> const& top_level_site) { }
-    virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) { }
-    virtual void page_did_request_clear_storage_for_testing(StorageAPI::StorageEndpointType, HTML::EnvironmentSettingsObject const&) { }
-    virtual ByteString page_did_request_media_device_salt([[maybe_unused]] Web::HTML::EnvironmentId const& environment_id) { return {}; }
-    virtual u64 page_did_request_storage_usage([[maybe_unused]] Web::HTML::EnvironmentId const& environment_id) { return {}; }
 
     virtual FileSystem::Response page_did_request_file_system_operation(HTML::EnvironmentSettingsObject const&, FileSystem::Request const&) { return FileSystem::Response::failure(FileSystem::Error::Failed); }
 
@@ -860,7 +791,6 @@ public:
     virtual void page_did_retain_blob_url_token([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] URL::BlobURLEntry::Token token) { }
     virtual Optional<FileAPI::SerializedBlobURLEntry> page_did_request_blob_url_entry([[maybe_unused]] Utf16String const& url, [[maybe_unused]] Optional<URL::BlobURLEntry::Token> token) { return {}; }
     virtual Optional<URL::Origin> page_did_request_blob_url_entry_origin([[maybe_unused]] Utf16String const& url) { return {}; }
-    virtual void page_did_update_indexed_database([[maybe_unused]] String const& update) { }
     struct NewWebViewResult {
         GC::Ptr<Page> page;
         String window_handle;
@@ -877,27 +807,19 @@ public:
     virtual void page_did_set_navigable_target_name([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] Utf16String const& navigable_target_name) { }
     virtual void page_did_change_focused_navigable([[maybe_unused]] HTML::CrossProcessId navigable_id) { }
     virtual void page_did_request_key_event_for_testing([[maybe_unused]] Web::KeyEvent event) { }
-    virtual void page_did_request_spelling_menu_action_for_testing([[maybe_unused]] SpellingMenuActionForTesting action, [[maybe_unused]] u32 guess_index) { }
     virtual void page_did_request_webdriver_mouse_event([[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] Web::MouseEvent event, GC::Ref<GC::Function<void()>> on_handled) { on_handled->function()(); }
     virtual void page_did_request_pinch_event_for_testing([[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] Web::PinchEvent const& event) { }
-    virtual bool page_did_request_has_populated_document_for_testing([[maybe_unused]] HTML::CrossProcessId navigable_id) { return false; }
     virtual Optional<Web::MediaSession::MediaSessionState> page_did_request_now_playing_state_for_testing();
-    virtual void page_did_trigger_now_playing_action_for_testing(Web::Bindings::MediaSessionAction, Optional<double>, Optional<double>, Optional<bool>) { }
-    virtual Vector<bool> page_did_request_tab_audibility_transitions_for_testing() { return {}; }
     virtual void page_did_request_history_operation([[maybe_unused]] HTML::CrossProcessId operation_id, [[maybe_unused]] HistoryOperationParameters parameters) { }
     virtual void page_did_revoke_history_operation([[maybe_unused]] HTML::CrossProcessId operation_id) { }
     virtual void page_did_request_child_navigable_unload([[maybe_unused]] HTML::CrossProcessId navigable_id) { }
     virtual void page_did_request_remote_document_abort([[maybe_unused]] HTML::CrossProcessId navigable_id) { }
     virtual void page_did_request_remote_document_unfullscreen([[maybe_unused]] HTML::CrossProcessId navigable_id) { }
-    virtual void page_did_request_container_fullscreen([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::CrossProcessId requesting_navigable_id, [[maybe_unused]] Fullscreen::RequestType request_type) { }
-    virtual void page_did_request_container_unfullscreen([[maybe_unused]] HTML::CrossProcessId navigable_id) { }
     virtual void page_did_complete_container_unfullscreen([[maybe_unused]] HTML::CrossProcessId requesting_navigable_id) { }
     virtual void page_did_request_fully_exit_fullscreen() { }
     virtual void page_did_request_traversable_close(bool) { VERIFY_NOT_REACHED(); }
     virtual void page_did_change_needs_beforeunload_check([[maybe_unused]] bool needs_beforeunload_check) { }
     virtual void page_did_change_had_user_edits([[maybe_unused]] bool had_user_edits) { }
-    virtual void page_did_consume_user_activation([[maybe_unused]] HTML::UserActivationConsumption consumption) { }
-    virtual void page_did_notify_about_user_activation([[maybe_unused]] HTML::CrossProcessId document_id) { }
 
     virtual void request_file(FileRequest) = 0;
     // Asks the Hub process for the file of a WebExtension that the URL names. Gives no data if there is no such file,
@@ -928,86 +850,33 @@ public:
     virtual void page_did_show_validation_message(HTML::CrossProcessId, CSSPixelPoint, Utf16String) { }
     virtual void page_did_close_select_dropdown() { }
     virtual void page_did_request_select_dropdown([[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] Web::DevicePixelRect select_rect, [[maybe_unused]] Web::CSSPixels item_font_size, [[maybe_unused]] Vector<Web::HTML::SelectItem> items, GC::Ptr<GC::Function<void(Optional<u32>)>>) { }
-    virtual void page_did_request_geolocation_position([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id) { }
-    // The page has one such request at a time.
-    virtual void page_did_cancel_geolocation_position_request() { }
-    virtual void page_did_start_geolocation_position_watch([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id) { }
-    virtual void page_did_stop_geolocation_position_watch([[maybe_unused]] u64 request_id) { }
-    // A caller that names a camera leaves the user no choice of device.
-    using PermissionPromptCallback = GC::Ref<GC::Function<void(Web::Permissions::EffectiveState)>>;
-    virtual void page_did_request_permission([[maybe_unused]] HTML::CrossProcessId requesting_document_id, [[maybe_unused]] Utf16String const& name, [[maybe_unused]] bool names_device, PermissionPromptCallback) { }
-    virtual void page_did_request_display_capture([[maybe_unused]] HTML::CrossProcessId requesting_document_id, [[maybe_unused]] ScreenCapture::SelectionOptions options, [[maybe_unused]] bool show_cursor, Page::DisplayCaptureCallback) { }
-    // The page did not start capturing a session that a request of it was granted, and is done with it.
-    virtual void page_did_fail_to_start_display_capture([[maybe_unused]] u64 session_id) { }
     virtual Optional<Web::Permissions::PermissionSnapshot> page_did_request_permission_snapshot([[maybe_unused]] HTML::EnvironmentId const& requesting_environment_id) { return {}; }
     virtual Optional<Web::Permissions::PermissionSnapshot> page_did_set_permission_for_testing([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] String const& name, [[maybe_unused]] String const& state) { return {}; }
-    // Has the browser carry out the request of a test, named by the action, with the arguments, and gives its answer:
-    // "true" or "false" for a yes or no, and "{}" for a request that needs the test connection while there is none.
-    virtual String page_did_make_request_for_testing([[maybe_unused]] StringView action, [[maybe_unused]] ReadonlySpan<String> arguments) { return "{}"_string; }
-    // Has the browser load a test extension as a new extension, unload an extension, wait for the background page of
-    // one to load, open the popup of one, wait for the state of the popup to change, or tell whether a page asked for a
-    // prompt to unload, and calls back with its answer.
-    virtual void page_did_request_extension_change_for_testing([[maybe_unused]] String const& action, [[maybe_unused]] String const& argument, GC::Ref<GC::Function<void(String)>> on_answer) { on_answer->function()("Not supported"_string); }
+    // These return once the page has what the Browser sent back.
+    virtual void set_browser_zoom_for_testing([[maybe_unused]] double factor) { }
+    virtual void set_device_pixel_ratio_for_testing([[maybe_unused]] double ratio) { }
     virtual Optional<Web::Permissions::PermissionSnapshot> page_did_advance_permission_clock_for_testing([[maybe_unused]] u64 milliseconds) { return {}; }
-    virtual void page_did_request_show_notification([[maybe_unused]] u64 notification_id, [[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] NotificationsAPI::NotificationData const&, [[maybe_unused]] RefPtr<Gfx::Bitmap const> icon, GC::Ref<GC::Function<void(bool)>>) { }
-    virtual void page_did_request_close_notification([[maybe_unused]] u64 notification_id) { }
-    virtual void page_did_abandon_notification([[maybe_unused]] u64 notification_id) { }
-    virtual void page_did_handle_notification_click([[maybe_unused]] u64 notification_id, [[maybe_unused]] bool into_focus) { }
 
-    // Each WebAuthn request returns the ID that cancels its ceremony.
-    using MakeCredentialCallback = GC::Ref<GC::Function<void(WebAuthentication::MakeCredentialResult const&)>>;
-    using GetAssertionCallback = GC::Ref<GC::Function<void(WebAuthentication::GetAssertionResult const&)>>;
-    virtual u64 page_did_request_make_credential([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] WebAuthentication::MakeCredentialRequest const&, MakeCredentialCallback) { return 0; }
-    virtual u64 page_did_request_get_assertion([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] WebAuthentication::GetAssertionRequest const&, GetAssertionCallback) { return 0; }
-    virtual void page_did_cancel_web_authentication_requests_of_document(HTML::CrossProcessId) { }
-    virtual void page_did_cancel_web_authentication_request([[maybe_unused]] u64 request_id) { }
     virtual void page_did_focus_web_authentication_field([[maybe_unused]] HTML::CrossProcessId document_id) { }
-    virtual bool page_did_request_is_user_verifying_platform_authenticator_available() { return false; }
 
-    virtual void page_did_finish_test([[maybe_unused]] Utf16String const& text) { }
     virtual void page_did_receive_reference_test_metadata(JsonValue) { }
 
     virtual void page_did_change_theme_color(Gfx::Color) { }
     virtual void page_did_change_background_color(Gfx::Color) { }
 
-    virtual void page_did_insert_clipboard_item(Clipboard::SystemClipboardItem const&, [[maybe_unused]] StringView presentation_style, [[maybe_unused]] Optional<HTML::CrossProcessId> writing_document_id) { }
-    // NB: The data is missing if the page may not read the system clipboard.
-    using ClipboardRequest = GC::Ref<GC::Function<void(Optional<Vector<Clipboard::SystemClipboardItem>>)>>;
-    virtual void page_did_request_clipboard_entries_for_paste(ClipboardRequest) { }
-    virtual void page_did_request_clipboard_entries([[maybe_unused]] HTML::CrossProcessId reading_document_id, ClipboardRequest) { }
     virtual void page_did_set_site_compatibility_data_for_testing(JsonValue const&) { }
-    virtual void page_did_request_spell_check([[maybe_unused]] Utf16String const& text, Page::SpellCheckRequest) { }
-    virtual void page_did_request_translation([[maybe_unused]] TranslationUnit const&, Page::TranslationCallback) { }
-    virtual void page_did_request_page_translation_for_testing([[maybe_unused]] String const& target_language) { }
-    virtual void page_did_request_writing_suggestion([[maybe_unused]] Utf16String const& text, [[maybe_unused]] u32 caret_offset, Page::WritingSuggestionRequest) { }
-    virtual void page_did_request_text_replacement([[maybe_unused]] Utf16String const& text, Page::TextReplacementRequest) { }
     virtual void page_did_request_primary_paste() { }
-    virtual void page_did_complete_paste_action() { }
     // The focused area changed, or the focused text control changed in a way that the platform input method must know.
     virtual void page_did_change_input_method_context() { }
-    virtual void page_did_update_primary_selection(Utf16String const&) { }
 
-    // The group that every audio context plays its sound for this page in.
-    virtual Audio::PlaybackGroupId audio_context_playback_group();
-    // Every media element gets a separate playback manager, which plays the element's sound for this page.
-    virtual MediaClient::OwnedRemotePlaybackManager create_media_playback_manager(MediaClient::PlaybackMode = MediaClient::PlaybackMode::Default);
-    // A media element adopted from another page's document plays its sound for this page from then on.
-    virtual void rebind_media_playback_manager(MediaClient::RemotePlaybackManager const&);
+    // The group that the sound of this page plays in.
+    virtual Audio::PlaybackGroupId audio_playback_group();
     // Every microphone track captures through its own, for this page.
     // Every camera track captures through a stream of its source's, for this page.
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Camera::CaptureStream>>> create_camera_capture_stream(StringView device_id, Camera::StreamRequest);
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Audio::RecordStream>>> create_audio_record_stream(StringView device_id, Function<void(ReadonlyBytes, Audio::SampleSpecification const&, MonotonicTime captured_at)>);
     virtual void page_did_change_screen_wake_lock_state(ScreenWakeLockState) { }
 
-    virtual void page_did_start_using_gamepads() { }
-    virtual void page_did_play_gamepad_effect([[maybe_unused]] Gamepad::GamepadHandle handle, Gamepad::GamepadEffect const&) { }
-    virtual void page_did_request_stop_gamepad_effects([[maybe_unused]] Gamepad::GamepadHandle handle) { }
-
-    virtual Optional<Gamepad::VirtualGamepad> create_virtual_gamepad() { return {}; }
-    virtual void set_virtual_gamepad_button([[maybe_unused]] Gamepad::GamepadHandle handle, [[maybe_unused]] i32 button, [[maybe_unused]] bool down) { }
-    virtual void set_virtual_gamepad_axis([[maybe_unused]] Gamepad::GamepadHandle handle, [[maybe_unused]] i32 axis, [[maybe_unused]] i16 value) { }
-    virtual void disconnect_virtual_gamepad([[maybe_unused]] Gamepad::GamepadHandle handle) { }
-    virtual Gamepad::ReceivedRumbleEffects virtual_gamepad_received_rumble_effects([[maybe_unused]] Gamepad::GamepadHandle handle) { return {}; }
     virtual void pump_gamepad_events() { }
 
     virtual void page_did_block_resource([[maybe_unused]] URL::URL const& url, [[maybe_unused]] StringView kind) { }

@@ -433,13 +433,13 @@ pub enum ImportNodeError {
     UnsuitableCustomElementRegistry,
     /// Appending a copy to its parent threw this DOMException.
     Append(PreInsertValidity),
-    /// A step that C++ runs threw, whose exception the slot of the clone holds.
+    /// A step threw, whose exception the slot of the clone holds.
     Threw,
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-importnode
 ///
-/// `exception` holds the exception where a step that C++ runs throws. `copies` holds the nodes whose children are cloned,
+/// `exception` holds the exception where a step throws. `copies` holds the nodes whose children are cloned,
 /// and their copies.
 pub(crate) fn import_node(
     main_thread: &mut MayRunScript<'_>,
@@ -1144,7 +1144,13 @@ fn is_render_blocked(document: NodeRef) -> bool {
 
     // AD-HOC: HTML blocks a bodyless document even after parsing. Removing the body while deferred scripts are
     //         pending shouldn't stop rendering once the parser has stopped.
-    if !allows_adding_render_blocking_elements(document) {
+    // INTEROP: A body that script inserted does not start rendering either while the parser is still in the head, where
+    //          it may be waiting for a script. Other engines start rendering once the parser gets to the body.
+    let parser_is_before_body = || {
+        // SAFETY: The document keeps its parser alive.
+        active_parser(document).is_some_and(|parser| unsafe { parser.as_ref() }.is_before_body())
+    };
+    if !allows_adding_render_blocking_elements(document) && !parser_is_before_body() {
         return false;
     }
     if core.has_loading_flag(DocumentLoadingFlag::NavigationParserIsPending) {
@@ -1182,6 +1188,15 @@ pub(crate) fn body_element_may_have_changed(main_thread: &mut MainThread<'_>, do
     // NB: A document without a body allows adding render-blocking elements, which has it render-blocked while it is parsed.
     if core.render_blocking_elements().is_empty() {
         repaint_container(main_thread, document);
+    }
+}
+
+/// The parser of `document` got past the head element, or was aborted before it did, which may end the render-blocking of
+/// a document whose body a script inserted before.
+pub(crate) fn parser_is_no_longer_before_body(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    if document.document_core().render_blocking_elements().is_empty() {
+        repaint_container(main_thread, document);
+        request_rendering_update(document);
     }
 }
 
@@ -1445,20 +1460,6 @@ pub unsafe extern "C" fn rust_dom_document_descendant_navigables(
     let (_, document) = document.enter();
     // SAFETY: Guaranteed by the caller.
     unsafe { lend_navigables(&descendant_navigables(document), context, receive) };
-}
-
-/// # Safety
-///
-/// `receive` must take `context`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_document_inclusive_descendant_navigables(
-    document: EntryNode<'_>,
-    context: *mut c_void,
-    receive: ReceiveNavigable,
-) {
-    let (_, document) = document.enter();
-    // SAFETY: Guaranteed by the caller.
-    unsafe { lend_navigables(&inclusive_descendant_navigables(document), context, receive) };
 }
 
 /// # Safety
@@ -2022,9 +2023,9 @@ enum LayoutForGeometryRead {
 }
 
 /// Has the layout of `document` find the position options that fit where a scroll put their anchors.
-fn relayout_position_options_after_scroll(document: NodeRef) {
+fn relayout_anchored_boxes_after_scroll(document: NodeRef) {
     if let Some(host) = host_if_made(document) {
-        layout_changes::relayout_position_options_after_scroll(host);
+        layout_changes::relayout_anchored_boxes_after_scroll(host);
     }
 }
 
@@ -2038,7 +2039,7 @@ fn layout_for_geometry_read(main_thread: &mut MayRunScript<'_>, element: NodeRef
     }
     layout_step(main_thread, document, Step::NoteStyleReadBetweenRenderingUpdates);
     flush_throttled_animation_style_update_for_node(main_thread, element);
-    relayout_position_options_after_scroll(document);
+    relayout_anchored_boxes_after_scroll(document);
     let concerns = geometry_read_concerns(main_thread, document);
     if !concerns.stop_read(GeometryReadPath::TakeUpToDateLayout)
         || settle_geometry_read_by_deferring_pending_style(main_thread, document, concerns)
@@ -2260,7 +2261,7 @@ fn bring_layout_up_to_date_for_node(main_thread: &mut MayRunScript<'_>, node: No
     // transition starts from, but with no style input pending there is nothing left to seal, so a
     // document that declares transitions does not have to give up its clean reads over it either.
     if reason.reads_layout_geometry() {
-        relayout_position_options_after_scroll(document);
+        relayout_anchored_boxes_after_scroll(document);
         let concerns = geometry_read_concerns(main_thread, document);
         if !concerns.stop_read(GeometryReadPath::TakeUpToDateLayout)
             || settle_geometry_read_by_deferring_pending_style(main_thread, document, concerns)

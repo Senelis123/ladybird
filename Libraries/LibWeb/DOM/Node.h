@@ -24,7 +24,6 @@
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/TraversalDecision.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/DOM/NodeType.h>
 
 namespace Web::DOM {
@@ -52,33 +51,6 @@ struct RustNodeObjectHooks;
 // Nothing else refers to that file, so the linker would leave it out of a program that links LibWeb statically.
 void register_rust_node_object_hooks();
 
-// The DOMException that libweb_rust's answer `validity` says to throw, if any.
-WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity);
-
-// Puts the exception that a step of a DOM algorithm in libweb_rust threw into the slot that the caller of the algorithm
-// handed it, which holds none, see HookException in Rust/src/dom/hooks.rs.
-void store_hook_exception(RustFFI::HookException&, WebIDL::Exception);
-
-// Takes the exception out of the slot, which holds one.
-WEB_API WebIDL::Exception take_hook_exception(RustFFI::HookException&);
-
-// Whether the steps of a DOM algorithm completed normally. Otherwise, puts what they threw into the slot, for the Rust
-// bindings to throw in the current realm.
-template<typename T>
-bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T>& result)
-{
-    if (!result.is_exception())
-        return true;
-    store_hook_exception(exception, result.release_error());
-    return false;
-}
-
-template<typename T>
-bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T>&& result)
-{
-    return completed_normally(exception, result);
-}
-
 class WEB_API Node : public EventTarget {
     GC_CELL(Node, EventTarget);
 
@@ -93,7 +65,6 @@ public:
     NodeType type() const { return m_core.node_type; }
     bool is_element() const { return type() == NodeType::ELEMENT_NODE; }
     bool is_text() const { return type() == NodeType::TEXT_NODE || type() == NodeType::CDATA_SECTION_NODE; }
-    bool is_document() const { return type() == NodeType::DOCUMENT_NODE; }
     bool is_comment() const { return type() == NodeType::COMMENT_NODE; }
     bool is_attribute() const { return type() == NodeType::ATTRIBUTE_NODE; }
     bool is_shadow_root() const { return fast_is<ShadowRoot>(); }
@@ -109,23 +80,13 @@ public:
     bool is_html_area_element() const { return fast_is<HTML::HTMLAreaElement>(); }
     bool is_html_iframe_element() const { return fast_is<HTML::HTMLIFrameElement>(); }
 
-    WebIDL::ExceptionOr<GC::Ref<Node>> append_child(GC::Ref<Node>);
+    void append_child(Node&);
 
     void remove(bool suppress_observers = false);
 
-    enum DocumentPosition : u16 {
-        DOCUMENT_POSITION_EQUAL = 0,
-        DOCUMENT_POSITION_DISCONNECTED = 1,
-        DOCUMENT_POSITION_PRECEDING = 2,
-        DOCUMENT_POSITION_FOLLOWING = 4,
-        DOCUMENT_POSITION_CONTAINS = 8,
-        DOCUMENT_POSITION_CONTAINED_BY = 16,
-        DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32,
-    };
-
     Utf16String node_name() const;
 
-    WebIDL::ExceptionOr<void> set_text_content(Optional<Utf16String> const&);
+    void set_text_content(Utf16String const&);
 
     GC::Ptr<HTML::LocalNavigable> navigable() const;
 
@@ -210,9 +171,6 @@ public:
 
     // https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
 
-    Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
-    bool is_default_namespace(Optional<Utf16View> namespace_) const;
-
 protected:
     explicit Node(RustMadePrefix);
 
@@ -237,9 +195,6 @@ private:
     // The state that few nodes have, or null, which only libweb_rust reads and writes, see Rust/src/dom/rare_data.rs.
     void* m_rare_data { nullptr };
 };
-
-WEB_API Utf16String document_type_public_id(DocumentType const&);
-WEB_API Utf16String document_type_system_id(DocumentType const&);
 
 static_assert(Node::parent_node_offset().value == offsetof(RustFFI::NodePrefix, core) + offsetof(RustFFI::NodeCore, parent));
 // NB: libweb_rust reads the class id and the wrapper preservation flags of an event target from the WrappablePrefix the

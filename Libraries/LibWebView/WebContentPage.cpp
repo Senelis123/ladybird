@@ -321,6 +321,9 @@ bool WebContentPage::displays_tab() const
 
 String WebContentPage::dump_process_tree() const
 {
+    if (!is_open())
+        return "No WebContent process\n"_string;
+
     StringBuilder builder;
     Vector<WebContentClient const*> processes;
 
@@ -869,6 +872,11 @@ void WebContentPage::did_request_navigation_of_navigable(Web::HTML::CrossProcess
     auto source_of_this_navigation = source_of_navigation(*source, *source_page, *fetch_client);
     if (!source_of_this_navigation.has_value())
         return;
+    if (target->is_top_level_traversable()) {
+        auto view = static_cast<CanonicalTraversable&>(*target).view();
+        if (view.has_value() && !view->prepare_for_navigation_by_another_page(navigation, *source_of_this_navigation))
+            return;
+    }
     target->begin_navigation(move(navigation), source_of_this_navigation.release_value());
 }
 
@@ -1744,7 +1752,7 @@ void WebContentPage::did_request_extension_resource(URL::URL url, ByteString met
     //     one the Hub knows. A process can name any document that it hosts, which site isolation keeps to documents of
     //     one site, so it can claim to be another document of that site, but never one of another site.
     ExtensionResourceRequester requester;
-    ExtensionWebRequest web_request { .id = 0, .url = url, .method = move(method), .resource_type = move(web_request_type), .document_url = {}, .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = ExtensionTabs::tab_of_page(*this), .redirect_url = {}, .error = {}, .frame_id = 0, .parent_frame_id = -1, .is_of_background_page = false };
+    ExtensionWebRequest web_request { .id = 0, .url = url, .method = move(method), .resource_type = move(web_request_type), .document_url = {}, .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = ExtensionTabs::tab_of_page(*this), .redirect_url = {}, .error = {}, .frame_id = 0, .parent_frame_id = -1, .background_page_extension_uuid = {} };
     if (client_document_id.has_value()) {
         if (auto document = hosted_document_with_id(*client_document_id)) {
             requester.origin = document->origin();
@@ -2030,14 +2038,14 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
     }
 
     auto answer = extension->handle_api_request(document_id, Extension::APIRequester::ExtensionPage, namespace_name, function_name, arguments_json);
-    if (namespace_name.is_one_of("webRequest"sv, "contentScripts"sv, "userScripts"sv, "declarativeNetRequest"sv))
+    if (namespace_name.is_one_of("webRequest"sv, "proxy"sv, "contentScripts"sv, "userScripts"sv, "declarativeNetRequest"sv))
         ExtensionWebRequests::listeners_may_have_changed();
-    if (auto* background_page = extension->background_page(); background_page && namespace_name == "webRequest"sv)
+    if (auto* background_page = extension->background_page(); background_page && namespace_name.is_one_of("webRequest"sv, "proxy"sv))
         background_page->web_request_listeners_did_change(document_id);
     if (namespace_name == "alarms"sv)
         extension->schedule_alarms();
     // NB: The extensions hear of a change of a setting before the call that made it resolves.
-    if (namespace_name.starts_with_bytes("privacy."sv))
+    if (namespace_name.starts_with_bytes("privacy."sv) || namespace_name == "proxy"sv)
         Application::the().extension_settings_may_have_changed();
     switch (answer.kind) {
     case ExtensionAPIAnswer::Kind::Result:
@@ -5141,10 +5149,11 @@ Messages::WebContentClient::StartWorkerAgentResponse WebContentPage::start_worke
 
 void WebContentPage::register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
 {
-    auto outside_settings = hosted_environment(request.outside_settings.id);
-    if (!outside_settings.has_value())
+    auto document = document_with_hosted_environment(request.outside_settings.id);
+    if (!document.has_value())
         return;
-    WorkerAgentManager::the().register_dedicated_worker(client(), client().request_server_site_bindings(), *outside_settings, move(request), move(end));
+    auto const& outside_settings = document->relevant_global_object().relevant_settings_object();
+    WorkerAgentManager::the().register_dedicated_worker(client(), client().request_server_site_bindings(), document.ptr(), outside_settings, move(request), move(end));
 }
 
 Messages::WebContentClient::DidRequestMediaDeviceSaltResponse WebContentPage::did_request_media_device_salt(Web::HTML::EnvironmentId environment_id)
@@ -5654,7 +5663,7 @@ Messages::WebContentClient::DidRequestCookieResponse WebContentPage::did_request
     }
 
     HTTP::Cookie::VersionedCookie cookie;
-    cookie.cookie = client().session().cookie_jar->get_cookie(url, source, partition_context, same_site_context);
+    cookie.cookie = client().session().cookie_jar->get_cookie(url, source, partition_context, same_site_context, &cookie.earliest_expiry);
     if (source != HTTP::Cookie::Source::Http)
         cookie.cookie_version = view().document_cookie_version(url);
     return cookie;

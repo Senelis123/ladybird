@@ -90,10 +90,13 @@ jit.compile(float);
 // CHECK-FUNCTION: float
 // CHECK-PASS: frame initialization
 // CHECK: CheckElements TypedArray(Float64)
-// CHECK: LoadTypedArrayLength
-// CHECK: CheckBounds
+// CHECK-NOT: LoadTypedArrayLength
+// CHECK: CheckTypedArrayBounds
 // CHECK: LoadElementAt TypedArray(Float64)
 // CHECK-NEXT: BoxFloat64
+
+if (float(floats, 2) !== 2.5 || float(floats, -1) !== undefined || float(floats, 3) !== undefined)
+    throw new Error("incorrect typed array bounds");
 
 // Stores into typed arrays check that values are numbers and convert them to the kind of the elements.
 
@@ -110,9 +113,30 @@ jit.compile(storeNumber);
 // CHECK: [[NUMBER:v[0-9]+]]:float64 = CheckNumber
 // CHECK-NEXT: [[INTEGER:v[0-9]+]]:int32 = Float64ToInt32 ([[NUMBER]])
 // CHECK: CheckElements TypedArray(Int32)
-// CHECK: CheckBounds
+// CHECK-NOT: LoadTypedArrayLength
+// CHECK: CheckTypedArrayBounds
 // CHECK: StoreElementAt TypedArray(Int32)
 // CHECK-SAME: [[INTEGER]]
+
+// A constant index still needs a check against the actual length of each view.
+
+function storeSecond(a) {
+    a[1] = 123;
+}
+jit.prepare(storeSecond);
+for (let i = 0; i < 10; ++i) storeSecond(integers);
+jit.compile(storeSecond);
+const twoElements = new Int32Array(2);
+storeSecond(twoElements);
+if (twoElements[1] !== 123) throw new Error("did not store to the last element");
+twoElements[1] = 42;
+storeSecond(twoElements.subarray(0, 1));
+if (twoElements[1] !== 42) throw new Error("stored outside the view");
+
+// CHECK-FUNCTION: storeSecond
+// CHECK-PASS: frame initialization
+// CHECK: CheckTypedArrayBounds (#i32:1,
+// CHECK: StoreElementAt TypedArray(Int32)
 
 // Stores that exited for a value that is no number take numbers of their kind once recompiled, and leave other values
 // to the slow path.
@@ -197,6 +221,53 @@ jit.compile(holey);
 // CHECK: CheckElements Holey
 // CHECK: LoadElementAt Holey
 // CHECK-NEXT: CheckNotHole
+
+// A read that handles holes can use the same path for all the empty
+// slots after the last element, up to the capacity of private storage.
+function readMissing(a, i) {
+    return a[i];
+}
+jit.prepare(readMissing);
+const sparse = new Array(8);
+sparse[1] = 2;
+sparse[3] = 4;
+for (let i = 0; i < 10; ++i) readMissing(sparse, i);
+jit.compile(readMissing);
+
+// CHECK-FUNCTION: readMissing
+// CHECK-PASS: frame initialization
+// CHECK: BranchElementsKind Holey
+// CHECK-NOT: LoadElementsLength
+// CHECK: LoadElementsCapacity
+// CHECK-NEXT: BranchIndexInBounds
+// CHECK: LoadElementAt Holey
+// CHECK-NEXT: BranchTaggedEquals
+// CHECK: BranchNoInheritedElements
+
+if (readMissing(sparse, 3) !== 4 || readMissing(sparse, 2) !== undefined) throw new Error("hole");
+sparse.length = 2;
+if (readMissing(sparse, 3) !== undefined || readMissing(sparse, 20) !== undefined) throw new Error("truncated array");
+Object.setPrototypeOf(sparse, { 3: 42 });
+if (readMissing(sparse, 3) !== 42) throw new Error("inherited element after truncation");
+
+// Truncating shared storage leaves the old keys in the buffer.
+function readKey(a, i) {
+    return a[i];
+}
+const keys = Object.keys({ a: 1, b: 2, c: 3 });
+jit.prepare(readKey);
+for (let i = 0; i < 10; ++i) readKey(i % 2 ? keys : holes, i % 4);
+jit.compile(readKey);
+
+// CHECK-FUNCTION: readKey
+// CHECK-PASS: frame initialization
+// CHECK: BranchElementsKind HoleyOrShared
+// CHECK: LoadElementsLength
+// CHECK: LoadElementsCapacity
+// CHECK-NEXT: BranchIndexInBothBounds
+
+keys.length = 1;
+if (readKey(keys, 1) !== undefined || readKey(keys, 0) !== "a") throw new Error("truncated shared storage");
 
 // Both accesses share the same kind check and element count. The loop guard
 // covers a[i], but a[i + 1] still needs its own bounds check.

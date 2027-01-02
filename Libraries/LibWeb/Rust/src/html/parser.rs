@@ -80,6 +80,7 @@ use crate::dom::attributes::reserve_attributes;
 use crate::dom::attributes::synchronize_attribute;
 use crate::dom::attributes::{append_initial_attributes, drop_shared_element_data, shared_element_data};
 use crate::dom::character_data::replace_data;
+use crate::dom::document::parser_is_no_longer_before_body;
 use crate::dom::element_core::ELEMENT_STATE_OPEN_IN_PARSER;
 use crate::dom::element_factory::ElementRegistry;
 use crate::dom::element_factory::create_an_element;
@@ -162,14 +163,18 @@ use crate::stage::script_calls;
 crate::stage::main_thread_ffi_entries!(without_host);
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#parser-scripting-mode
-/// NB: Laid out as C++'s ParserScriptingMode.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code, reason = "C++ passes them")]
 pub enum ParserScriptingMode {
+    /// Scripts are processed when inserted, respecting async and defer attributes and blocking the parser when
+    /// encountering a classic script.
     Normal,
+    /// Scripts are disabled, and the noscript element can represent fallback content.
     Disabled,
+    /// Scripts are enabled, however they are marked as already started, essentially preventing them from executing.
+    /// This is the default mode of the HTML fragment parsing algorithm.
     Inert,
+    /// Scripts are executed as soon as they are inserted into the document as part of a the HTML fragment parsing
+    /// algorithm, ignoring async and defer attributes. This mode is used by createContextualFragment().
     Fragment,
 }
 
@@ -1546,6 +1551,11 @@ impl HtmlParser {
         self.stop_parsing.get()
     }
 
+    /// Whether the parser has yet to get past the head element.
+    pub(crate) fn is_before_body(&self) -> bool {
+        self.with_tree_construction(|tree_construction| tree_construction.is_before_body())
+    }
+
     /// https://html.spec.whatwg.org/multipage/parsing.html#parser-pause-flag
     pub(crate) fn is_paused(&self) -> bool {
         self.parser_pause_flag.get()
@@ -1617,6 +1627,7 @@ impl HtmlParser {
 
     pub(crate) fn run(&self, main_thread: &mut MayRunScript<'_>, mut stop_at_insertion_point: bool) {
         self.stop_parsing.set(false);
+        let was_before_body = self.is_before_body();
         let mut run = self.new_run(main_thread);
 
         // NB: document.close() leaves the explicit "EOF" character to us when a script that we are executing has
@@ -1680,6 +1691,13 @@ impl HtmlParser {
         }
 
         self.with_tokenizer(HtmlTokenizer::parser_did_run);
+
+        if was_before_body
+            && !self.is_before_body()
+            && self.document().document_core().parser() == Some(NonNull::from(self))
+        {
+            parser_is_no_longer_before_body(&mut run.main_thread, self.document());
+        }
 
         if finish_script_created_parser && !self.parser_pause_flag.get() {
             self.invoke_post_parse_action(&mut run.main_thread);
@@ -2186,6 +2204,10 @@ impl HtmlParser {
         // NB: Run Job delays the service worker jobs of a document until it has dispatched DOMContentLoaded, which the
         //     document of an aborted parser does not do.
         the_end::release_service_worker_jobs(main_thread, self.document().cell());
+
+        if self.is_before_body() && self.document().document_core().parser() == Some(NonNull::from(self)) {
+            parser_is_no_longer_before_body(main_thread, self.document());
+        }
     }
 }
 
@@ -2651,34 +2673,6 @@ pub(crate) fn parse_html_fragment_without_adopting(
     fragment
 }
 
-/// https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments
-///
-/// # Safety
-///
-/// `target` must be live, `input` must name as many live code units as its length says, and the call must be made on
-/// the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_parse_html_fragment(
-    target: EntryNode<'_>,
-    input: RustFfiHtmlUtf16View,
-    allow_declarative_shadow_roots: bool,
-    scripting_mode: ParserScriptingMode,
-    allow_fast_path: bool,
-) -> NonNull<NodeCell> {
-    let (mut main_thread, target) = target.enter_to_run_script();
-    let fragment = parse_html_fragment(
-        &mut main_thread,
-        target,
-        // SAFETY: Guaranteed by the caller.
-        unsafe { utf16_view_from_ffi(input) },
-        allow_declarative_shadow_roots,
-        scripting_mode,
-        allow_fast_path,
-        None,
-    );
-    NonNull::from(fragment.cell())
-}
-
 /// Steps 3 to 6 of the createContextualFragment() method steps, given `node`: the element that is the context of the
 /// fragment.
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-range-createcontextualfragment
@@ -2712,12 +2706,4 @@ pub(crate) fn context_element_of_contextual_fragment(main_thread: &mut MayRunScr
 pub extern "C" fn rust_html_parser_run(parser: &HtmlParser) {
     // SAFETY: C++ calls this on the main thread, while no code holds a read handle to the DOM.
     parser.run(&mut unsafe { may_run_script() }, false);
-}
-
-/// Records the input the parser was created with as the source of its document, and runs the parser on it, then the
-/// post-parse action unless the parser paused.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_parser_run_and_record_source(parser: &HtmlParser) {
-    // SAFETY: C++ calls this on the main thread, while no code holds a read handle to the DOM.
-    parser.run_and_record_source(&mut unsafe { may_run_script() });
 }

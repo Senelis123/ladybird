@@ -8,7 +8,6 @@
 //! GamepadHapticActuator, https://w3c.github.io/gamepad/#gamepadhapticactuator-interface
 
 use core::cell::OnceCell;
-use core::ffi::c_void;
 
 use ak::Utf16String;
 use libjs_rust::api::{Gc, GcRefCell, Realm, Trace, Vm};
@@ -25,19 +24,12 @@ use crate::bindings::world::StoredPromise;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::gamepad::gamepad::Gamepad;
 use crate::html::visibility_state::VisibilityState;
+use crate::ipc_types::web_content_client::messages::GamepadPlayEffect;
+use crate::ipc_types::{
+    Web_Gamepad_GamepadDualRumbleEffect as GamepadDualRumbleEffect, Web_Gamepad_GamepadEffect as GamepadEffect,
+    Web_Gamepad_GamepadTriggerRumbleEffect as GamepadTriggerRumbleEffect,
+};
 use crate::platform::timer::CppTimer;
-
-unsafe extern "C" {
-    fn web_gamepad_play_effect(
-        window: *mut c_void,
-        handle: u32,
-        effect_type: u8,
-        first_magnitude: u16,
-        second_magnitude: u16,
-        duration: u32,
-    );
-    fn web_gamepad_stop_effects(window: *mut c_void, handle: u32);
-}
 
 /// The enumeration GamepadHapticsResult of Gamepad/GamepadHapticActuator.idl.
 #[derive(Clone, Copy, PartialEq, Eq, Trace)]
@@ -489,17 +481,22 @@ impl GamepadHapticActuator {
         second_magnitude: u16,
         duration: u32,
     ) {
-        // SAFETY: The Window is live.
-        unsafe {
-            web_gamepad_play_effect(
-                self.window.as_ptr(),
-                self.gamepad.handle(),
-                r#type as u8,
-                first_magnitude,
-                second_magnitude,
+        let effect = match r#type {
+            GamepadHapticEffectType::DualRumble => GamepadEffect::DualRumble(GamepadDualRumbleEffect {
+                strong_magnitude: first_magnitude,
+                weak_magnitude: second_magnitude,
                 duration,
-            );
-        }
+            }),
+            GamepadHapticEffectType::TriggerRumble => GamepadEffect::TriggerRumble(GamepadTriggerRumbleEffect {
+                left_trigger_magnitude: first_magnitude,
+                right_trigger_magnitude: second_magnitude,
+                duration,
+            }),
+        };
+        let handle = self.gamepad.handle();
+        self.window
+            .page_client()
+            .post_to_browser(GamepadPlayEffect { handle, effect });
     }
 
     // https://w3c.github.io/gamepad/#dfn-stop-haptic-effects
@@ -507,8 +504,7 @@ impl GamepadHapticActuator {
         // To stop haptic effects on an actuator, the user agent MUST send a command to the device to abort any effects
         // currently being played. If a haptic effect was interrupted, the actuator SHOULD return to a motionless state
         // as quickly as possible.
-        // SAFETY: The Window is live.
-        unsafe { web_gamepad_stop_effects(self.window.as_ptr(), self.gamepad.handle()) };
+        self.window.page_client().stop_gamepad_effects(self.gamepad.handle());
     }
 
     fn clear_playing_effect_timers(&self, vm: &Vm) {

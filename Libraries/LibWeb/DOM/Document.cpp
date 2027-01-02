@@ -66,31 +66,18 @@
 #include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/HTMLFieldSetElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
-#include <LibWeb/HTML/HTMLHeadElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLLabelElement.h>
-#include <LibWeb/HTML/HTMLLegendElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/HTMLMetaElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
-#include <LibWeb/HTML/HTMLTableCaptionElement.h>
-#include <LibWeb/HTML/HTMLTableCellElement.h>
-#include <LibWeb/HTML/HTMLTableColElement.h>
-#include <LibWeb/HTML/HTMLTableElement.h>
-#include <LibWeb/HTML/HTMLTableRowElement.h>
-#include <LibWeb/HTML/HTMLTableSectionElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
-#include <LibWeb/HTML/History.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/NavigationParams.h>
-#include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Parser/RustUtf16View.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -124,7 +111,6 @@
 #include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/Bindings/CSS.h>
 #include <LibWebCommon/Bindings/Document.h>
@@ -144,6 +130,9 @@ extern "C" {
 // Defined in Rust/src/dom/document_loading.rs.
 void rust_dom_document_populate_with_html_head_and_body(Document&);
 
+// Defined in Bindings/Rust/src/web_authentication/ceremony.rs.
+void web_authentication_document_is_going_away(Document&);
+
 // Defined in Bindings/Rust/src/html/history_step_application.rs.
 void web_rust_update_document_for_history_step_application(Document*, HTML::SessionHistoryEntry*, bool do_not_reactivate, u64 script_history_length, u64 script_history_index, HTML::NavigationType const*, ReadonlySpan<HTML::SessionHistoryEntry*> const* entries_for_navigation_api, HTML::SessionHistoryEntry* previous_entry_for_activation, bool previous_entry_for_activation_document_is_initial_about_blank, URL::FFI::FfiOrigin const* initiator_origin, RustFFI::UserNavigationInvolvement const*);
 
@@ -151,7 +140,7 @@ void web_rust_update_document_for_history_step_application(Document*, HTML::Sess
 bool web_rust_paint_timing_has_reported_paint(Document const&, bool contentful);
 
 // Defined in Bindings/Rust/src/html/history.rs.
-void* web_rust_document_history(Document*);
+void web_rust_document_set_history_index_and_length(Document*, u64 index, u64 length);
 
 // Defined in Bindings/Rust/src/view_transition/document_view_transitions.rs.
 bool web_rust_document_has_active_view_transition(Document const&);
@@ -505,22 +494,6 @@ void Document::update_highlight_states_if_needed(Layout::BegunRead const& read)
     RustFFI::rust_dom_update_highlight_states_if_needed(this, &read);
 }
 
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
-GC::Ptr<HTML::WindowProxy> Document::default_view()
-{
-    // If this's browsing context is null, then return null.
-    if (!browsing_context())
-        return {};
-
-    // 2. Return this's browsing context's WindowProxy object.
-    return browsing_context()->window_proxy();
-}
-
-GC::Ptr<HTML::WindowProxy const> Document::default_view() const
-{
-    return const_cast<Document*>(this)->default_view();
-}
-
 // https://dom.spec.whatwg.org/#concept-document-origin
 URL::Origin Document::origin() const
 {
@@ -713,6 +686,13 @@ KnownLayoutStaleness Document::known_layout_staleness() const
     return RustFFI::rust_dom_document_known_layout_staleness(this);
 }
 
+double Document::device_pixels_per_css_pixel() const
+{
+    if (auto navigable = this->navigable())
+        return navigable->device_pixels_per_css_pixel();
+    return page().client().device_pixels_per_css_pixel();
+}
+
 void Document::record_style_environment_change(StyleEnvironmentChange changes)
 {
     CSS::StyleEngineFFI::rust_css_record_style_environment_change(this, to_underlying(changes));
@@ -731,7 +711,7 @@ Layout::RustFFI::PaintPreparationFacts Document::paint_preparation_facts()
     if (!layout_is_known_stale())
         m_force_dark_applied_to_visual_contexts = navigable && navigable->force_dark_applies_to_active_document();
     return {
-        .device_pixels_per_css_pixel = page().client().device_pixels_per_css_pixel(),
+        .device_pixels_per_css_pixel = device_pixels_per_css_pixel(),
         .device_viewport_size = navigable ? navigable->viewport_size_in_device_pixels() : Gfx::IntSize {},
         .force_dark = m_force_dark_applied_to_visual_contexts,
     };
@@ -926,15 +906,16 @@ void Document::completely_finish_loading()
 
 Utf16String Document::cookie_string()
 {
-    if (m_cookie_version_index.has_value()) {
-        if (m_cookie_version == page().client().page_did_request_document_cookie_version(*m_cookie_version_index))
-            return m_cookie;
-    }
+    if (m_cookie_version_index.has_value()
+        && m_cookie_version == page().client().page_did_request_document_cookie_version(*m_cookie_version_index)
+        && (!m_cookie_expiry.has_value() || UnixDateTime::now() <= *m_cookie_expiry))
+        return m_cookie;
 
-    auto [cookie_version, cookie] = page().client().page_did_request_cookie(relevant_settings_object().id(), url(), HTTP::Cookie::Source::NonHttp);
+    auto [cookie_version, cookie, earliest_expiry] = page().client().page_did_request_cookie(relevant_settings_object().id(), url(), HTTP::Cookie::Source::NonHttp);
 
     if (cookie_version.has_value()) {
         m_cookie_version = *cookie_version;
+        m_cookie_expiry = earliest_expiry;
         m_cookie = Utf16String::from_utf8(cookie);
         return m_cookie;
     }
@@ -1036,14 +1017,9 @@ void Document::set_window(HTML::Window& window)
     m_document_core.window = &window;
 }
 
-GC::Ref<HTML::History> Document::history()
+void Document::set_history_index_and_length(u64 index, u64 length)
 {
-    return *static_cast<HTML::History*>(web_rust_document_history(this));
-}
-
-GC::Ref<HTML::History> Document::history() const
-{
-    return const_cast<Document*>(this)->history();
+    web_rust_document_set_history_index_and_length(this, index, length);
 }
 
 NonnullRefPtr<HTML::PolicyContainer> Document::policy_container() const
@@ -1064,14 +1040,6 @@ Vector<GC::Root<HTML::Navigable>> Document::descendant_navigables() const
 {
     Vector<GC::Root<HTML::Navigable>> navigables;
     RustFFI::rust_dom_document_descendant_navigables(this, &navigables, HTML::append_navigable);
-    return navigables;
-}
-
-// https://html.spec.whatwg.org/multipage/document-sequences.html#inclusive-descendant-navigables
-Vector<GC::Root<HTML::Navigable>> Document::inclusive_descendant_navigables() const
-{
-    Vector<GC::Root<HTML::Navigable>> navigables;
-    RustFFI::rust_dom_document_inclusive_descendant_navigables(this, &navigables, HTML::append_navigable);
     return navigables;
 }
 
@@ -1148,7 +1116,7 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         WebExtensions::document_is_going_away(*this);
         WebExtensions::document_stopped_being_active(*this);
 
-        page().client().page_did_cancel_web_authentication_requests_of_document(id());
+        web_authentication_document_is_going_away(*this);
         return;
     case TellObserversDocumentBecameInactive:
         notify_each_document_observer([&](auto const& document_observer) {
@@ -1508,11 +1476,6 @@ void Document::exit_fullscreen(HTML::CrossProcessId const& requesting_navigable_
     web_page_exit_fullscreen(*this, requesting_navigable_id);
 }
 
-void Document::set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots allow)
-{
-    set_loading_flag(RustFFI::DocumentLoadingFlag::AllowDeclarativeShadowRoots, allow == HTML::HTMLParser::AllowDeclarativeShadowRoots::Yes);
-}
-
 // Returns the bounds of the current text caret in CSS pixels, relative to the viewport of the page.
 Optional<CSSPixelRect> Document::current_caret_rect()
 {
@@ -1668,11 +1631,6 @@ GC::Ptr<HTML::CustomElementRegistry> Document::custom_element_registry() const
 
     // 2. Assert: this is a ShadowRoot node.
     // 3. Return this’s custom element registry.
-}
-
-void Document::set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry> custom_element_registry)
-{
-    RustFFI::rust_html_set_custom_element_registry_of_document(this, custom_element_registry.ptr());
 }
 
 Utf16String Document::dump_display_list(Painting::DisplayListDumpOptions const& options)
@@ -1853,14 +1811,17 @@ bool web_dom_document_layout_step(Node* document, DocumentLayoutStep step)
 
 void web_dom_document_page_scales(Node* node, PageScales* scales)
 {
-    auto& client = as<Document>(*node).page().client();
-    scales->device_pixels_per_css_pixel = client.device_pixels_per_css_pixel();
-    scales->zoom_level = client.zoom_level();
+    auto& document = as<Document>(*node);
+    scales->device_pixels_per_css_pixel = document.device_pixels_per_css_pixel();
+    scales->zoom_level = document.page().client().zoom_level();
 }
 
-double web_dom_document_device_pixels_per_css_pixel_for_style(Node* document)
+double web_dom_document_device_pixels_per_css_pixel_for_style(Node* node)
 {
-    return as<Document>(*document).page().client().device_pixels_per_css_pixel_for_style();
+    auto& document = as<Document>(*node);
+    if (auto navigable = document.navigable())
+        return navigable->device_pixels_per_css_pixel_for_style();
+    return document.page().client().device_pixels_per_css_pixel_for_style();
 }
 
 bool web_dom_document_cancel_navigation_fetch(Node* document)

@@ -271,7 +271,7 @@ pub use crate::html::dialog::DialogException;
 use crate::html::document_activation;
 pub use crate::html::document_followers::{DocumentFollower, DocumentStateChange};
 use crate::html::document_lifecycle::run_the_printing_steps;
-pub use crate::html::event_loop::task::{TaskRetention, UniqueTaskSource};
+pub use crate::html::event_loop::task::{TaskRetention, TaskSource, UniqueTaskSource};
 use crate::html::file_input;
 pub use crate::html::file_input::FileListOps;
 use crate::html::focus as html_focus;
@@ -319,8 +319,8 @@ use crate::html::legend;
 use crate::html::marquee;
 pub use crate::html::media::{HAVE_ENOUGH_DATA, HAVE_NOTHING, MediaException, MediaProviderKind, MediaStreamPlayback};
 pub use crate::html::media_data::{
-    MEDIA_ERR_SRC_NOT_SUPPORTED, MediaElementOps, MediaSourceFailureSteps, MediaTrackLists, RemoteFetchData,
-    TimeMarchesOnReason,
+    MEDIA_ERR_SRC_NOT_SUPPORTED, MediaElementOps, MediaResourceOrigin, MediaSourceFailureSteps, MediaTrackLists,
+    RemoteFetchData, TimeMarchesOnReason,
 };
 use crate::html::media_presentation;
 use crate::html::named_properties;
@@ -2717,6 +2717,17 @@ pub fn document_url(cx: impl OnMainThread, this: &NodeCell) -> Rc<Url> {
     node(cx, this).document_core().url.get()
 }
 
+/// The URLs of the documents of the event loop, without those of SVG images.
+pub fn serialized_urls_of_documents_of_event_loop(cx: impl OnMainThread) -> Vec<ak::Utf16String> {
+    let mut urls = Vec::new();
+    crate::html::event_loop::documents::for_each_document(&MainThread::of(cx), |document| {
+        if !document.document_core().is_decoded_svg() {
+            urls.push(document_steps::serialized_document_url(document));
+        }
+    });
+    urls
+}
+
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#set-the-url
 pub fn set_the_url(cx: impl OnMainThread, this: &NodeCell, url: Url) {
     let (mut main_thread, document) = may_run_script_and_node(cx, this);
@@ -3933,12 +3944,8 @@ pub fn text_content(cx: impl OnMainThread, this: &NodeCell) -> Option<ak::Utf16S
 /// https://dom.spec.whatwg.org/#dom-node-textcontent
 ///
 /// Answers false where setting the value of an Attr node threw, whose exception `exception` then holds.
-///
-/// # Safety
-///
-/// The node must be live, `exception` must hold no exception.
 #[inline(always)]
-pub unsafe fn set_text_content(
+pub fn set_text_content(
     cx: impl OnMainThread,
     this: &NodeCell,
     value: Option<&ak::Utf16String>,
@@ -3964,12 +3971,8 @@ pub fn node_value(cx: impl OnMainThread, this: &NodeCell) -> Option<ak::Utf16Str
 /// https://dom.spec.whatwg.org/#dom-node-nodevalue
 ///
 /// Answers false where setting the value of an Attr node threw, whose exception `exception` then holds.
-///
-/// # Safety
-///
-/// The node must be live, `exception` must hold no exception.
 #[inline(always)]
-pub unsafe fn set_node_value(
+pub fn set_node_value(
     cx: impl OnMainThread,
     this: &NodeCell,
     value: Option<&ak::Utf16String>,
@@ -4227,17 +4230,13 @@ pub enum CloneNodeError {
     IsAShadowRoot,
     /// Appending a copy to its parent threw this DOMException.
     Append(PreInsertValidity),
-    /// A step that C++ runs threw, whose exception the slot of the clone holds.
+    /// A step threw, whose exception the slot of the clone holds.
     Threw,
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-clonenode
-///
-/// # Safety
-///
-/// The node must be live, `exception` must hold no exception.
 #[inline(always)]
-pub unsafe fn clone_node(
+pub fn clone_node(
     cx: impl OnMainThread,
     this: &NodeCell,
     subtree: bool,
@@ -4980,7 +4979,7 @@ pub use super::attr::SetAnAttributeResult;
 
 /// https://dom.spec.whatwg.org/#dom-element-setattributenode
 ///
-/// Answers the old attribute, or why it threw, where a step that C++ runs threw the exception that `exception` then
+/// Answers the old attribute, or why it threw, where a step threw the exception that `exception` then
 /// holds.
 #[inline(always)]
 pub fn set_attribute_node(
@@ -5967,8 +5966,8 @@ pub fn create_element_ns(
 ///
 /// # Safety
 ///
-/// `exception` must hold no exception. The returned node is only
-/// guaranteed to stay alive until the caller next calls into C++, so the caller must root it before then.
+/// The returned node is only guaranteed to stay alive until the caller next calls into C++, so the caller must root it
+/// before then.
 pub unsafe fn import_node(
     cx: impl OnMainThread,
     this: &NodeCell,
@@ -6574,6 +6573,7 @@ pub enum MediaFlag {
     /// https://html.spec.whatwg.org/multipage/media.html#show-poster-flag
     ShowPoster,
     ShowsStatistics,
+    HasCorsCrossOriginResponse,
 }
 
 impl MediaFlag {
@@ -6589,6 +6589,7 @@ impl MediaFlag {
             MediaFlag::PlaysMediaStream => crate::html::media::MEDIA_PLAYS_MEDIA_STREAM,
             MediaFlag::ShowPoster => crate::html::media::MEDIA_SHOW_POSTER,
             MediaFlag::ShowsStatistics => crate::html::media::MEDIA_SHOWS_STATISTICS,
+            MediaFlag::HasCorsCrossOriginResponse => crate::html::media::MEDIA_HAS_CORS_CROSS_ORIGIN_RESPONSE,
         }
     }
 }
@@ -6596,6 +6597,10 @@ impl MediaFlag {
 #[inline(always)]
 pub fn media_flag(cx: impl OnMainThread, this: &NodeCell, flag: MediaFlag) -> bool {
     media_core_of(cx, this).has(flag.bit())
+}
+
+pub fn media_element_is_fetching(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    crate::html::media_data::is_fetching(node(cx, this))
 }
 
 pub fn set_media_flag(cx: impl OnMainThread, this: &NodeCell, flag: MediaFlag, value: bool) {
@@ -7059,7 +7064,14 @@ pub fn media_is_current_fetch_generation(
 /// for the MediaError.
 pub fn media_resource_fetch_failed(cx: impl OnMainThread, this: &NodeCell, message: ak::Utf16String) {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
-    crate::html::media_data::resource_fetch_failed(&mut main_thread, element, message);
+    crate::html::media_data::media_data_cannot_be_used(&mut main_thread, element, message);
+}
+
+/// Fetches the media resource of `this`, a media element, from `first_byte` on again, from where a redirect led an
+/// earlier request.
+pub fn fetch_media_again_after_redirect(cx: impl OnMainThread, this: &NodeCell, first_byte: u64) {
+    let (mut main_thread, element) = may_run_script_and_node(cx, this);
+    crate::html::media_data::fetch_again_after_redirect(&mut main_thread, element, first_byte);
 }
 
 /// Queues the steps for where the fetch of the media resource of `this`, a media element, was interrupted.

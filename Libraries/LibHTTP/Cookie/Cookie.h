@@ -50,10 +50,6 @@ struct SameSiteContext {
 };
 
 struct Cookie {
-    String creation_time_to_string() const;
-    String last_access_time_to_string() const;
-    String expiry_time_to_string() const;
-
     String name;
     String value;
     SameSite same_site { SameSite::Default };
@@ -84,6 +80,7 @@ struct PartitionContext {
 struct VersionedCookie {
     Optional<Core::SharedVersion> cookie_version;
     String cookie;
+    Optional<UnixDateTime> earliest_expiry;
 };
 
 StringView same_site_to_string(SameSite same_site_mode);

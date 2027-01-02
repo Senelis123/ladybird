@@ -122,7 +122,7 @@ impl CppEventTarget {
         unsafe { RustEventTargetCore::of(self.0.non_null()) }
     }
 
-    pub(crate) fn set_owner<T: Interface>(&self, owner: Ref<T>) {
+    pub(super) fn set_owner<T: Interface>(&self, owner: Ref<T>) {
         let steps: &'static EventTargetOwnerSteps = &OwnerStepsOf::<T>::STEPS;
         let owner = NonNull::new(cell_into_abi(owner)).expect("the owner has a cell");
         // SAFETY: The steps take the live cell of an object of T.
@@ -222,6 +222,16 @@ impl CppEventTarget {
         } else if let Some(objects) = global_scope_objects_if_any(vm, realm) {
             objects.objects_with_pending_activity.borrow_mut(vm).remove(&address);
         }
+    }
+
+    /// Whether the target has pending activity in the global object of the realm.
+    pub(crate) fn has_pending_activity(&self, realm: Gc<Realm>) -> bool {
+        global_scope_objects_if_any(Vm::of_this_thread(), realm).is_some_and(|objects| {
+            objects
+                .objects_with_pending_activity
+                .borrow()
+                .contains_key(&self.as_ptr().addr())
+        })
     }
 
     /// Returns the legacyOutputDidListenersThrowFlag.

@@ -17,7 +17,6 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/NavigateParams.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
@@ -70,6 +69,10 @@ public:
     virtual Optional<URL::URL> active_document_url() const = 0;
     virtual Optional<URL::Origin> active_document_origin() const = 0;
     virtual bool active_document_is_completely_loaded() const = 0;
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#is-closing
+    virtual bool is_closing() const = 0;
+    virtual void set_closing(bool) = 0;
+    virtual bool is_script_closable() = 0;
     virtual bool active_document_is(DOM::Document const&) const = 0;
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#inclusive-descendant-navigables
@@ -94,7 +97,8 @@ public:
 
     virtual bool delays_the_load_event_of_its_container() const = 0;
 
-    WebIDL::ExceptionOr<void> navigate(NavigateParams);
+    // Returns false where the algorithm throws, which is a "SecurityError" DOMException.
+    bool navigate(NavigateParams);
 
     bool allowed_by_sandboxing_to_navigate(Navigable const& target, SourceSnapshotParams const&) const;
 

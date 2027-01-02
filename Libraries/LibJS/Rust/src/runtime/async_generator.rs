@@ -27,10 +27,10 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::native_function::{NativeClosure, NativeFunction};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
-use crate::runtime::promise::{Promise, promise_resolve};
+use crate::runtime::promise::{PromiseResolution, intrinsic_promise_resolve};
 use crate::runtime::promise_capability::IntrinsicPromiseCapability;
 use crate::runtime::promise_jobs::run_as_job_callback;
-use crate::runtime::promise_reaction::{PromiseReactionHandlers, PromiseReactionType, ThenFunctions};
+use crate::runtime::promise_reaction::PromiseReactionHandlers;
 use crate::runtime::realm::Realm;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Trace)]
@@ -139,12 +139,7 @@ impl AsyncGenerator {
     }
 
     // 27.6.3.4 AsyncGeneratorEnqueue ( generator, completion, promiseCapability ), https://tc39.es/ecma262/#sec-asyncgeneratorenqueue
-    pub fn async_generator_enqueue(
-        &self,
-        vm: &Vm,
-        completion: Completion,
-        promise_capability: IntrinsicPromiseCapability,
-    ) {
+    pub fn async_generator_enqueue(&self, completion: Completion, promise_capability: IntrinsicPromiseCapability) {
         // 1. Let request be AsyncGeneratorRequest { [[Completion]]: completion, [[Capability]]: promiseCapability }.
         let request = AsyncGeneratorRequest {
             completion,
@@ -152,7 +147,7 @@ impl AsyncGenerator {
         };
 
         // 2. Append request to generator.[[AsyncGeneratorQueue]].
-        self.async_generator_queue.borrow_mut(vm).push_back(request);
+        self.async_generator_queue.push_back(request);
 
         // 3. Return unused.
     }
@@ -177,29 +172,21 @@ impl AsyncGenerator {
         // NB: That is the generator's own context, which execute() runs in.
         debug_assert!(vm.running_execution_context() == Some(self.async_generator_context()));
 
-        // NB: These resume the generator in resume_after_await(), as the functions of steps 3 to 6 do.
-        let handlers = PromiseReactionHandlers::AsyncGeneratorAwait(Member::new(self.as_gc()));
+        // 2. Let promise be ? PromiseResolve(%Promise%, arg).
+        let promise = PromiseResolution::for_await(vm, realm, arg)?;
 
-        // OPTIMIZATION: PromiseResolve gives a primitive a promise that is fulfilled with it, and PerformPromiseThen of
-        //               that promise only enqueues the job of its fulfill reaction.
-        if !arg.is_object() {
-            let fulfill_job = handlers.job(vm, None, PromiseReactionType::Fulfill, arg);
-            vm.host_enqueue_promise_job()(vm, fulfill_job.job, fulfill_job.realm);
-        } else {
-            // 2. Let promise be ? PromiseResolve(%Promise%, arg).
-            let promise = promise_resolve(vm, realm.intrinsics().promise_constructor(vm).upcast(), arg)?
-                .downcast::<Promise>()
-                .expect("PromiseResolve of %Promise% returns a Promise");
-
-            // 3. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures asyncContext and
-            //    performs the following steps when called:
-            // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
-            // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and
-            //    performs the following steps when called:
-            // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
-            // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
-            promise.perform_then_with(vm, ThenFunctions::OfAwait(handlers), None);
-        }
+        // 3. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures asyncContext and
+        //    performs the following steps when called:
+        // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
+        // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and
+        //    performs the following steps when called:
+        // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
+        // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
+        // NB: resume_after_await() implements both closures.
+        promise.perform_then_with(
+            vm,
+            PromiseReactionHandlers::AsyncGeneratorAwait(Member::new(self.as_gc())),
+        );
 
         if matches!(
             self.async_generator_context_ref().script_or_module(),
@@ -423,11 +410,7 @@ impl AsyncGenerator {
         assert!(completion.completion_type() == CompletionType::Return);
 
         // 7. Let promiseCompletion be Completion(PromiseResolve(%Promise%, completion.[[Value]])).
-        let promise_completion = promise_resolve(
-            vm,
-            realm.intrinsics().promise_constructor(vm).upcast(),
-            completion.value(),
-        );
+        let promise_completion = intrinsic_promise_resolve(vm, realm, completion.value());
 
         // 8. If promiseCompletion is an abrupt completion, then
         // 9. Assert: promiseCompletion is a normal completion.
@@ -469,9 +452,6 @@ impl AsyncGenerator {
         );
 
         // 15. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
-        let promise = promise
-            .downcast::<Promise>()
-            .expect("PromiseResolve of %Promise% returns a Promise");
         promise.perform_then(
             vm,
             Value::from_object(on_fulfilled),
@@ -487,11 +467,7 @@ impl AsyncGenerator {
         // 1. Assert: generator.[[AsyncGeneratorQueue]] is not empty.
         // 2. Let next be the first element of generator.[[AsyncGeneratorQueue]].
         // 3. Remove the first element from generator.[[AsyncGeneratorQueue]].
-        let next = self
-            .async_generator_queue
-            .borrow_mut(vm)
-            .pop_front()
-            .expect("the queue is not empty");
+        let next = self.async_generator_queue.pop_front().expect("the queue is not empty");
 
         // 4. Let promiseCapability be next.[[Capability]].
         let promise_capability = next.capability;

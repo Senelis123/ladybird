@@ -40,6 +40,7 @@ use super::iframe::stop_lazy_loading;
 use super::lazy_loading_element::will_lazy_load_element;
 use super::navigable_container::{about_blank, node_navigable, url_matches_about_blank, url_matches_about_srcdoc};
 use super::navigation_hooks;
+use super::navigation_rate_limit::NavigationRateLimit;
 use super::session_history_entry::{SessionHistoryEntry, SessionHistoryEntryField};
 use super::web_view_hints::WebViewHints;
 use super::window_hooks;
@@ -56,7 +57,7 @@ use crate::dom::node_core::{DocumentLifecycleFlag, DocumentLoadingFlag, Document
 use crate::dom::node_ref::{NodeRef, NullableNodeRef, RawNodeRef, RawNullableNodeRef};
 use crate::dom::prefix::OpaqueCxx;
 use crate::dom::rendering_pending::{RenderingPendingReason, set_rendering_pending};
-use crate::dom::trace::WrappableMember;
+use crate::dom::trace::{InterfaceObjectMember, InterfaceObjectRef, WrappableMember};
 use crate::html::keyboard_scroll::KeyboardScrollField;
 use crate::layout::used_values::FfiCssPixelRect;
 use crate::stage::MayRunScript;
@@ -382,6 +383,11 @@ impl WeakNavigableMember {
     }
 }
 
+/// A Location, laid out as C++'s GC::Member<Bindings::RustInterfaceCell>.
+#[derive(Trace)]
+#[repr(transparent)]
+pub struct LocationMember(InterfaceObjectMember);
+
 /// The state of a navigable that Rust keeps.
 #[derive(Trace)]
 #[repr(C)]
@@ -393,6 +399,8 @@ pub struct NavigableCore {
     parent: NavigableMember,
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
     container: NodeMember,
+    /// The Location of the active window while another process hosts it, once script asked for it.
+    remote_location: LocationMember,
     /// https://github.com/whatwg/html/issues/9690
     #[gc(untraced)]
     has_been_destroyed: Cell<bool>,
@@ -500,6 +508,11 @@ pub struct LocalNavigableCore {
     needs_to_record_display_list: Cell<bool>,
     #[gc(untraced)]
     keyboard_scroll: KeyboardScrollField,
+    #[gc(untraced)]
+    navigation_rate_limit: NavigationRateLimit,
+    /// The effective zoom of the box of the container that shows the navigable, or 1 where another process hosts that.
+    #[gc(untraced)]
+    container_zoom: Cell<f64>,
 }
 
 /// The start of every HTML::LocalNavigable.
@@ -572,6 +585,15 @@ impl NavigableRef {
     /// https://github.com/whatwg/html/issues/9690
     pub fn has_been_destroyed(self) -> bool {
         self.core().has_been_destroyed.get()
+    }
+
+    /// The Location of the active window, which another process hosts, if script asked for it before.
+    pub fn remote_location(self) -> Option<InterfaceObjectRef> {
+        self.core().remote_location.0.get()
+    }
+
+    pub fn set_remote_location(self, location: InterfaceObjectRef) {
+        self.core().remote_location.0.set(location);
     }
 
     /// https://github.com/whatwg/html/issues/9690
@@ -791,7 +813,7 @@ impl NavigableRef {
         }
     }
 
-    fn active_browsing_context_opener_navigable(self) -> Option<NavigableRef> {
+    pub fn active_browsing_context_opener_navigable(self) -> Option<NavigableRef> {
         match self.as_local() {
             Some(navigable) => navigable.active_browsing_context()?.opener_navigable(),
             // SAFETY: The navigable is live, and another process hosts it.
@@ -876,7 +898,7 @@ impl LocalNavigableRef {
     }
 
     /// The outermost navigable around this one whose document this process hosts.
-    pub(super) fn local_root(self) -> Self {
+    pub fn local_root(self) -> Self {
         core::iter::successors(Some(self), |navigable| navigable.local_parent())
             .last()
             .unwrap_or(self)
@@ -891,8 +913,20 @@ impl LocalNavigableRef {
             .map(|document| unsafe { NodeRef::from_pointer(document) })
     }
 
+    pub fn navigation_rate_limit(&self) -> &NavigationRateLimit {
+        &self.local_core().navigation_rate_limit
+    }
+
     pub(super) fn keyboard_scroll(&self) -> &KeyboardScrollField {
         &self.local_core().keyboard_scroll
+    }
+
+    pub(crate) fn needs_repaint(self) -> bool {
+        self.local_core().needs_repaint.get()
+    }
+
+    pub(crate) fn needs_to_record_display_list(self) -> bool {
+        self.local_core().needs_to_record_display_list.get()
     }
 
     pub(crate) fn set_needs_repaint(self) {
@@ -904,6 +938,20 @@ impl LocalNavigableRef {
 
     pub(crate) fn set_needs_to_record_display_list(self) {
         self.local_core().needs_to_record_display_list.set(true);
+    }
+
+    /// The effective zoom of the box of the container that shows the navigable. A CSS pixel of its documents is that
+    /// many CSS pixels of the container's document.
+    pub(crate) fn container_zoom(self) -> f64 {
+        self.local_core().container_zoom.get()
+    }
+
+    /// The zoom that the containers around the navigable multiply its device pixel ratio by.
+    // https://drafts.csswg.org/css-viewport/#zoom-om
+    pub fn zoom_from_containers(self) -> f64 {
+        core::iter::successors(Some(self), |navigable| navigable.local_parent())
+            .map(Self::container_zoom)
+            .product()
     }
 
     /// Where the viewport is scrolled to, and its size.
@@ -2244,18 +2292,6 @@ pub unsafe extern "C" fn rust_html_navigable_active_document_has_cross_site_ance
     navigable: RawNavigableRef,
 ) -> bool {
     navigable.active_document_has_cross_site_ancestor()
-}
-
-/// # Safety
-///
-/// The navigables must be live HTML::Navigables, `navigable` must have an active document, and the call must be made on
-/// the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_navigable_is_familiar_with(
-    navigable: RawNavigableRef,
-    other: RawNavigableRef,
-) -> bool {
-    navigable.is_familiar_with(other)
 }
 
 /// # Safety

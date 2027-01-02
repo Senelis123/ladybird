@@ -1009,7 +1009,6 @@ fn truthiness_of_a_wrapper_link_checks_the_osr_input_once() {
         vec![BlockId(0), BlockId(1)],
         vec![BlockId(2)],
         vec![BlockId(2)],
-        vec![BlockId(2)],
     ] {
         graph.add_block(Block {
             predecessors: graph.list(&predecessors),
@@ -1052,10 +1051,10 @@ fn truthiness_of_a_wrapper_link_checks_the_osr_input_once() {
     let phi = node(&mut graph, Op::Phi, vec![link, slot], Some(Repr::Tagged));
     let branch = node(
         &mut graph,
-        Op::BranchTruthy {
+        Op::Branch {
+            condition: BranchCondition::Truthy,
             if_true: BlockId(3),
             if_false: BlockId(4),
-            fallback: BlockId(5),
         },
         vec![phi],
         None,
@@ -1063,17 +1062,29 @@ fn truthiness_of_a_wrapper_link_checks_the_osr_input_once() {
     graph.blocks[2].start_frame_state = Some(state);
     graph.blocks[2].phis.push(phi);
     graph.blocks[2].control = Some(branch);
-    for block in 3..6 {
+    for block in 3..5 {
         let ret = node(&mut graph, Op::Return, vec![phi], None);
         graph.blocks[block].control = Some(ret);
     }
     verify(&graph).unwrap();
     super::simplify::run(&mut graph, crate::test_zone());
-    assert!(matches!(graph.node(branch).op, Op::BranchTruthy { .. }));
+    assert!(matches!(
+        graph.node(branch).op,
+        Op::Branch {
+            condition: BranchCondition::Truthy,
+            ..
+        }
+    ));
     graph.dependencies.push(Dependency::NoHtmlDdaObjects);
     graph.exit_sites.push((0, 0, crate::code::ExitKind::BadType));
     super::simplify::run(&mut graph, crate::test_zone());
-    assert!(matches!(graph.node(branch).op, Op::BranchTruthy { .. }));
+    assert!(matches!(
+        graph.node(branch).op,
+        Op::Branch {
+            condition: BranchCondition::Truthy,
+            ..
+        }
+    ));
     assert_eq!(graph.node(phi).inputs[1], slot);
     graph.exit_sites.clear();
     super::simplify::run(&mut graph, crate::test_zone());
@@ -1117,11 +1128,10 @@ fn uses_in_the_body_and_control_share_a_box_of_an_unboxed_phi() {
 
 #[test]
 fn simplification_tests_the_truthiness_of_boxed_int32_values_unboxed() {
-    // b0 branches on the truthiness of a boxed int32 to b1 and b2, with b3
-    // as the fallback for other values.
+    // b0 branches on the truthiness of a boxed int32 to b1 and b2.
     let mut graph = Graph::default();
     graph.add_block(Block::default());
-    for _ in 1..4 {
+    for _ in 1..3 {
         graph.add_block(Block {
             predecessors: ak::ZoneVec::from_slice_in(&[BlockId(0)], crate::test_zone()),
             ..Block::default()
@@ -1133,17 +1143,17 @@ fn simplification_tests_the_truthiness_of_boxed_int32_values_unboxed() {
     let boxed = node(&mut graph, Op::BoxInt32, vec![unboxed], Some(Repr::Tagged));
     let branch = node(
         &mut graph,
-        Op::BranchTruthy {
+        Op::Branch {
+            condition: BranchCondition::Truthy,
             if_true: BlockId(1),
             if_false: BlockId(2),
-            fallback: BlockId(3),
         },
         vec![boxed],
         None,
     );
     graph.blocks[0].body.assign(&[array, address, unboxed, boxed]);
     graph.blocks[0].control = Some(branch);
-    for block in 1..4 {
+    for block in 1..3 {
         let ret = node(&mut graph, Op::Return, vec![array], None);
         graph.blocks[block].control = Some(ret);
     }
@@ -1264,6 +1274,33 @@ fn constant_bounds_checks_only_fold_when_the_unsigned_index_is_in_bounds() {
         verify(&graph).unwrap();
         super::simplify::run(&mut graph, crate::test_zone());
         assert_eq!(graph.blocks[0].body.contains(&check), !folds);
+        verify(&graph).unwrap();
+    }
+}
+
+#[test]
+fn an_unsigned_bounds_check_does_not_order_signed_values_with_a_large_count() {
+    use crate::ir::Comparison;
+    for (comparison, folds) in [(Comparison::LessThan, false), (Comparison::Below, true)] {
+        let (mut graph, _) = diamond();
+        let load_if_true = graph.blocks[1].body[0];
+        let index = node(&mut graph, Op::Constant(0), vec![], Some(Repr::Int32));
+        let count = node(&mut graph, Op::Constant(1 << 31), vec![], Some(Repr::Int32));
+        let check = node(&mut graph, Op::CheckBounds, vec![index, count], Some(Repr::Int32));
+        graph.nodes[check.index()].frame_state = Some(graph.add_frame_state(empty_frame_state()));
+        graph.blocks[0].body.push(check);
+        let branch = graph.control_id(BlockId(0));
+        graph.nodes[branch.index()].op = Op::Branch {
+            condition: BranchCondition::Int32(comparison),
+            if_true: BlockId(1),
+            if_false: BlockId(2),
+        };
+        graph.nodes[branch.index()].inputs = graph.list(&[index, count]);
+        verify(&graph).unwrap();
+        run_with_dominators(super::bounds_check_elimination::run, &mut graph);
+        assert_eq!(graph.node(branch).op == Op::Jump { target: BlockId(1) }, folds);
+        // NB: Either arm would be block 1 if the other one went away.
+        assert!(graph.blocks[1].body.contains(&load_if_true));
         verify(&graph).unwrap();
     }
 }
@@ -1683,32 +1720,26 @@ fn unboxing_phis_keeps_new_checks_of_still_tagged_inputs() {
     graph.blocks[3].body.push(check);
 
     // One arm passes the still tagged number to a phi that needs an integer.
-    for predecessors in [
-        vec![BlockId(3)],
-        vec![BlockId(3)],
-        vec![BlockId(3)],
-        vec![BlockId(4), BlockId(5)],
-    ] {
+    for predecessors in [vec![BlockId(3)], vec![BlockId(3)], vec![BlockId(4), BlockId(5)]] {
         graph.add_block(Block {
             predecessors: graph.list(&predecessors),
             ..Block::default()
         });
     }
     graph.blocks[3].control = Some(graph.add(
-        Op::BranchTruthy {
+        Op::Branch {
+            condition: BranchCondition::Truthy,
             if_true: BlockId(4),
             if_false: BlockId(5),
-            fallback: BlockId(6),
         },
         &[boolean],
         None,
     ));
     for index in 4..=5 {
-        graph.blocks[index].control = Some(graph.add(Op::Jump { target: BlockId(7) }, &[], None));
+        graph.blocks[index].control = Some(graph.add(Op::Jump { target: BlockId(6) }, &[], None));
     }
-    graph.blocks[6].control = Some(graph.add(Op::Return, &[no], None));
     let integer = graph.add(Op::Phi, &[number, one], Some(Repr::Tagged));
-    graph.blocks[7].phis.push(integer);
+    graph.blocks[6].phis.push(integer);
     let frame = graph.add_frame_state(FrameState {
         executable: 0,
         pc: 0,
@@ -1723,11 +1754,11 @@ fn unboxing_phis_keeps_new_checks_of_still_tagged_inputs() {
         values: graph.list(&[(0, number)]),
         ..graph.frame_state(frame).clone()
     }));
-    graph.blocks[7].start_frame_state = Some(frame);
+    graph.blocks[6].start_frame_state = Some(frame);
     let checked = graph.add(Op::CheckInt32, &[integer], Some(Repr::Int32));
     graph.nodes[checked.index()].frame_state = Some(frame);
-    graph.blocks[7].body.push(checked);
-    graph.blocks[7].control = Some(graph.add(Op::Return, &[integer], None));
+    graph.blocks[6].body.push(checked);
+    graph.blocks[6].control = Some(graph.add(Op::Return, &[integer], None));
 
     verify(&graph).unwrap();
     super::representation::run(&mut graph, crate::test_zone());

@@ -20,6 +20,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
+use libipc_rust::wire::{Decode, Encode};
 use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Attribute, CellHeader, DeferGc, DirectGetter, DirectGetterClass, EmbedderCell, EmbedderClass, EmbedderValue,
@@ -318,6 +319,10 @@ pub(crate) fn allocate<T: Interface>(vm: &Vm, build: impl FnOnce(&DeferGc<'_>) -
         if size != 0 {
             vm.heap().did_allocate_external_memory(size);
         }
+    }
+    if let Some(event_target) = object.cpp_parent() {
+        // SAFETY: The object keeps the EventTarget that it owns alive.
+        unsafe { CppEventTarget::from_raw(event_target.as_ptr()) }.set_owner(object);
     }
     object
 }
@@ -878,7 +883,7 @@ pub(crate) fn realm_is_window(realm: Gc<Realm>) -> bool {
 
 /// The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is.
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 pub(crate) enum NavigatorCompatibilityMode {
     Chrome = 0,
     Gecko = 1,

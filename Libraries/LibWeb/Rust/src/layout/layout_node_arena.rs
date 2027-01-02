@@ -464,6 +464,7 @@ struct DefaultScrollShiftAnchorSlot {
     generation: u8,
     anchor: NodeSlotId,
     anchor_is_clipped: bool,
+    remembered_scroll_offset: CssPixelPoint,
 }
 
 /// A text slot: the generation of the row last using it in the top 8 bits, and where its state is in
@@ -1295,6 +1296,9 @@ struct StyleNodeTables {
     /// The last remembered size of each element that has one. It is state of the element, not of its box, so it
     /// outlives the element's rows, as across display: none.
     last_remembered_sizes: CowMap<StyleNodeID, LastRememberedSize>,
+    /// The last remembered sizes of the elements that left the document since sizes were last recorded, by the unique ID
+    /// of the element.
+    last_remembered_sizes_of_departed_elements: CowMap<i64, LastRememberedSize>,
     /// https://drafts.csswg.org/css-contain-2/#relevant-to-the-user
     /// The elements with content-visibility: auto that the document last found relevant to the user. Any other such
     /// element skips its contents, as one whose proximity to the viewport is not determined yet does.
@@ -1510,6 +1514,8 @@ pub(crate) struct LayoutNodeArena {
     bound_rows: BoundRows,
     /// What the navigable has scrolled the viewport to, which the viewport's row holds.
     viewport_scroll_offset: CssPixelPoint,
+    /// The device pixels per CSS pixel the document is painted with, which decide where its scrolled content snaps to.
+    device_pixels_per_css_pixel: f64,
     /// The style node of the document the last layout tree build was for. The style mirror names
     /// the document element as its first DOM child.
     document_style_node: Option<StyleNodeID>,
@@ -1588,6 +1594,8 @@ pub(crate) struct LayoutNodeArena {
     default_scroll_shift_anchors: Vec<DefaultScrollShiftAnchorSlot>,
     /// How many slots of `default_scroll_shift_anchors` hold an anchor.
     default_scroll_shift_anchor_count: usize,
+    /// The boxes laid out with anchors that scroll containers move.
+    boxes_following_scrolled_anchors: CowMap<NodeSlotId, ()>,
     text_slots: TextSlots,
     pub(super) searchable_text: crate::fork::ForkReset<Option<Vec<super::text_queries::MappedText>>>,
     replaced_content_facts: CowVec<ReplacedContentFactsSlot, REPLACED_CONTENT_FACTS_PER_CHUNK>,
@@ -1795,6 +1803,7 @@ impl LayoutNodeArena {
             first_rows_by_style_node: RowsByStyleNode::default(),
             bound_rows: Default::default(),
             viewport_scroll_offset: CssPixelPoint::default(),
+            device_pixels_per_css_pixel: 1.0,
             document_style_node: (None),
             style_engine: ArenaStyleEngine(crate::css::style::StyleEngineHandle::null()),
             queued_box_presence: None,
@@ -1831,6 +1840,7 @@ impl LayoutNodeArena {
             live_count: 0,
             default_scroll_shift_anchors: Vec::new(),
             default_scroll_shift_anchor_count: 0,
+            boxes_following_scrolled_anchors: Default::default(),
             text_slots: TextSlots::default(),
             searchable_text: Default::default(),
             replaced_content_facts: CowVec::default(),
@@ -3118,22 +3128,37 @@ impl LayoutNodeArena {
         }
     }
 
+    /// Records the device pixels per CSS pixel the document is painted with.
+    pub(crate) fn set_device_pixels_per_css_pixel(&mut self, device_pixels_per_css_pixel: f64) {
+        self.device_pixels_per_css_pixel = device_pixels_per_css_pixel;
+        self.mark_boxes_laid_out_by_scrolled_anchors_for_layout();
+    }
+
+    /// The scroll offset of the box `slot` as painting applies it, which moves scrolled content by whole device pixels.
+    pub(crate) fn painted_row_scroll_offset(&self, slot: NodeSlotId) -> CssPixelPoint {
+        let offset = self.row_scroll_offset(slot);
+        let scale = self.device_pixels_per_css_pixel;
+        let snap = |offset: CssPixels| CssPixels::nearest_value_for((offset.to_double() * scale).round() / scale);
+        CssPixelPoint::new(snap(offset.x), snap(offset.y))
+    }
+
     /// https://drafts.csswg.org/css-anchor-position-1/#determine-position-fallback-styles
     /// Marks the boxes laid out with position options for relayout, as whether an option fits depends on where its
     /// anchors are scrolled to, and which option a name refers to can depend on the cascade layer order. Their boxes stay,
-    /// so each keeps its last successful position option.
+    /// so each keeps its last successful position option. The other boxes whose anchors scroll are marked as well.
     /// NB: Each option can read other anchors, through anchor() or a position-anchor of its own, so any scroll may change
     ///     which of them fits.
-    pub(crate) fn mark_boxes_with_position_options_for_layout(&mut self) {
-        if self.position_options_in_use.is_empty() {
-            return;
-        }
+    pub(crate) fn mark_boxes_laid_out_by_scrolled_anchors_for_layout(&mut self) {
+        let mut following = std::mem::take(&mut self.boxes_following_scrolled_anchors);
+        following.retain(|&node, _| self.slot_is_live(node));
         let scrolled: Vec<NodeSlotId> = self
             .position_options_in_use
             .keys()
+            .chain(following.keys())
             .copied()
             .filter(|&node| self.slot_is_live(node))
             .collect();
+        self.boxes_following_scrolled_anchors = following;
         for node in scrolled {
             self.mark_positioned_box_for_layout(node);
         }
@@ -3209,6 +3234,7 @@ impl LayoutNodeArena {
             pseudo_element_scroll_offsets,
             last_successful_position_options,
             last_remembered_sizes,
+            last_remembered_sizes_of_departed_elements: _,
             elements_relevant_to_the_user,
             writing_suggestion,
         } = &mut self.style_node_tables;
@@ -6505,14 +6531,6 @@ impl LayoutNodeArena {
         }
     }
 
-    /// The position option the committed layout of the box `node` uses, if it has position options.
-    pub(crate) fn position_option_in_use(
-        &self,
-        node: NodeSlotId,
-    ) -> Option<super::abspos_inputs::PositionOptionChoice> {
-        self.position_options_in_use.get(&node).copied()
-    }
-
     /// https://drafts.csswg.org/css-anchor-position-1/#last-successful-position-option
     pub(crate) fn last_successful_position_option(
         &self,
@@ -6527,6 +6545,11 @@ impl LayoutNodeArena {
             self.style_view(node)?,
         )
         .then_some(recorded.choice)
+    }
+
+    /// Whether scrolling can change how a box is laid out: one with position options, or one with anchors that scroll.
+    pub(crate) fn may_lay_out_boxes_by_scrolled_anchors(&self) -> bool {
+        self.may_have_position_options() || !self.boxes_following_scrolled_anchors.is_empty()
     }
 
     /// Whether a box was laid out with position options, or has a last successful position option.
@@ -6571,13 +6594,19 @@ impl LayoutNodeArena {
             .or_else(|| self.confined_abspos_layout_inputs.get(&node).copied())
     }
 
-    pub(crate) fn set_default_scroll_shift(
-        &mut self,
-        id: NodeSlotId,
-        anchor: NodeSlotId,
-        compensates_for_horizontal_scroll: bool,
-        compensates_for_vertical_scroll: bool,
-    ) {
+    pub(crate) fn set_default_scroll_shift(&mut self, id: NodeSlotId, shift: super::abspos_inputs::DefaultScrollShift) {
+        let super::abspos_inputs::DefaultScrollShift {
+            anchor,
+            compensates_for_horizontal_scroll,
+            compensates_for_vertical_scroll,
+            remembered_scroll_offset,
+            follows_scrolled_anchors,
+        } = shift;
+        if follows_scrolled_anchors {
+            self.boxes_following_scrolled_anchors.insert(id, ());
+        } else if !self.boxes_following_scrolled_anchors.is_empty() {
+            self.boxes_following_scrolled_anchors.remove(&id);
+        }
         let anchor_is_live = self.slot_is_live(anchor);
         let anchor = if anchor_is_live { anchor } else { NodeSlotId::INVALID };
         let compensates_for_horizontal_scroll = anchor_is_live && compensates_for_horizontal_scroll;
@@ -6586,7 +6615,8 @@ impl LayoutNodeArena {
         let scroll_shift_inputs_changed = self.default_scroll_shift_anchor(id) != anchor
             || (previous_flags & NodeFlag::CompensatesForHorizontalScroll as u32 != 0)
                 != compensates_for_horizontal_scroll
-            || (previous_flags & NodeFlag::CompensatesForVerticalScroll as u32 != 0) != compensates_for_vertical_scroll;
+            || (previous_flags & NodeFlag::CompensatesForVerticalScroll as u32 != 0) != compensates_for_vertical_scroll
+            || (anchor_is_live && self.remembered_scroll_offset(id) != remembered_scroll_offset);
         {
             let slots = &mut self.default_scroll_shift_anchors;
             let index = id.slot_index() as usize;
@@ -6604,6 +6634,7 @@ impl LayoutNodeArena {
                     anchor_is_clipped: previous.anchor_is_clipped
                         && previous.generation == id.generation()
                         && previous.anchor == anchor,
+                    remembered_scroll_offset,
                 };
             } else {
                 self.clear_default_scroll_shift_anchor(index);
@@ -6637,6 +6668,14 @@ impl LayoutNodeArena {
             return NodeSlotId::INVALID;
         }
         slot.anchor
+    }
+
+    /// The scroll offset of its default anchor that the positioned box `id` was laid out at.
+    pub(crate) fn remembered_scroll_offset(&self, id: NodeSlotId) -> CssPixelPoint {
+        self.default_scroll_shift_anchors
+            .get(id.slot_index() as usize)
+            .filter(|slot| slot.generation == id.generation())
+            .map_or_else(CssPixelPoint::default, |slot| slot.remembered_scroll_offset)
     }
 
     /// Whether the default anchor box of the positioned box `id` was found to be clipped by intervening boxes.
@@ -7602,6 +7641,36 @@ impl LayoutNodeArena {
         }
     }
 
+    /// Keeps the last remembered size of the element of `node`, which leaves the document, until sizes are recorded next.
+    /// NB: An element only loses its size at the time ResizeObserver events are determined, so one that is back in the
+    ///     document by then still has it, while its identity does not outlive its departure.
+    pub(crate) fn keep_last_remembered_size_of_departing_element(&mut self, node: StyleNodeID, element: i64) {
+        if let Some(size) = self.last_remembered_size(node) {
+            self.style_node_tables
+                .last_remembered_sizes_of_departed_elements
+                .insert(element, size);
+        }
+    }
+
+    /// Gives the element that arrives as `node` the last remembered size it left the document with, if that was kept.
+    pub(crate) fn take_back_last_remembered_size(&mut self, node: StyleNodeID, element: i64) {
+        let sizes = &mut self.style_node_tables.last_remembered_sizes_of_departed_elements;
+        if !sizes.is_empty()
+            && let Some(size) = sizes.remove(&element)
+        {
+            self.style_node_tables.last_remembered_sizes.insert(node, size);
+        }
+    }
+
+    /// Forgets the last remembered size that `element` left the document with. Its layout in the document it moved to
+    /// may have it lose that size, which this document is not told of.
+    pub(crate) fn forget_last_remembered_size_of_departed_element(&mut self, element: i64) {
+        let sizes = &mut self.style_node_tables.last_remembered_sizes_of_departed_elements;
+        if !sizes.is_empty() {
+            sizes.remove(&element);
+        }
+    }
+
     /// Whether an element may record or hold a last remembered size.
     pub(crate) fn may_have_last_remembered_sizes(&self) -> bool {
         !self.rows_remembering_their_size.is_empty() || !self.style_node_tables.last_remembered_sizes.is_empty()
@@ -7635,6 +7704,13 @@ impl LayoutNodeArena {
     /// sizes in the next update.
     pub(crate) fn record_last_remembered_sizes(&mut self, skips_rows_enrolled_since_last_time: bool) {
         use crate::css::css_enums::writing_mode;
+        if !self
+            .style_node_tables
+            .last_remembered_sizes_of_departed_elements
+            .is_empty()
+        {
+            self.style_node_tables.last_remembered_sizes_of_departed_elements = Default::default();
+        }
         if !self.may_have_last_remembered_sizes() {
             return;
         }
@@ -9565,13 +9641,27 @@ mod tests {
             .tell_host(&crate::stage::MainThread::for_test());
     }
 
+    fn shift_with_anchor(
+        anchor: NodeSlotId,
+        compensates_for_horizontal_scroll: bool,
+        compensates_for_vertical_scroll: bool,
+    ) -> crate::layout::abspos_inputs::DefaultScrollShift {
+        crate::layout::abspos_inputs::DefaultScrollShift {
+            anchor,
+            compensates_for_horizontal_scroll,
+            compensates_for_vertical_scroll,
+            remembered_scroll_offset: crate::layout::CssPixelPoint::default(),
+            follows_scrolled_anchors: false,
+        }
+    }
+
     #[test]
     fn default_scroll_shift_anchors_behave_like_weak_references() {
         let mut arena = LayoutNodeArena::new();
         let positioned = arena.allocate_for_test();
         let anchor = arena.allocate_for_test();
 
-        arena.set_default_scroll_shift(positioned.slot, anchor.slot, true, false);
+        arena.set_default_scroll_shift(positioned.slot, shift_with_anchor(anchor.slot, true, false));
         assert!(arena.may_have_default_scroll_shift_anchor());
         assert_eq!(arena.default_scroll_shift_anchor(positioned.slot), anchor.slot);
         let flags = arena.data(positioned.slot).flags.get();
@@ -9587,12 +9677,15 @@ mod tests {
         assert_eq!(anchor_slot_reoccupant.slot.slot_index(), anchor.slot.slot_index());
         assert!(arena.default_scroll_shift_anchor(positioned.slot).is_invalid());
 
-        arena.set_default_scroll_shift(positioned.slot, anchor_slot_reoccupant.slot, true, true);
+        arena.set_default_scroll_shift(
+            positioned.slot,
+            shift_with_anchor(anchor_slot_reoccupant.slot, true, true),
+        );
         assert_eq!(
             arena.default_scroll_shift_anchor(positioned.slot),
             anchor_slot_reoccupant.slot
         );
-        arena.set_default_scroll_shift(positioned.slot, NodeSlotId::INVALID, false, false);
+        arena.set_default_scroll_shift(positioned.slot, shift_with_anchor(NodeSlotId::INVALID, false, false));
         assert!(arena.default_scroll_shift_anchor(positioned.slot).is_invalid());
         let cleared_flags = arena.data(positioned.slot).flags.get();
         assert_eq!(cleared_flags & NodeFlag::CompensatesForHorizontalScroll as u32, 0);
@@ -9606,7 +9699,10 @@ mod tests {
             positioned_slot_reoccupant.slot.slot_index(),
             positioned.slot.slot_index()
         );
-        arena.set_default_scroll_shift(positioned_slot_reoccupant.slot, anchor_slot_reoccupant.slot, true, true);
+        arena.set_default_scroll_shift(
+            positioned_slot_reoccupant.slot,
+            shift_with_anchor(anchor_slot_reoccupant.slot, true, true),
+        );
         arena
             .free_subtree(positioned_slot_reoccupant.slot)
             .tell_host(&crate::stage::MainThread::for_test());
@@ -9644,23 +9740,23 @@ mod tests {
                 .is_some_and(|bits| bits.contains(VisualContextBoxDirtyKind::DefaultScrollShiftInputsChanged))
         };
 
-        arena.set_default_scroll_shift(positioned.slot, NodeSlotId::INVALID, false, false);
+        arena.set_default_scroll_shift(positioned.slot, shift_with_anchor(NodeSlotId::INVALID, false, false));
         assert!(!notes_scroll_shift_change(&mut arena));
 
-        arena.set_default_scroll_shift(positioned.slot, anchor.slot, true, false);
+        arena.set_default_scroll_shift(positioned.slot, shift_with_anchor(anchor.slot, true, false));
         assert!(notes_scroll_shift_change(&mut arena));
-        arena.set_default_scroll_shift(positioned.slot, anchor.slot, true, false);
+        arena.set_default_scroll_shift(positioned.slot, shift_with_anchor(anchor.slot, true, false));
         assert!(!notes_scroll_shift_change(&mut arena));
 
-        arena.set_default_scroll_shift(positioned.slot, anchor.slot, true, true);
+        arena.set_default_scroll_shift(positioned.slot, shift_with_anchor(anchor.slot, true, true));
         assert!(notes_scroll_shift_change(&mut arena));
-        arena.set_default_scroll_shift(positioned.slot, other_anchor.slot, true, true);
+        arena.set_default_scroll_shift(positioned.slot, shift_with_anchor(other_anchor.slot, true, true));
         assert!(notes_scroll_shift_change(&mut arena));
-        arena.set_default_scroll_shift(positioned.slot, NodeSlotId::INVALID, false, false);
+        arena.set_default_scroll_shift(positioned.slot, shift_with_anchor(NodeSlotId::INVALID, false, false));
         assert!(notes_scroll_shift_change(&mut arena));
 
         let mut anchored_pairs = Vec::new();
-        arena.set_default_scroll_shift(positioned.slot, anchor.slot, false, true);
+        arena.set_default_scroll_shift(positioned.slot, shift_with_anchor(anchor.slot, false, true));
         arena.for_each_default_scroll_shift_anchor(|positioned, anchor| anchored_pairs.push((positioned, anchor)));
         assert_eq!(anchored_pairs, vec![(positioned.slot, anchor.slot)]);
         arena

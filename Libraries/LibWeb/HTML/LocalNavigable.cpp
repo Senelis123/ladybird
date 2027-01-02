@@ -46,11 +46,7 @@
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/HTMLBRElement.h>
-#include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLParagraphElement.h>
-#include <LibWeb/HTML/History.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
@@ -63,7 +59,6 @@
 #include <LibWeb/HTML/PolicyContainerFromFetchResponse.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
-#include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
@@ -229,6 +224,7 @@ LocalNavigable::LocalNavigable(
 
     m_local_core.needs_repaint = true;
     m_local_core.needs_to_record_display_list = true;
+    m_local_core.container_zoom = 1;
 
     all_local_navigables().set(*this);
 
@@ -646,10 +642,8 @@ void LocalNavigable::update_nonchanging_navigable_history_step_state(HistoryObje
         }
 
         // 2. Set document's history object's index to scriptHistoryIndex.
-        document->history()->set_index(script_history_index);
-
         // 3. Set document's history object's length to scriptHistoryLength.
-        document->history()->set_length(script_history_length);
+        document->set_history_index_and_length(script_history_index, script_history_length);
 
         // AD-HOC: The UI process caps the session history, and drops its oldest entries when a new one goes beyond that.
         //         See: https://github.com/whatwg/html/issues/8620
@@ -978,44 +972,6 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
     if (document)
         document_id = document->unique_id();
     m_local_core.active_session_history_entry->document_state()->set_document_id(document_id);
-}
-
-static constexpr u32 max_navigation_or_history_updates_in_rate_limit_window = 200;
-static constexpr auto navigation_or_history_update_rate_limit_window_duration = AK::Duration::from_seconds(10);
-
-// https://html.spec.whatwg.org/multipage/document-sequences.html#allowed-to-perform-a-navigation-or-history-update
-LocalNavigable::NavigationOrHistoryUpdatePermission LocalNavigable::allowed_to_perform_a_navigation_or_history_update()
-{
-    // An allowed to perform a navigation or history update algorithm, which is implementation-defined and returns
-    // either allowed or blocked.
-    // NB: We block a navigable's navigations and history updates after it has done too many of them within a short
-    //     timespan, so a page cannot flood the session history or keep the event loop busy navigating.
-    auto now = MonotonicTime::now_coarse();
-    if (!m_navigation_or_history_update_rate_limit_held_for_testing
-        && now - m_navigation_or_history_update_rate_limit_window_start > navigation_or_history_update_rate_limit_window_duration) {
-        m_navigation_or_history_update_rate_limit_window_start = now;
-        m_navigation_or_history_updates_in_rate_limit_window = 0;
-    }
-
-    if (m_navigation_or_history_updates_in_rate_limit_window >= max_navigation_or_history_updates_in_rate_limit_window)
-        return NavigationOrHistoryUpdatePermission::Blocked;
-
-    ++m_navigation_or_history_updates_in_rate_limit_window;
-    return NavigationOrHistoryUpdatePermission::Allowed;
-}
-
-void LocalNavigable::exhaust_navigation_or_history_update_rate_limit_for_testing()
-{
-    // The hold keeps the window from expiring with time, so only the reset between tests lifts the limit again.
-    m_navigation_or_history_update_rate_limit_held_for_testing = true;
-    m_navigation_or_history_updates_in_rate_limit_window = max_navigation_or_history_updates_in_rate_limit_window;
-}
-
-void LocalNavigable::reset_navigation_or_history_update_rate_limit_for_testing()
-{
-    m_navigation_or_history_update_rate_limit_held_for_testing = false;
-    m_navigation_or_history_update_rate_limit_window_start = MonotonicTime::now_coarse();
-    m_navigation_or_history_updates_in_rate_limit_window = 0;
 }
 
 Optional<u64> LocalNavigable::browsing_context_group_id() const
@@ -1497,50 +1453,16 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#evaluate-a-javascript:-url
-GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const& url, URL::Origin const& new_document_origin, TargetSnapshotParams const& target_snapshot_params, Utf16String navigation_id)
+// NB: Steps 1 to 9, which run the script, are in Bindings/Rust/src/html/navigable.rs.
+GC::Ref<PendingDocument> LocalNavigable::load_the_result_of_a_javascript_url(Utf16String const& result, URL::Origin const& new_document_origin, TargetSnapshotParams const& target_snapshot_params, Utf16String navigation_id)
 {
     VERIFY(active_window());
-
-    // 1. Let encodedScriptSource be the result of running the URL serializer on url with exclude scheme set to true.
-    // NB: LibURL has no exclude scheme option, so this removes the leading "javascript:" from the serialization.
-    auto url_string = url.serialize();
-    auto encoded_script_source = url_string.bytes_as_string_view().substring_view(11);
-
-    // 2. Let scriptSource be the UTF-8 decoding of the percent-decoding of encodedScriptSource.
-    auto percent_decoded_script_source = URL::percent_decode(encoded_script_source);
-    auto script_source = Utf16String::from_utf8_with_replacement_character(percent_decoded_script_source.view());
-
-    // 3. Let settings be targetNavigable's active document's relevant settings object.
-    auto& settings = active_document()->relevant_settings_object();
-
-    // 4. Let baseURL be settings's API base URL.
-    auto base_url = settings.api_base_url();
-
-    // 5. Let script be the result of creating a classic script given scriptSource, settings, baseURL, and the default script fetch options.
-    auto script = HTML::ClassicScript::create("(javascript url)", script_source, settings, base_url);
-
-    auto document_before_evaluation = active_document();
-
-    // 6. Let evaluationStatus be the result of running the classic script script.
-    // 7. Let result be null.
-    // 8. If evaluationStatus is a normal completion, and evaluationStatus.[[Value]] is a String, then set result to evaluationStatus.[[Value]].
-    auto result = script->run_for_string_result();
-
-    // 9. Otherwise, return null.
-    if (!result.has_value())
-        return nullptr;
-
-    // AD-HOC: As navigate_to_a_javascript_url() goes on for a navigation that a later one superseded, that one can be the
-    //         ongoing navigation here, or one the script itself began. It is what the navigable ends on, so the script's
-    //         result makes no document.
-    if (has_been_destroyed() || active_document() != document_before_evaluation || !ongoing_navigation().has<Empty>())
-        return nullptr;
 
     // 10. Let response be a new response with
     //     URL: targetNavigable's active document's URL
     //     header list: «(`Content-Type`, `text/html;charset=utf-8`)»
     //     body: the UTF-8 encoding of result, as a body
-    auto result_utf8 = result->to_utf8();
+    auto result_utf8 = result.to_utf8();
     auto response = Fetch::Infrastructure::Response::create();
     response->url_list().append(active_document()->url());
     response->header_list()->append({ "Content-Type"sv, "text/html;charset=utf-8"sv });
@@ -1709,8 +1631,7 @@ void web_html_local_navigable_request_navigation_start(LocalNavigable*, URL::FFI
 void web_html_local_navigable_navigation_population_failed(LocalNavigable*, FlatPtr raw_navigation_id);
 Fetch::Infrastructure::Request* web_html_create_a_javascript_url_request(URL::FFI::RustUrl const*, SourceSnapshotParams*);
 bool web_html_navigation_request_is_blocked_by_content_security_policy(Fetch::Infrastructure::Request*, DOM::RustFFI::CspNavigationType, LocalNavigable*);
-PendingDocument* web_html_evaluate_a_javascript_url(LocalNavigable*, URL::FFI::RustUrl const*, URL::FFI::FfiOrigin const* new_document_origin, TargetSnapshotParams const* target_snapshot_params, FlatPtr raw_navigation_id);
-bool web_html_pending_document_origin_is(PendingDocument*, URL::FFI::FfiOrigin const*);
+PendingDocument* web_html_load_the_result_of_a_javascript_url(LocalNavigable*, FlatPtr result, URL::FFI::FfiOrigin const* new_document_origin, TargetSnapshotParams const* target_snapshot_params, FlatPtr raw_navigation_id);
 void web_html_finalize_a_javascript_url_navigation(LocalNavigable*, u8 user_involvement, SessionHistoryEntry* history_entry, PendingDocument*, FlatPtr raw_navigation_id, URL::FFI::FfiOrigin const* initiator_origin, SessionHistoryEntry* entry_to_replace);
 }
 
@@ -1817,14 +1738,9 @@ bool web_html_navigation_request_is_blocked_by_content_security_policy(Fetch::In
     return ContentSecurityPolicy::navigation_request_is_blocked(*request, static_cast<ContentSecurityPolicy::Directives::Directive::NavigationType>(navigation_type), navigable->page());
 }
 
-PendingDocument* web_html_evaluate_a_javascript_url(LocalNavigable* navigable, URL::FFI::RustUrl const* url, URL::FFI::FfiOrigin const* new_document_origin, TargetSnapshotParams const* target_snapshot_params, FlatPtr raw_navigation_id)
+PendingDocument* web_html_load_the_result_of_a_javascript_url(LocalNavigable* navigable, FlatPtr result, URL::FFI::FfiOrigin const* new_document_origin, TargetSnapshotParams const* target_snapshot_params, FlatPtr raw_navigation_id)
 {
-    return navigable->evaluate_javascript_url(URL::RustIntegration::url_from_ffi(*url), URL::RustIntegration::origin_from_ffi(*new_document_origin), *target_snapshot_params, Utf16String::from_raw(raw_navigation_id)).ptr();
-}
-
-bool web_html_pending_document_origin_is(PendingDocument* pending_document, URL::FFI::FfiOrigin const* origin)
-{
-    return pending_document->origin() == URL::RustIntegration::origin_from_ffi(*origin);
+    return navigable->load_the_result_of_a_javascript_url(Utf16String::from_raw(result), URL::RustIntegration::origin_from_ffi(*new_document_origin), *target_snapshot_params, Utf16String::from_raw(raw_navigation_id)).ptr();
 }
 
 void web_html_finalize_a_javascript_url_navigation(LocalNavigable* navigable, u8 user_involvement, SessionHistoryEntry* history_entry, PendingDocument* pending_document, FlatPtr raw_navigation_id, URL::FFI::FfiOrigin const* initiator_origin, SessionHistoryEntry* entry_to_replace)
@@ -1930,7 +1846,7 @@ void LocalNavigable::initialize_stand_in(RemoteNavigable& remote_navigable, Sess
     // until the stand-in's document, or the one it populates, activates and makes itself the proxy's [[Window]].
     // The stand-in's window stays the [[Window]] meanwhile, for the tasks the population queues on it.
     remote_navigable.set_window_proxy(*browsing_context->window_proxy());
-    browsing_context->window_proxy()->set_remote_window_over_provisional_window(remote_navigable.active_window());
+    browsing_context->window_proxy()->set_remote_window_over_provisional_window(remote_navigable);
     m_provisional_for = remote_navigable;
     remote_navigable.set_provisional_navigable(*this);
 }
@@ -2010,6 +1926,63 @@ void LocalNavigable::set_viewport_size(CSSPixelSize size, CSS::StyleEngineFFI::D
     }
 }
 
+void LocalNavigable::set_viewport_in_container(CSSPixelSize size, double zoom)
+{
+    // NB: The zoom of an element multiplies that of its ancestors, which can run out of range.
+    if (!(zoom > 0) || !isfinite(zoom))
+        zoom = 1;
+    if (zoom != 1) {
+        size = {
+            CSSPixels::nearest_value_for(size.width().to_double() / zoom),
+            CSSPixels::nearest_value_for(size.height().to_double() / zoom),
+        };
+    }
+    if (m_local_core.container_zoom == zoom) {
+        set_viewport_size(size);
+        return;
+    }
+
+    m_local_core.container_zoom = zoom;
+    set_viewport_size(size, CSS::StyleEngineFFI::DisplayListInvalidation::PaintCommandsAndHitTestList);
+
+    // The navigables inside take the zoom over, and keep their sizes in CSS pixels.
+    auto changes = DOM::StyleEnvironmentChange::DevicePixelRatio | DOM::StyleEnvironmentChange::MediaFeatures;
+    for (auto const& navigable : page().hosted_navigables()) {
+        if (navigable.ptr() != this) {
+            auto is_inside = false;
+            for (auto ancestor = navigable->parent(); ancestor && !is_inside; ancestor = ancestor->parent())
+                is_inside = ancestor.ptr() == this;
+            if (!is_inside || navigable->is_local_root())
+                continue;
+            navigable->set_viewport_size(navigable->viewport_size(), CSS::StyleEngineFFI::DisplayListInvalidation::PaintCommandsAndHitTestList);
+        }
+        if (auto document = navigable->active_document())
+            document->record_style_environment_change(changes);
+    }
+}
+
+// https://drafts.csswg.org/css-viewport/#zoom-om
+static double zoom_from_containers(LocalNavigable const& navigable)
+{
+    auto const* local_navigable = &navigable;
+    double zoom = 1;
+    while (local_navigable) {
+        zoom *= local_navigable->container_zoom();
+        local_navigable = as_if<LocalNavigable>(local_navigable->parent().ptr());
+    }
+    return zoom;
+}
+
+double LocalNavigable::device_pixels_per_css_pixel() const
+{
+    return page().client().device_pixels_per_css_pixel() * zoom_from_containers(*this);
+}
+
+double LocalNavigable::device_pixels_per_css_pixel_for_style() const
+{
+    return page().client().device_pixels_per_css_pixel_for_style() * zoom_from_containers(*this);
+}
+
 Optional<CSSPixelRect> LocalNavigable::viewport_intersection() const
 {
     if (!parent() || !is_local_root())
@@ -2041,7 +2014,7 @@ static FfiNavigableFacts scroll_facts(LocalNavigable& navigable)
 {
     return {
         .has_compositor_context = navigable.has_compositor_context(),
-        .device_pixels_per_css_pixel = navigable.page().client().device_pixels_per_css_pixel(),
+        .device_pixels_per_css_pixel = navigable.device_pixels_per_css_pixel(),
     };
 }
 
@@ -2108,90 +2081,6 @@ bool LocalNavigable::has_a_rendering_opportunity() const
 void LocalNavigable::inform_the_navigation_api_about_child_navigable_destruction()
 {
     DOM::RustFFI::rust_html_local_navigable_inform_the_navigation_api_about_child_navigable_destruction(this);
-}
-
-Utf16String LocalNavigable::selected_text() const
-{
-    auto document = active_document();
-    if (!document)
-        return Utf16String {};
-
-    return Utf16String::adopt_raw(DOM::RustFFI::rust_editing_selected_text(document.ptr()));
-}
-
-void LocalNavigable::copy_selection()
-{
-    if (auto document = active_document())
-        DOM::RustFFI::rust_html_copy_or_cut_selection(document.ptr(), DOM::RustFFI::ClipboardAction::Copy);
-}
-
-void LocalNavigable::cut_selection()
-{
-    if (auto document = active_document())
-        DOM::RustFFI::rust_html_copy_or_cut_selection(document.ptr(), DOM::RustFFI::ClipboardAction::Cut);
-}
-
-void LocalNavigable::select_all()
-{
-    if (auto document = active_document())
-        DOM::RustFFI::rust_html_select_all(document.ptr());
-}
-
-void LocalNavigable::paste(Utf16View text)
-{
-    auto document = active_document();
-    if (!document)
-        return;
-
-    // The UI process hands off the text to paste: The system clipboard's text for chrome-initiated paste or the primary
-    // selection's text for middle-click paste. Run the paste action with that as the content to paste — so the paste
-    // clipboard event fires, and canceling suppresses the insertion (as for a paste initiated with keyboard shortcut).
-    // INTEROP: For middle-click paste, Gecko and Blink also fire the paste event — with the event's clipboard data
-    //          reading from the primary selection.
-    m_event_handler.perform_paste_action(nullptr, Utf16String::from_utf16(text));
-}
-
-void LocalNavigable::paste_from_clipboard(Vector<Clipboard::SystemClipboardItem> system_clipboard_data)
-{
-    // The UI process hands over the system clipboard's contents with its Paste command, keeping every supported
-    // clipboard representation — where a bare-text handover would keep only the text.
-    (void)m_event_handler.perform_paste_action(&system_clipboard_data);
-}
-
-void LocalNavigable::undo()
-{
-    auto document = active_document();
-    if (!document)
-        return;
-
-    DOM::RustFFI::rust_editing_perform_history_action(document.ptr(), DOM::RustFFI::HistoryAction::Undo);
-}
-
-void LocalNavigable::redo()
-{
-    auto document = active_document();
-    if (!document)
-        return;
-
-    DOM::RustFFI::rust_editing_perform_history_action(document.ptr(), DOM::RustFFI::HistoryAction::Redo);
-}
-
-void LocalNavigable::set_marked_text_from_input_method(Utf16String const& text)
-{
-    if (auto document = active_document())
-        DOM::RustFFI::rust_editing_set_marked_text(document.ptr(), text.raw_identity());
-}
-
-void LocalNavigable::commit_text_from_input_method(Utf16String const& text, i32 replacement_start, i32 replacement_length)
-{
-    if (auto document = active_document())
-        DOM::RustFFI::rust_editing_commit_composition(document.ptr(), text.raw_identity(), replacement_start, replacement_length);
-}
-
-void LocalNavigable::unmark_text_from_input_method()
-{
-    if (auto document = active_document())
-        DOM::RustFFI::rust_editing_finish_composition(document.ptr());
 }
 
 // https://drafts.csswg.org/css-view-transitions-1/#snapshot-containing-block
@@ -2650,7 +2539,8 @@ void LocalNavigable::paint_next_frame()
 
 Gfx::IntRect LocalNavigable::present_viewport_rect() const
 {
-    return { page().css_to_device_rect(viewport_rect()).location().to_type<int>(), viewport_size_in_device_pixels() };
+    auto location = viewport_rect().location().to_type<double>() * device_pixels_per_css_pixel();
+    return { location.to_type<int>(), viewport_size_in_device_pixels() };
 }
 
 // A viewport size in device pixels becomes one in CSS pixels floored to a fraction of a CSS pixel, so its product with
@@ -2658,7 +2548,7 @@ Gfx::IntRect LocalNavigable::present_viewport_rect() const
 // compositor too.
 Gfx::IntSize LocalNavigable::viewport_size_in_device_pixels() const
 {
-    auto scale = page().client().device_pixels_per_css_pixel();
+    auto scale = device_pixels_per_css_pixel();
     return {
         static_cast<int>(round(viewport_size().width().to_double() * scale)),
         static_cast<int>(round(viewport_size().height().to_double() * scale)),

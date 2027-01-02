@@ -14,6 +14,7 @@
 //! allocate or change the tree; code that calls one that can holds its nodes as `NodeRef`s and reads every link it
 //! needs again after it returns.
 
+use core::any::Any;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -25,7 +26,6 @@ use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
 use super::node_ref::NodeRef;
 use super::node_ref::RawNodeRef;
 use super::node_ref::RawNullableNodeRef;
-use super::qualified_name::QualifiedNameImpl;
 use super::range::RangeCell;
 use crate::bindings_hooks::bindings_hooks;
 use crate::css::color_resolution::Rgba;
@@ -49,62 +49,16 @@ pub enum IsSubtreeRoot {
     Yes,
 }
 
-/// An exception that a step of a DOM algorithm that C++ runs threw, for the caller of the algorithm to rethrow: a
-/// WebIDL::Exception, which C++ makes in the storage and takes out again, see DOM::store_hook_exception() and
-/// DOM::take_hook_exception(). The caller of the algorithm owns the slot, in its frame, where the stack scan finds
-/// what the exception holds.
-///
-/// NB: The slot never moves while it holds an exception, as only a reference to it is ever handed on.
-#[repr(C)]
-pub struct HookException {
-    /// The storage of the WebIDL::Exception, which Rust never reads. DOM/Node.cpp asserts that one fits.
-    pub storage: [u64; HOOK_EXCEPTION_STORAGE_WORDS],
-    /// Whether the storage holds an exception.
-    pub holds_exception: bool,
-}
-
-/// The size of the storage of a HookException, in words.
-pub const HOOK_EXCEPTION_STORAGE_WORDS: usize = 4;
-
-impl HookException {
-    /// A slot that holds no exception.
-    #[inline(always)]
-    pub const fn new() -> Self {
-        Self {
-            storage: [0; HOOK_EXCEPTION_STORAGE_WORDS],
-            holds_exception: false,
-        }
-    }
-
-    /// Whether a step threw, and the slot holds what it threw.
-    #[inline(always)]
-    pub fn holds_exception(&self) -> bool {
-        self.holds_exception
-    }
-}
-
-impl Default for HookException {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for HookException {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if self.holds_exception {
-            drop_hook_exception(self);
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn drop_hook_exception(exception: &mut HookException) {
-    // SAFETY: Only the main thread makes the slots that hold exceptions, and the table is registered before any node
-    //         exists, see RegisteredHooks.
-    let hooks = unsafe { *HOOKS.0.get() }.expect("the DOM hooks are registered before any node exists");
-    (hooks.drop_hook_exception)(exception);
+/// What a step of a DOM algorithm threw, for the caller of the algorithm to throw again. The caller hands the algorithm
+/// a slot that holds [`HookException::None`].
+pub enum HookException {
+    None,
+    /// A "NotSupportedError" DOMException with the message.
+    NotSupportedError(&'static str),
+    /// A TypeError with the message.
+    TypeError(ak::Utf16String),
+    /// A value that JavaScript code threw, which the bindings box, as only they know its type.
+    Thrown(Box<dyn Any>),
 }
 
 /// The callbacks, as DOM/Node.cpp registers them. A callback is a safe function where the types of its parameters carry
@@ -117,28 +71,12 @@ fn drop_hook_exception(exception: &mut HookException) {
 pub struct DomHooks {
     pub tell_pointers_of_removal: extern "C" fn(old_parent: RawNodeRef),
     pub document_element_leaves: ScriptHook<extern "C" fn(document: RawNodeRef)>,
-    pub throw_not_supported_error: extern "C" fn(exception: &mut HookException, message: ak::Span<'_, u8>),
-    pub update_primary_selection: ScriptHook<extern "C" fn(document: RawNodeRef)>,
     pub mutation_side_effects: unsafe extern "C" fn(
         target: RawNodeRef,
         facts: &MutationRecordFacts,
         added_nodes: ak::Span<'_, NodeRef>,
         removed_nodes: ak::Span<'_, NodeRef>,
     ),
-    /// Gets the Trusted Types-compliant attribute value for the attribute named `name` of the element, given the string
-    /// whose raw word is `value`, into `verified_value`, as a reference that passes to the caller. Answers false where
-    /// it threw, whose exception `exception` then holds. Can run script.
-    pub trusted_types_compliant_attribute_value: ScriptHook<
-        unsafe extern "C" fn(
-            exception: &mut HookException,
-            element: RawNodeRef,
-            name: NonNull<QualifiedNameImpl>,
-            value: usize,
-            verified_value: &mut usize,
-        ) -> bool,
-    >,
-    /// Destroys the exception that the slot holds, which nothing rethrew. Runs no script.
-    pub drop_hook_exception: extern "C" fn(exception: &mut HookException),
     /// See [`ElementStepHooks`].
     pub element_steps: ElementStepHooks,
     /// See [`EditingHooks`].
@@ -501,8 +439,6 @@ pub enum MediaStep {
     /// Removes the tasks of the media element event task source of the element from their task queues, as the media
     /// element load algorithm does.
     RemovePendingTasks,
-    /// Creates the playback manager of the element, which plays a live source where the argument is not zero.
-    CreatePlaybackManager,
     /// Tells the page of the element, the player of a Picture-in-Picture window, whether its controls show, which the
     /// argument says.
     PictureInPicturePlayerControlsVisibilityChanged,
@@ -660,14 +596,6 @@ pub(crate) fn tell_pointers_of_removal(main_thread: &mut MainThread<'_>, old_par
     }
 }
 
-/// Has the page of `document` update the primary selection to the text selected in its focused navigable.
-///
-/// Can run layout. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn update_primary_selection(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
-    (hooks(main_thread).update_primary_selection.get(main_thread))(document);
-}
-
 /// A new live range whose start is (`start_node`, `start_offset`) and whose end is (`end_node`, `end_offset`), which
 /// the Rust bindings allocate.
 ///
@@ -706,43 +634,6 @@ pub(crate) fn mutation_side_effects(
             ak::Span::new(removed_nodes),
         );
     }
-}
-
-/// Has `exception`, which holds none, hold a "NotSupportedError" DOMException with `message`, an ASCII string.
-///
-/// Allocates. Runs no script.
-#[cold]
-pub(crate) fn throw_not_supported_error(
-    main_thread: &mut MainThread<'_>,
-    exception: &mut HookException,
-    message: &str,
-) {
-    (hooks(main_thread).throw_not_supported_error)(exception, ak::Span::new(message.as_bytes()));
-}
-
-/// https://w3c.github.io/trusted-types/dist/spec/#validate-attribute-mutation
-///
-/// Gets the Trusted Types-compliant attribute value for the attribute named `name` of `element`, given `value`, see
-/// DomHooks::trusted_types_compliant_attribute_value. Answers none where it threw, whose exception `exception` then
-/// holds. The callback can run script.
-#[inline]
-pub(crate) fn trusted_types_compliant_attribute_value(
-    main_thread: &mut MayRunScript<'_>,
-    exception: &mut HookException,
-    element: NodeRef,
-    name: NonNull<QualifiedNameImpl>,
-    value: &ak::Utf16String,
-) -> Option<ak::Utf16String> {
-    let mut verified_value = 0;
-    // SAFETY: The callback is called on the main thread with a live element, whose name and value the caller holds
-    //         references to.
-    let ok = unsafe {
-        (hooks(main_thread)
-            .trusted_types_compliant_attribute_value
-            .get(main_thread))(exception, element, name, value.raw_identity(), &mut verified_value)
-    };
-    // SAFETY: The callback passes a reference to the verified value where it did not throw.
-    ok.then(|| unsafe { ak::Utf16String::from_raw_owned(verified_value) })
 }
 
 /// What C++ answers of a document for the intersection observations of a rendering update, see

@@ -13,6 +13,7 @@
 
 use crate::dom::entry_node::EntryNode;
 use core::cell::{Cell, RefCell};
+use libipc_rust::wire::{Decode, Encode};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -186,7 +187,7 @@ enum UnitKind {
 }
 
 /// A stretch of a unit's text that comes from one place in the document.
-#[derive(Clone)]
+#[derive(Clone, Encode, Decode)]
 pub struct Run {
     pub text: ak::Utf16String,
     pub token: u32,
@@ -1153,7 +1154,7 @@ impl DocumentTranslator {
                     is_opened[index] = true;
                     original
                 } else {
-                    let mut exception = HookException::new();
+                    let mut exception = HookException::None;
                     let mut cloning = Cloning::new(&mut exception, original.document());
                     let copy = with_rooted_nodes(main_thread, |main_thread, copies| {
                         clone_a_node(main_thread, &mut cloning, original, false, None, false, copies)

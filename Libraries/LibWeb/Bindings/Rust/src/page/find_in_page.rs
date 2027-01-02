@@ -24,32 +24,22 @@ use libweb_rust::dom::find_in_page::{self, FoundRange, SearchFrom};
 use libweb_rust::html::scroll_into_view::{ScrollIntoViewAlignment, ScrollIntoViewMode, ScrollIntoViewTarget};
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class, vm_of_cell};
-use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::promise::WaitingSteps;
 use crate::dom::document::{CppDocument, WeakCppDocument, document_from};
 use crate::html::navigable_scrolling::scroll_into_view::scroll_a_target_into_view;
 use crate::html::navigable_scrolling::{ScrollBehavior, request_repaint};
+use crate::page::editing_commands::focused_document;
 use crate::page::state::{PageState, PageStateRef};
 use crate::platform::timer::CppTimer;
 
-/// The documents of the page that find-in-page starts from, as C++ writes them.
-#[repr(C)]
-struct SearchedDocuments {
-    /// The active document of the page's traversable, or null where this process does not host it.
-    active_document: *mut c_void,
-    /// The active document of the navigable the user is in, or null where this process does not host it.
-    focused_document: *mut c_void,
-}
-
 unsafe extern "C" {
     /// Calls back with each document that find-in-page searches: the active document, and then those of the navigables
-    /// nested in it that this process hosts, in tree order.
+    /// nested in it that this process hosts, in tree order. Answers the active document.
     fn web_page_documents_to_search(
         page: *mut c_void,
-        documents: &mut SearchedDocuments,
         context: *mut c_void,
         append: unsafe extern "C" fn(*mut c_void, NonNull<c_void>),
-    );
+    ) -> *mut c_void;
     fn web_page_animates_find_in_page_dim(page: *mut c_void) -> bool;
 }
 
@@ -58,45 +48,23 @@ const DIM_FADE_DURATION: Duration = Duration::from_milliseconds(200);
 const CURRENT_MATCH_BOUNCE_DURATION: Duration = Duration::from_milliseconds(120);
 
 #[derive(Clone)]
-struct Query {
-    string: Utf16String,
-    is_case_sensitive: bool,
-    highlights_all_matches: bool,
-    dims_page: bool,
-}
-
-/// A query as C++ passes it. Laid out as FindInPageQueryABI in Page/Page.cpp.
-#[repr(C)]
-pub struct LentQuery<'a> {
-    string: LentUtf16String<'a>,
-    is_case_sensitive: bool,
-    highlights_all_matches: bool,
-    dims_page: bool,
+pub(crate) struct Query {
+    pub(crate) string: Utf16String,
+    pub(crate) is_case_sensitive: bool,
+    pub(crate) highlights_all_matches: bool,
+    pub(crate) dims_page: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SearchDirection {
+pub(crate) enum SearchDirection {
     Forward,
     Backward,
 }
 
-/// Laid out as Page::FindInPageStep.
-#[repr(u8)]
-#[allow(dead_code, reason = "C++ passes the variants")]
-#[derive(Clone, Copy)]
-pub enum FindInPageStep {
-    NextMatch,
-    PreviousMatch,
-    End,
-}
-
-/// Laid out as FindInPageResultABI in Page/Page.cpp.
-#[repr(C)]
 #[derive(Default)]
-pub struct FindInPageResult {
-    current_match_index: usize,
-    total_match_count: usize,
-    has_total_match_count: bool,
+pub(crate) struct FindInPageResult {
+    pub(super) current_match_index: usize,
+    pub(super) total_match_count: Option<usize>,
 }
 
 /// How a document is painted for find-in-page. Laid out as Page::FindInPageDim.
@@ -215,7 +183,7 @@ fn is_same_document(a: Option<&CppDocument>, b: Option<&CppDocument>) -> bool {
 }
 
 /// The document of a pointer that C++ answers, null or a live Document.
-fn document_or_none(document: *mut c_void) -> Option<CppDocument> {
+pub(super) fn document_or_none(document: *mut c_void) -> Option<CppDocument> {
     // SAFETY: Guaranteed by the caller.
     (!document.is_null()).then(|| unsafe { CppDocument::from_raw(document) })
 }
@@ -252,18 +220,12 @@ impl FindInPage {
             }
         }
 
-        let mut documents = SearchedDocuments {
-            active_document: core::ptr::null_mut(),
-            focused_document: core::ptr::null_mut(),
-        };
         let mut searched = MarkedVec::new(self.vm());
         // SAFETY: The page is live, and the list outlives the call.
-        unsafe {
-            web_page_documents_to_search(self.page.as_ptr(), &mut documents, (&raw mut searched).cast(), append);
-        }
+        let active = unsafe { web_page_documents_to_search(self.page.as_ptr(), (&raw mut searched).cast(), append) };
         Documents {
-            active: document_or_none(documents.active_document),
-            focused: document_or_none(documents.focused_document),
+            active: document_or_none(active),
+            focused: focused_document(&self.page, None),
             searched,
         }
     }
@@ -391,8 +353,7 @@ impl FindInPage {
 
         FindInPageResult {
             current_match_index: self.match_index.get(),
-            total_match_count: all_matches.len(),
-            has_total_match_count: true,
+            total_match_count: Some(all_matches.len()),
         }
     }
 
@@ -665,32 +626,32 @@ fn session_if_any(page: PageStateRef) -> Option<Gc<EmbedderCell<FindInPage>>> {
     *page.find_in_page.borrow()
 }
 
-/// Searches the page for the query, or ends the search if its string is empty. This process must host the page's
-/// traversable.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_find_in_page_find(page: PageStateRef, query: &LentQuery<'_>) -> FindInPageResult {
-    ensure_session(page).find(Query {
-        string: query.string.to_utf16_string(),
-        is_case_sensitive: query.is_case_sensitive,
-        highlights_all_matches: query.highlights_all_matches,
-        dims_page: query.dims_page,
-    })
+/// Searches the page for the query, or ends the search if its string is empty. Finds nothing unless this process hosts
+/// the page's traversable.
+pub(crate) fn find(page: PageStateRef, query: Query) -> FindInPageResult {
+    if page.top_level_document(Vm::of_this_thread()).is_none() {
+        return FindInPageResult::default();
+    }
+    ensure_session(page).find(query)
 }
 
-/// Goes on with the last query, or ends the search. This process must host the page's traversable.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_find_in_page_continue(page: PageStateRef, step: FindInPageStep) -> FindInPageResult {
-    let Some(session) = session_if_any(page) else {
-        return FindInPageResult::default();
-    };
-    match step {
-        FindInPageStep::NextMatch => session.find_again(SearchDirection::Forward),
-        FindInPageStep::PreviousMatch => session.find_again(SearchDirection::Backward),
-        FindInPageStep::End => {
-            session.end();
-            FindInPageResult::default()
-        }
+/// Goes on with the last query.
+pub(crate) fn find_again(page: PageStateRef, direction: SearchDirection) -> FindInPageResult {
+    match session_if_any(page) {
+        Some(session) if page.top_level_document(Vm::of_this_thread()).is_some() => session.find_again(direction),
+        _ => FindInPageResult::default(),
     }
+}
+
+/// Ends the search.
+pub(crate) fn end(page: PageStateRef) {
+    if let Some(session) = session_if_any(page) {
+        session.end();
+    }
+}
+
+pub(crate) fn is_dimmed(document: &CppDocument) -> bool {
+    session_if_any(PageState::of_document(document)).is_some_and(|session| session.is_dimmed(document))
 }
 
 /// Has the search of the page of `document`, if there is one, have no active match.

@@ -22,7 +22,6 @@
 #include <LibWeb/DOM/CharacterDataInlines.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
-#include <LibWeb/DOM/DocumentType.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
@@ -36,25 +35,16 @@
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/FormControlInfrastructure.h>
-#include <LibWeb/HTML/HTMLDataListElement.h>
-#include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/HTMLFieldSetElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
-#include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLLegendElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
-#include <LibWeb/HTML/HTMLTableCaptionElement.h>
-#include <LibWeb/HTML/HTMLTableElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
-#include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
@@ -154,28 +144,13 @@ Utf16String Node::node_name() const
     return Utf16String::adopt_raw(RustFFI::rust_dom_node_name(this));
 }
 
-// https://dom.spec.whatwg.org/#concept-doctype-publicid
-Utf16String document_type_public_id(DocumentType const& doctype)
-{
-    return Utf16String::adopt_raw(RustFFI::rust_dom_document_type_public_id(&doctype));
-}
-
-// https://dom.spec.whatwg.org/#concept-doctype-systemid
-Utf16String document_type_system_id(DocumentType const& doctype)
-{
-    return Utf16String::adopt_raw(RustFFI::rust_dom_document_type_system_id(&doctype));
-}
-
 // https://dom.spec.whatwg.org/#ref-for-dom-node-textcontent%E2%91%A0
-WebIDL::ExceptionOr<void> Node::set_text_content(Optional<Utf16String> const& maybe_content)
+void Node::set_text_content(Utf16String const& content)
 {
     // NB: libweb_rust runs the setter steps, see Rust/src/dom/node_interface.rs, with the nodes that replacing all
-    //     collects rooted by the list. Setting the value of an Attr node can throw.
+    //     collects rooted by the list.
     RootedNodeList nodes;
-    RustFFI::HookException exception {};
-    if (!RustFFI::rust_dom_set_text_content(this, maybe_content.has_value() ? maybe_content->raw_identity() : 0, &nodes.core(), &exception))
-        return take_hook_exception(exception);
-    return {};
+    RustFFI::rust_dom_set_text_content(this, content.raw_identity(), &nodes.core());
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#node-navigable
@@ -186,56 +161,12 @@ GC::Ptr<HTML::LocalNavigable> Node::navigable() const
     return document().navigable();
 }
 
-// NB: Rust lays out the slot, and C++ alone makes and destroys the exception in its storage.
-static_assert(sizeof(WebIDL::Exception) <= sizeof(RustFFI::HookException::storage));
-static_assert(alignof(WebIDL::Exception) <= alignof(RustFFI::HookException));
-
-void store_hook_exception(RustFFI::HookException& slot, WebIDL::Exception exception)
-{
-    VERIFY(!slot.holds_exception);
-    new (slot.storage) WebIDL::Exception(move(exception));
-    slot.holds_exception = true;
-}
-
-WebIDL::Exception take_hook_exception(RustFFI::HookException& slot)
-{
-    VERIFY(slot.holds_exception);
-    auto* stored_exception = reinterpret_cast<WebIDL::Exception*>(slot.storage);
-    auto exception = move(*stored_exception);
-    using StoredException = WebIDL::Exception;
-    stored_exception->~StoredException();
-    slot.holds_exception = false;
-    return exception;
-}
-
-// The exception libweb_rust's validity checks (see Rust/src/dom/pre_insert.rs) say to throw.
-WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity)
-{
-    // FIXME: The "Invalid node type for insertion" messages could be more descriptive.
-    switch (validity) {
-    case RustFFI::PreInsertValidity::Valid:
-        return {};
-    case RustFFI::PreInsertValidity::ParentCannotHaveChildren:
-        return WebIDL::HierarchyRequestError::create("Can only insert into a document, document fragment or element"_utf16);
-    case RustFFI::PreInsertValidity::NodeIsAnAncestorOfParent:
-        return WebIDL::HierarchyRequestError::create("New node is an ancestor of this node"_utf16);
-    case RustFFI::PreInsertValidity::ChildIsNotAChildOfParent:
-        return WebIDL::NotFoundError::create("This node is not the parent of the given child"_utf16);
-    case RustFFI::PreInsertValidity::InvalidNodeType:
-        return WebIDL::HierarchyRequestError::create("Invalid node type for insertion"_utf16);
-    case RustFFI::PreInsertValidity::InvalidAdjacentPosition:
-        return WebIDL::SyntaxError::create("Unknown position. Must be one of 'beforebegin', 'afterbegin', 'beforeend' or 'afterend'"_utf16);
-    }
-    VERIFY_NOT_REACHED();
-}
-
 // https://dom.spec.whatwg.org/#concept-node-append
-WebIDL::ExceptionOr<GC::Ref<Node>> Node::append_child(GC::Ref<Node> node)
+void Node::append_child(Node& node)
 {
     // To append a node node to a node parent: pre-insert node into parent before null.
     // NB: See Rust/src/dom/pre_insert.rs for the algorithm.
-    TRY(throw_if_not_valid(RustFFI::rust_dom_pre_insert(this, node.ptr(), nullptr)));
-    return node;
+    VERIFY(RustFFI::rust_dom_pre_insert(this, &node, nullptr) == RustFFI::PreInsertValidity::Valid);
 }
 
 // https://dom.spec.whatwg.org/#concept-node-remove
@@ -315,46 +246,6 @@ bool Node::is_scripting_disabled() const
     return !document().browsing_context() || HTML::is_scripting_disabled(HTML::relevant_settings_object(*this));
 }
 
-// https://dom.spec.whatwg.org/#locate-a-namespace
-static Optional<Utf16String> located_namespace(RustFFI::LocatedNamespace located)
-{
-    switch (located.kind) {
-    case RustFFI::LocatedNamespaceKind::Null:
-        return {};
-    case RustFFI::LocatedNamespaceKind::Xml:
-        return Web::Namespace::XML.to_utf16_string();
-    case RustFFI::LocatedNamespaceKind::Xmlns:
-        return Web::Namespace::XMLNS.to_utf16_string();
-    case RustFFI::LocatedNamespaceKind::String:
-        return Utf16String::from_raw(located.string);
-    }
-    VERIFY_NOT_REACHED();
-}
-
-// https://dom.spec.whatwg.org/#locate-a-namespace
-Optional<Utf16String> Node::locate_a_namespace(Optional<Utf16View> prefix) const
-{
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
-    Optional<Utf16String> prefix_string;
-    if (prefix.has_value())
-        prefix_string = Utf16String::from_utf16(*prefix);
-    return located_namespace(RustFFI::rust_dom_locate_a_namespace(this, prefix_string.has_value() ? prefix_string->raw_identity() : 0, !prefix_string.has_value()));
-}
-
-// https://dom.spec.whatwg.org/#dom-node-isdefaultnamespace
-bool Node::is_default_namespace(Optional<Utf16View> namespace_) const
-{
-    // 1. If namespace is the empty string, then set it to null.
-    if (namespace_.has_value() && namespace_->is_empty())
-        namespace_ = {};
-
-    // 2. Let defaultNamespace be the result of running locate a namespace for this using null.
-    auto default_namespace = locate_a_namespace({});
-
-    // 3. Return true if defaultNamespace is the same as namespace; otherwise false.
-    return default_namespace == namespace_;
-}
-
 // https://dom.spec.whatwg.org/#concept-node-length
 size_t Node::length() const
 {
@@ -402,11 +293,6 @@ public:
             if (auto pointers = navigable->event_handler().pointers_if_created())
                 web_page_pointers_did_remove_nodes_from(*pointers, *old_parent);
         }
-    }
-
-    static void throw_not_supported_error(RustFFI::HookException* exception, ReadonlySpan<u8> message)
-    {
-        store_hook_exception(*exception, WebIDL::NotSupportedError::create(Utf16String::from_ascii_without_validation(message)));
     }
 
     static void accessibility_tree_changed(Node* node)
@@ -621,11 +507,7 @@ void web_page_client_request_select_dropdown(Node* node, ReadonlySpan<RustFFI::S
 static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .tell_pointers_of_removal = RustDOMHooks::tell_pointers_of_removal,
     .document_element_leaves = RustDOMHooks::document_element_leaves,
-    .throw_not_supported_error = RustDOMHooks::throw_not_supported_error,
-    .update_primary_selection = [](Node* document) { as<Document>(*document).page().update_primary_selection(); },
     .mutation_side_effects = RustDOMHooks::mutation_side_effects,
-    .trusted_types_compliant_attribute_value = RustAttributeHooks::trusted_types_compliant_attribute_value,
-    .drop_hook_exception = [](RustFFI::HookException* exception) { WebIDL::discard_exception(take_hook_exception(*exception)); },
     .element_steps = {
         .document_title_changed = RustDOMHooks::document_title_changed,
         .theme_color_changed = RustDOMHooks::theme_color_changed,

@@ -45,6 +45,7 @@ if (BUILD_TESTING AND NOT WIN32)
         ladybird_python_test(test-webdriver-graphical-pointer-actions.py ARGS $<TARGET_FILE:WebDriver>)
     endif()
 
+    ladybird_python_test(test-webdriver-back-press-across-a-crash.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-bidi.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-click-count-across-commands.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-command-privileges.py ARGS $<TARGET_FILE:WebDriver>)
@@ -103,6 +104,7 @@ set(TEST_SOURCES
     TestAudioServerActivity.cpp
     TestAutocompleteMuxer.cpp
     TestAutocompleteRanker.cpp
+    TestBlobURLStore.cpp
     TestCanonicalBrowsingContextGroup.cpp
     TestCookieJar.cpp
     TestDownloadStore.cpp
@@ -217,6 +219,7 @@ if (NOT WIN32)
         TestFormValidationMessage.cpp
         TestFreshTabNavigatesRemoteFrame.cpp
         TestFullPageScreenshot.cpp
+        TestGCGraphDump.cpp
         TestGamepadExposure.cpp
         TestHTTPAuthentication.cpp
         TestHeadlessTestEnvironment.cpp

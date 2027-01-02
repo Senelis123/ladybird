@@ -22,7 +22,7 @@ use libjs_rust::api::{
 };
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
-use libweb_rust::dom::bindings::{self as dom_bindings, HookException, OnMainThreadByContract};
+use libweb_rust::dom::bindings::{self as dom_bindings, OnMainThreadByContract};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_directory::unique_id_of;
 use libweb_rust::html::navigable::is_document_too_deeply_nested_to_load;
@@ -35,7 +35,6 @@ use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::dom_node::hook_exception_in_realm;
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
@@ -46,8 +45,8 @@ use crate::bindings::interface::{
 use crate::bindings::promise::{TaskSource, create_promise, exception_value, queue_a_global_task, wait_for_all};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::on_main_thread;
-use crate::bindings::world::with_call_context;
 use crate::bindings::world::{StoredPromise, StoredValue};
+use crate::bindings::world::{run_in_world_of_realm, with_call_context};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::abort_controller::AbortController;
 use crate::dom::document::CppDocument;
@@ -75,7 +74,6 @@ use crate::xhr::form_data::FormData;
 unsafe extern "C" {
     fn web_html_navigation_can_have_its_url_rewritten(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_navigate(
-        exception: *mut HookException,
         document: *mut c_void,
         url: *const RustUrl,
         history_handling: NavigationHistoryBehavior,
@@ -95,12 +93,6 @@ unsafe extern "C" {
         check_local_id: u64,
         namespace_id: &mut u64,
         local_id: &mut u64,
-    );
-    #[expect(improper_ctypes, reason = "C++ reads the entry through its own declaration")]
-    fn web_html_navigation_report_navigation_api_state_update(
-        document: *mut c_void,
-        entry: *const SessionHistoryEntry,
-        navigation_api_state: ak::Span<'_, u8>,
     );
 }
 
@@ -324,7 +316,7 @@ pub(crate) fn structured_serialize_session_history_state(
 
 impl Navigation {
     pub(crate) fn create(vm: &Vm, window: CppWindow) -> Ref<Self> {
-        let navigation = allocate(vm, |_| Self {
+        allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             window,
             entry_list: GcRefCell::new(Vec::new()),
@@ -337,9 +329,7 @@ impl Navigation {
             ongoing_api_method_tracker: RecordedCell::new(None),
             upcoming_traverse_api_method_trackers: GcRefCell::new(HashMap::new()),
             was_initial_about_blank_opened: Cell::new(false),
-        });
-        navigation.event_target.set_owner(navigation);
-        navigation
+        })
     }
 
     fn realm(&self) -> Gc<Realm> {
@@ -450,14 +440,15 @@ impl Navigation {
     // NB: Canonical session history needs to observe state changes of an entry that stays so replacement WebContent
     //     processes can reconstruct Navigation API state.
     fn report_navigation_api_state_to_the_browser_process(&self, nhe: Ref<NavigationHistoryEntry>) {
-        let entry = nhe.session_history_entry();
-        // SAFETY: The Document and the entry are live.
-        unsafe {
-            web_html_navigation_report_navigation_api_state_update(
-                self.document().as_ptr(),
-                Rc::as_ptr(entry),
-                ak::Span::new(&entry.navigation_api_state()),
-            );
+        let document = self.document();
+        if let Some(navigable) = document.navigable() {
+            document
+                .page()
+                .client()
+                .page_did_update_session_history_entry_navigation_api_state(
+                    navigable.id(),
+                    nhe.session_history_entry(),
+                );
         }
     }
 
@@ -647,12 +638,9 @@ impl Navigation {
         //       of the navigation, and we don't need to deal with the allowed by sandboxing to navigate check and its
         //       acccompanying exceptionsEnabled flag. We just treat all navigations as if they come from the Document
         //       corresponding to this Navigation object itself (i.e., document).
-        let mut exception = HookException::new();
-        // SAFETY: The slot holds no exception, the Document and the tracker are live, and the URL and the state are
-        //         lent for the call.
+        // SAFETY: The Document and the tracker are live, and the URL and the state are lent for the call.
         let completed = unsafe {
             web_html_navigation_navigate(
-                &raw mut exception,
                 document.as_ptr(),
                 &raw const rust_url,
                 options.history,
@@ -661,7 +649,10 @@ impl Navigation {
             )
         };
         if !completed {
-            return Err(hook_exception_in_realm(cx.realm(), &mut exception));
+            return Err(Exception::dom(
+                "SecurityError",
+                "Source document's node navigable is not allowed to navigate",
+            ));
         }
 
         // 13. Return a navigation API method tracker-derived result for apiMethodTracker.
@@ -1167,7 +1158,7 @@ impl Navigation {
             // 4. Let errorInfo be the result of extracting error information from reason.
             // 7. Fire an event named navigateerror at navigation using ErrorEvent, with additional attributes initialized
             //    according to errorInfo.
-            let error_info = extract_error_information(vm, reason);
+            let error_info = run_in_world_of_realm(vm, realm, || extract_error_information(vm, reason));
             let event = error_info.create_error_event(vm, "navigateerror", false);
             self.event_target.dispatch_event(event);
 

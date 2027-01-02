@@ -52,6 +52,7 @@ use libweb_rust::html::navigable_container::about_blank;
 use libweb_rust::selection::core::selection_of_document;
 use libweb_rust::web_animations::TimelineRecordRef;
 use libwebcommon_rust::high_resolution_time::clocks::{coarsen_time, unsafe_shared_current_time};
+use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use super::collection::new_collection;
@@ -369,6 +370,11 @@ impl CppDocument {
     pub(crate) fn has_been_destroyed(&self) -> bool {
         // SAFETY: A Document is only used on the main thread.
         dom_bindings::document_has_been_destroyed(unsafe { OnMainThreadByContract::new() }, self.cell())
+    }
+
+    pub(crate) fn cross_process_id(&self) -> CrossProcessId {
+        // SAFETY: A Document is only used on the main thread.
+        dom_bindings::document_cross_process_id(unsafe { OnMainThreadByContract::new() }, self.cell())
     }
 
     pub(crate) fn page(&self) -> CppPage {
@@ -1118,7 +1124,6 @@ unsafe extern "C" {
     fn web_dom_document_cookie_string(document: *mut c_void) -> usize;
     fn web_dom_document_receive_set_cookie_string(document: *mut c_void, set_cookie_string: usize);
     fn web_dom_document_font_computer(document: *mut c_void) -> *mut c_void;
-    fn web_dom_document_default_view(document: *mut c_void) -> *mut c_void;
     fn web_dom_document_entry_document() -> *mut c_void;
     fn web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(document: *mut c_void);
 }
@@ -1458,6 +1463,8 @@ pub(crate) fn ready_state(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdl
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
 pub(crate) fn default_view(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
+    // If this's browsing context is null, then return null.
+    // 2. Return this's browsing context's WindowProxy object.
     // NB: The conversion to a JS value finds the object that scripts of the realm of the call see for the WindowProxy.
     let window_proxy = window_proxy_of_document(this);
     // SAFETY: LibWeb returns null or a live WindowProxy.
@@ -1466,8 +1473,10 @@ pub(crate) fn default_view(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdl
 
 /// The WindowProxy of the browsing context of `document`, or null where it has none.
 pub(crate) fn window_proxy_of_document(document: &DomNode) -> *mut c_void {
-    // SAFETY: The node is a live document.
-    unsafe { web_dom_document_default_view(document_ptr(document)) }
+    // SAFETY: A node is only used on the main thread.
+    dom_bindings::document_browsing_context(unsafe { OnMainThreadByContract::new() }, document.cell())
+        .and_then(BrowsingContextRef::window_proxy)
+        .map_or(core::ptr::null_mut(), NonNull::as_ptr)
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#designMode
@@ -1615,9 +1624,8 @@ pub(crate) fn import_node(
         BooleanOrImportNodeOptions::ImportNodeOptions(options) => (options.self_only, options.custom_element_registry),
     };
     let registry = registry.map(handle_of_registry);
-    let mut exception = HookException::new();
-    // SAFETY: The slot holds no exception, and the node is wrapped before anything calls
-    //         into C++.
+    let mut exception = HookException::None;
+    // SAFETY: The node is wrapped before anything calls into C++.
     match unsafe { dom_bindings::import_node(cx, this.cell(), node.cell(), registry, self_only, &mut exception) } {
         Ok(copy) => Ok(node_of(copy)),
         Err(ImportNodeError::IsADocumentOrShadowRoot) => Err(Exception::dom(
@@ -1629,7 +1637,7 @@ pub(crate) fn import_node(
             "'customElementRegistry' in ImportNodeOptions must either be scoped or the document's custom element registry.",
         )),
         Err(ImportNodeError::Append(validity)) => Err(validity_exception(validity)),
-        Err(ImportNodeError::Threw) => Err(hook_exception(cx.vm(), &mut exception)),
+        Err(ImportNodeError::Threw) => Err(hook_exception(exception)),
     }
 }
 

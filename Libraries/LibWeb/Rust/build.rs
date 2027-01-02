@@ -492,7 +492,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "LibWeb/DOM/OpaqueCxx.h".to_string(),
         "LibWeb/DOM/QualifiedName.h".to_string(),
         "LibWeb/HTMLTokenizerRustFFI.h".to_string(),
-        "LibWeb/MediaClient/PlaybackManagerField.h".to_string(),
         "LibWebCommon/DOM/NodeType.h".to_string(),
         "LibWebCommon/Forward.h".to_string(),
         "LibWebCommon/HTML/CrossProcessId.h".to_string(),
@@ -551,8 +550,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "MediaCore".to_string(),
         "ShadowRootCore".to_string(),
         "ToggleAttributeForce".to_string(),
-        "LocatedNamespace".to_string(),
-        "LocatedNamespaceKind".to_string(),
         "DecodedImageKind".to_string(),
         "DecodedImageDataFacts".to_string(),
         "AnimatedImageFactsForTesting".to_string(),
@@ -585,15 +582,12 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             "GC::Member<Web::HTML::WindowEnvironmentSettingsObject>",
         ),
         ("WindowProxyWindowMember", "GC::Member<Web::HTML::Window>"),
-        ("RemoteWindowMember", "GC::Member<Web::HTML::RemoteWindow>"),
+        ("RemoteNavigableMember", "GC::Member<Web::HTML::RemoteNavigable>"),
+        ("LocationMember", "GC::Member<Web::Bindings::RustInterfaceCell>"),
         ("WindowProxyMember", "GC::Member<Web::HTML::WindowProxy>"),
         ("BrowsingContextMember", "GC::Member<Web::HTML::BrowsingContext>"),
         ("RawBrowsingContextRef", "Web::HTML::BrowsingContext*"),
         ("RawNullableBrowsingContextRef", "Web::HTML::BrowsingContext*"),
-        (
-            "CrossOriginPropertyDescriptorMapMember",
-            "GC::Member<Web::HTML::CrossOriginPropertyDescriptorMap>",
-        ),
         // NB: Only Rust reads the fields.
         ("OtherWorldWindowProxiesField", "void const*"),
         ("OngoingNavigationField", "void const*"),
@@ -704,7 +698,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("ElementDataField", "Web::DOM::ElementData"),
         ("StringField", "AK::Utf16String"),
         ("FlyStringField", "AK::Utf16FlyString"),
-        ("PlaybackManagerField", "MediaClient::PlaybackManagerField"),
+        ("PlaybackManagerField", "void const*"),
         // NB: Rust hands the registry back to C++, which alone names it.
         ("RawCustomElementRegistry", "Web::HTML::CustomElementRegistry*"),
         // NB: The cell of the pointers of a navigable, which the bindings make.
@@ -741,7 +735,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     }
     expose_css_pixel_types_as_web_types(&mut dom_config);
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web { class EventHandler; }\nnamespace Web::Compositor { class CompositorConnection; }\nnamespace Web::DOM { class Document; class Element; class Event; class EventTarget; class MutationObserver; class Node; class Range; class ShadowRoot; }\nnamespace Web::Bindings { class RustInterfaceCell; }\nnamespace Web::HTML { class CrossOriginPropertyDescriptorMap; class CustomElementRegistry; class DirectiveState; struct BoxedDocumentResource; class DocumentState; class DOMStringList; class LocalNavigable; class Navigable; class RemoteWindow; class SessionHistoryEntry; class Window; class WindowEnvironmentSettingsObject; class WindowProxy; struct PolicyContainer; enum class CrossOriginIsolationMode : uint8_t; enum class SandboxingFlagSet : uint32_t; enum class ScrollRestorationMode; enum class UserAgentInitiated; }\nnamespace HTTP::Cookie { enum class SameSiteStatus : uint8_t; }\nnamespace Web::MediaSourceExtensions { class MediaSource; }\nnamespace Web::NavigationTiming { class PerformanceNavigationTiming; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiBoxMarks; struct FfiNaturalSize; struct FfiNodeIdentity; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct ParsedStyleSheet; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
+        "\nnamespace Web { class EventHandler; }\nnamespace Web::Compositor { class CompositorConnection; }\nnamespace Web::DOM { class Document; class Element; class Event; class EventTarget; class MutationObserver; class Node; class Range; class ShadowRoot; }\nnamespace Web::Bindings { class RustInterfaceCell; }\nnamespace Web::HTML { class CustomElementRegistry; class DirectiveState; struct BoxedDocumentResource; class DocumentState; class DOMStringList; class LocalNavigable; class Navigable; class RemoteNavigable; class SessionHistoryEntry; class Window; class WindowEnvironmentSettingsObject; class WindowProxy; struct PolicyContainer; enum class CrossOriginIsolationMode : uint8_t; enum class SandboxingFlagSet : uint32_t; enum class ScrollRestorationMode; enum class UserAgentInitiated; }\nnamespace HTTP::Cookie { enum class SameSiteStatus : uint8_t; }\nnamespace Web::MediaSourceExtensions { class MediaSource; }\nnamespace Web::NavigationTiming { class PerformanceNavigationTiming; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiBoxMarks; struct FfiNaturalSize; struct FfiNodeIdentity; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct ParsedStyleSheet; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
     );
     generate_ffi_header_strict(
         dom_config,
@@ -845,6 +839,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/named_properties.rs"),
             manifest_dir.join("src/dom/document_load_event_delayer.rs"),
             manifest_dir.join("src/html/navigable.rs"),
+            manifest_dir.join("src/html/navigation_rate_limit.rs"),
             manifest_dir.join("src/html/directive_state.rs"),
             manifest_dir.join("src/html/document_state.rs"),
             manifest_dir.join("src/html/session_history_entry.rs"),
@@ -960,7 +955,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/editing/exec_command.rs"),
             manifest_dir.join("src/editing/formatting.rs"),
             manifest_dir.join("src/editing/history.rs"),
-            manifest_dir.join("src/editing/clipboard.rs"),
             manifest_dir.join("src/editing/document_editing.rs"),
             manifest_dir.join("src/editing/composition.rs"),
             manifest_dir.join("src/editing/spelling.rs"),
@@ -1007,7 +1001,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             parser_dir.join("src/css/parser/value_parser.rs"),
             parser_dir.join("src/css/parser/syntax.rs"),
             parser_dir.join("src/css/parser/syntax_parser.rs"),
-            parser_dir.join("src/css/parser/syntax_parser/error_reporter.rs"),
             parser_dir.join("src/css/parser/descriptor_parser.rs"),
             parser_dir.join("src/css/parser/query_parser.rs"),
             parser_dir.join("src/css/declaration_block.rs"),

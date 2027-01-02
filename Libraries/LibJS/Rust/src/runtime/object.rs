@@ -47,8 +47,9 @@ use crate::runtime::error::{ErrorKind, error_data_of_error};
 use crate::runtime::error_data::ErrorData;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::indexed_properties::{IndexedDictionary, ValueAndAttributes};
-use crate::runtime::iterator::BuiltinIteratorNext;
+use crate::runtime::intrinsics::function_of_builtin_file;
 use crate::runtime::native_function::{NativeFunctionMethods, RawNativeFunction};
+use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object_prototype::ObjectPrototype;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::private_environment::PrivateName;
@@ -381,9 +382,6 @@ pub struct ObjectMethods {
     pub is_cacheable_across_realms: bool,
     /// None when the class always supports enumerating its own properties directly.
     pub eligible_for_own_property_enumeration_fast_path: Option<fn(&Object) -> bool>,
-    /// The step of a built-in iterator whose next method is the original one, which IteratorStep takes without calling
-    /// it; given the iterator and the next method of its iterator record.
-    pub as_builtin_iterator_if_next_is_not_redefined: fn(&Object, Value) -> Option<BuiltinIteratorNext>,
     /// The [[ErrorData]] internal slot, which Error objects have.
     pub error_data: fn(&Object) -> Option<&ErrorData>,
     /// Whether the objects of this class have internal slots other than [[Prototype]], [[Extensible]] and
@@ -432,7 +430,6 @@ pub static ORDINARY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     is_cacheable_for_inherited_property: None,
     is_cacheable_across_realms: true,
     eligible_for_own_property_enumeration_fast_path: None,
-    as_builtin_iterator_if_next_is_not_redefined: |_, _| None,
     error_data: error_data_of_error,
     has_internal_slots: None,
     preserve_identity: None,
@@ -3160,10 +3157,6 @@ impl Object {
         (self.methods().initialize)(self, vm, realm);
     }
 
-    pub fn as_builtin_iterator_if_next_is_not_redefined(&self, next_method: Value) -> Option<BuiltinIteratorNext> {
-        (self.methods().as_builtin_iterator_if_next_is_not_redefined)(self, next_method)
-    }
-
     pub fn error_data(&self) -> Option<&ErrorData> {
         (self.methods().error_data)(self)
     }
@@ -4203,6 +4196,16 @@ impl Object {
                 None,
                 builtin,
             )),
+            StaticPropertyValue::JavaScriptMethod { source, length } => {
+                let shared_data = function_of_builtin_file(vm, source, property_key.as_string());
+                Value::from_object(NativeJavaScriptBackedFunction::create(
+                    vm,
+                    realm,
+                    shared_data,
+                    property_key,
+                    length,
+                ))
+            }
             StaticPropertyValue::Accessor(functions) if property_key.is_string() => {
                 let record = vm.native_accessor_records().index_of(property_key, functions);
                 Value::from_accessor(NativeAccessor::shared(vm, record, self.has_global_object_flag()).upcast())
@@ -6036,6 +6039,8 @@ impl Object {
         true
     }
 
+    /// NB: This has to leave every slot past the new size empty, except in shared storage. Code the JIT compiles can
+    ///     read any slot below the capacity of private storage, and takes an empty one for a missing element.
     fn truncate_indexed_elements(&self, new_size: u32) {
         if self.indexed_storage_kind() == IndexedStorageKind::Shared {
             // A later write will copy only the prefix still in use.

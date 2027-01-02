@@ -13,6 +13,7 @@
 use super::host_reads::read_arena;
 use super::node_data::{NodeKind, NodeSlotId};
 use super::node_facts::kind_is_text;
+use super::tree_update_marks::MarkedBox;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{line_style, visibility};
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
@@ -618,11 +619,21 @@ fn element_which_determines_the_containing_block_of(
     None
 }
 
-/// An element that shows an image, and the kind of its pseudo-element whose box does, or 0 for its own box.
+/// Which box of an element shows an image. The default is its own box, as the image of the element or as a background.
+#[derive(Clone, Copy, Default)]
+pub struct BoxShowingImage {
+    /// The kind of pseudo-element of the element that the box is of, or 0 for the element itself.
+    pub generated_for: u8,
+    /// The row of the image, where that is generated content. Next to other content, it has a box of its own in that of
+    /// the pseudo-element.
+    pub(crate) generated_image_row: Option<NodeSlotId>,
+}
+
+/// An element that shows an image, and which of its boxes does.
 #[derive(Clone, Copy)]
 pub struct ImageElement<'a> {
     pub element: &'a NodeCell,
-    pub generated_for: u8,
+    pub shown_by: BoxShowingImage,
 }
 
 /// The row of the box that shows the image of `element`, or of its kind of pseudo-element `generated_for`.
@@ -670,7 +681,20 @@ pub fn paint_timing_frame(
         .iter()
         .map(|image| {
             let element = crate::dom::bindings::node(cx, image.element);
-            let row = image_row(&main_thread, host, element, image.generated_for)?;
+            let generated_for = image.shown_by.generated_for;
+            let row = image_row(&main_thread, host, element, generated_for)?;
+            // NB: An image that loaded beside the frame is not in its layout, where its box can be empty. A later frame
+            //     paints it.
+            let element_box = match element.style_node_id() {
+                Some(generator) if generated_for != 0 => MarkedBox::PseudoElement {
+                    generator,
+                    generated_for,
+                },
+                style_node => MarkedBox::Node(style_node),
+            };
+            if host.sets_aside_layout_of(image.shown_by.generated_image_row.unwrap_or(row), element_box) {
+                return None;
+            }
             rows.push(PaintTimingRow::new(row, 0));
             Some(rows.len() - 1)
         })
@@ -808,13 +832,18 @@ pub fn bounding_client_rect_and_content_box(
     let Some(host) = host_of(&main_thread, element).filter(|_| node_navigable(document).is_some()) else {
         return Default::default();
     };
-    let Some(slot) = image_row(&main_thread, host, element, image.generated_for) else {
+    let Some(slot) = image_row(&main_thread, host, element, image.shown_by.generated_for) else {
         return Default::default();
     };
     let read = host.begun_read_of_script_call(forced_read());
     let device_pixels_per_css_pixel = page_scales(document).device_pixels_per_css_pixel;
     let mapping = resolved_viewport_mapping(&main_thread, host, read, device_pixels_per_css_pixel as f32);
     host.read_rows(read, false, |rows| {
+        let slot = image
+            .shown_by
+            .generated_image_row
+            .filter(|&row| rows.node_kind_if_live(row) == Some(NodeKind::ImageBox))
+            .unwrap_or(slot);
         let principal_box = crate::dom::cssom_view::principal_box(rows, slot);
         let border_box = crate::painting::client_rects::bounding_client_rect(rows, principal_box, &mapping.mapping());
         if !rows.paintable_row_is_populated(slot) {

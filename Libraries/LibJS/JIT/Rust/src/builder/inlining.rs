@@ -726,14 +726,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         !inputs.iter().any(|operand| self.holds_virtual_arguments(*operand))
     }
 
-    /// Whether a direct or native call takes its operands `inputs` as the
-    /// inputs of its node in registers or as constants.
-    fn call_takes_inputs(&self, inputs: &[Operand]) -> bool {
-        !self.function.is_virtual()
-            && inputs.len() <= crate::codegen::DIRECT_CALL_MAX_INPUTS
-            && !inputs.iter().any(|operand| self.holds_virtual_arguments(*operand))
-    }
-
     /// Builds a `Call` whose feedback saw a single callee that JIT code can
     /// call directly as a `CallDirect` node (or a `CallNative` node for
     /// native functions), or returns `None` if it did not.
@@ -871,15 +863,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 .build_call_without_inlined_frames(instruction, op, &inputs)
                 .map(Some);
         }
-        let stores_operands = !self.call_takes_inputs(&inputs);
-        if stores_operands && !self.call_operands_are_values(&inputs) {
+        if !self.call_operands_are_values(&inputs) {
             inputs.clear();
         }
         let op = Op::CallNative {
             executable: self.function.index,
             pc: self.function.pc,
             inlined_frame_bytes: 0,
-            stores_operands: stores_operands && !inputs.is_empty(),
+            stores_operands: self.function.is_virtual() && !inputs.is_empty(),
             through_call: false,
             target,
         };
@@ -932,7 +923,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         inputs.extend([*callee, *this_value]);
         inputs.extend(arguments.iter().copied());
         let without_frames = self.inlined_frame_bytes_of_call(&inputs);
-        if without_frames.is_none() && !self.call_takes_inputs(&inputs) {
+        if without_frames.is_none() && (self.function.is_virtual() || !self.call_operands_are_values(&inputs)) {
             return Ok(None);
         }
         self.check_callee(*callee, call_function)?;
@@ -1026,13 +1017,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         if target.function.realm != self.runtime.realm {
             return Ok(None);
         }
-        // NB: Direct calls take the callee, the `this` value if the callee
-        //     reads it, and the arguments as inputs (see
-        //     `codegen::DIRECT_CALL_MAX_INPUTS`), and store them straight
-        //     into the callee's frame, except in inlined callees whose frames
-        //     are written whole, and for the virtual arguments object.
-        // NB: Calls without the frames of the inlined calls they are in
-        //     always take `this`, for their slow paths.
+        // A direct call copies its inputs straight into the callee's frame, except in inlined callees whose
+        // frames are written whole, and for the virtual arguments object. Even calls whose target does not
+        // read `this` take it for their slow paths.
         let mut inputs = ZoneVec::with_capacity_in(arguments.len() + 2, self.work);
         inputs.extend([*callee, *this_value]);
         inputs.extend(arguments.iter().copied());
@@ -1073,8 +1060,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 .build_call_without_inlined_frames(instruction, op, &inputs)
                 .map(Some);
         }
-        let stores_operands = !self.call_takes_inputs(&inputs);
-        if stores_operands && !self.call_operands_are_values(&inputs) {
+        let stores_operands = self.function.is_virtual();
+        if !self.call_operands_are_values(&inputs) {
             inputs.clear();
         }
         let op = Op::CallDirect {
@@ -1187,10 +1174,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// their arguments must all be values.
     fn inlined_frame_bytes_of_call(&self, inputs: &[Operand]) -> Option<u32> {
         let call = self.function.inline.as_ref()?;
-        if inputs.len() > crate::codegen::DIRECT_CALL_MAX_INPUTS
-            || inputs.iter().any(|operand| self.holds_virtual_arguments(*operand))
-            || !self.inlined_frames_run_in_compiled_function_script()
-        {
+        if !self.call_operands_are_values(inputs) || !self.inlined_frames_run_in_compiled_function_script() {
             return None;
         }
         u32::try_from(call.frame_bytes).ok()

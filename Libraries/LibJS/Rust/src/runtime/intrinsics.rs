@@ -248,10 +248,11 @@ define_intrinsics! {
 
     data_property_descriptor_shape: NullableMember<Shape>,
     accessor_property_descriptor_shape: NullableMember<Shape>,
+    promise_with_resolvers_shape: NullableMember<Shape>,
+    promise_fulfilled_result_shape: NullableMember<Shape>,
+    promise_rejected_result_shape: NullableMember<Shape>,
 
     iterator_result_object_shape: NullableMember<Shape>,
-    iterator_result_object_value_offset: Cell<u32>,
-    iterator_result_object_done_offset: Cell<u32>,
 
     normal_function_prototype_shape: NullableMember<Shape>,
     normal_function_prototype_constructor_offset: Cell<u32>,
@@ -313,7 +314,6 @@ define_intrinsics! {
     unescape_function: NullableMember<FunctionObject>,
 
     // Namespace/constructor object functions
-    generator_prototype_next_function: NullableMember<FunctionObject>,
     json_stringify_function: NullableMember<FunctionObject>,
     object_prototype_to_string_function: NullableMember<FunctionObject>,
     array_prototype_entries_function: NullableMember<FunctionObject>,
@@ -568,7 +568,6 @@ created_intrinsics! {
         generator_prototype: Object => "%GeneratorPrototype%",
         wrap_for_valid_iterator_prototype: Object => "%WrapForValidIteratorPrototype%",
         intl_segments_prototype: Object => "%IntlSegmentsPrototype%",
-        generator_prototype_next_function: FunctionObject => "%GeneratorFunction.prototype.prototype.next%",
         array_iterator_prototype: Object => "%ArrayIteratorPrototype%",
         async_iterator_prototype: Object => "%AsyncIteratorPrototype%",
         intl_segment_iterator_prototype: Object => "%IntlSegmentIteratorPrototype%",
@@ -579,8 +578,6 @@ created_intrinsics! {
         string_iterator_prototype: Object => "%StringIteratorPrototype%",
     }
     offsets {
-        iterator_result_object_value_offset,
-        iterator_result_object_done_offset,
         normal_function_prototype_constructor_offset,
         generator_function_length_offset,
         generator_function_name_offset,
@@ -1242,9 +1239,7 @@ impl Intrinsics {
         new_object_shape.set_prototype_without_transition(vm, object_prototype);
         self.new_object_shape.set(Some(new_object_shape));
 
-        // OPTIMIZATION: A lot of runtime algorithms create an "iterator result" object.
-        //               We pre-bake a shape for these objects and remember the property offsets.
-        //               This allows us to construct them very quickly.
+        // NB: Keep the slot order in sync with CreateIteratorResultObject.
         let iterator_result_object_shape = Shape::create(vm, realm);
         iterator_result_object_shape.set_prototype_without_transition(vm, object_prototype);
         iterator_result_object_shape.add_property_without_transition(
@@ -1253,10 +1248,8 @@ impl Intrinsics {
             writable_configurable_enumerable,
         );
         iterator_result_object_shape.add_property_without_transition(vm, &names.done, writable_configurable_enumerable);
-        self.iterator_result_object_value_offset
-            .set(offset_of(iterator_result_object_shape, &names.value));
-        self.iterator_result_object_done_offset
-            .set(offset_of(iterator_result_object_shape, &names.done));
+        debug_assert_eq!(offset_of(iterator_result_object_shape, &names.value), 0);
+        debug_assert_eq!(offset_of(iterator_result_object_shape, &names.done), 1);
         self.iterator_result_object_shape
             .set(Some(iterator_result_object_shape));
 
@@ -1430,12 +1423,6 @@ impl Intrinsics {
             offset_of(async_generator_function_shape, &names.prototype)
                 == self.generator_function_prototype_property_offset.get()
         );
-
-        self.generator_prototype_next_function.set(Some(
-            self.generator_prototype()
-                .get_without_side_effects(vm, &names.next)
-                .as_function(),
-        ));
 
         assert!(self.array_prototype(vm).indexed_array_like_size() == 0);
         assert!(self.object_prototype(vm).indexed_array_like_size() == 0);
@@ -1648,11 +1635,19 @@ impl Intrinsics {
     }
 
     pub(super) fn data_property_descriptor_shape(&self, vm: &Vm) -> Gc<Shape> {
-        self.property_descriptor_shape(vm, &self.data_property_descriptor_shape, &NAMES.value, &NAMES.writable)
+        self.ordinary_object_shape(
+            vm,
+            &self.data_property_descriptor_shape,
+            &[&NAMES.value, &NAMES.writable, &NAMES.enumerable, &NAMES.configurable],
+        )
     }
 
     pub(super) fn accessor_property_descriptor_shape(&self, vm: &Vm) -> Gc<Shape> {
-        self.property_descriptor_shape(vm, &self.accessor_property_descriptor_shape, &NAMES.get, &NAMES.set)
+        self.ordinary_object_shape(
+            vm,
+            &self.accessor_property_descriptor_shape,
+            &[&NAMES.get, &NAMES.set, &NAMES.enumerable, &NAMES.configurable],
+        )
     }
 
     pub(super) fn data_property_descriptor_shape_if_made(&self) -> Option<Gc<Shape>> {
@@ -1663,23 +1658,31 @@ impl Intrinsics {
         self.accessor_property_descriptor_shape.get()
     }
 
-    /// The shape the four CreateDataProperty calls in FromPropertyDescriptor reach for a complete descriptor.
-    fn property_descriptor_shape(
-        &self,
-        vm: &Vm,
-        slot: &NullableMember<Shape>,
-        first: &PropertyKey,
-        second: &PropertyKey,
-    ) -> Gc<Shape> {
+    pub(super) fn promise_with_resolvers_shape(&self, vm: &Vm) -> Gc<Shape> {
+        self.ordinary_object_shape(
+            vm,
+            &self.promise_with_resolvers_shape,
+            &[&NAMES.promise, &NAMES.resolve, &NAMES.reject],
+        )
+    }
+
+    pub(super) fn promise_fulfilled_result_shape(&self, vm: &Vm) -> Gc<Shape> {
+        self.ordinary_object_shape(vm, &self.promise_fulfilled_result_shape, &[&NAMES.status, &NAMES.value])
+    }
+
+    pub(super) fn promise_rejected_result_shape(&self, vm: &Vm) -> Gc<Shape> {
+        self.ordinary_object_shape(vm, &self.promise_rejected_result_shape, &[&NAMES.status, &NAMES.reason])
+    }
+
+    /// The shape reached by creating the given data properties on a fresh ordinary object, in order.
+    fn ordinary_object_shape(&self, vm: &Vm, slot: &NullableMember<Shape>, names: &[&PropertyKey]) -> Gc<Shape> {
         if let Some(shape) = slot.get() {
             return shape;
         }
-        let shape = self
-            .new_object_shape()
-            .create_put_transition(vm, first, DEFAULT_ATTRIBUTES)
-            .create_put_transition(vm, second, DEFAULT_ATTRIBUTES)
-            .create_put_transition(vm, &NAMES.enumerable, DEFAULT_ATTRIBUTES)
-            .create_put_transition(vm, &NAMES.configurable, DEFAULT_ATTRIBUTES);
+        let mut shape = self.new_object_shape();
+        for name in names {
+            shape = shape.create_put_transition(vm, name, DEFAULT_ATTRIBUTES);
+        }
         slot.set(Some(shape));
         shape
     }

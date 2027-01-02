@@ -93,6 +93,8 @@ pub enum ValKind {
     /// `this`, on its way to being what a property of `super` gets looked up for.
     SuperThis,
     BuiltinCallee(BuiltinOperation),
+    /// The iterator of a builtin's `for (const value of IterateDirect(iterator))`.
+    DirectIterator(Operand),
     /// `arguments`, about to be the base of `arguments.length` or `arguments[key]`.
     FrameArguments(ArgumentsKind),
 }
@@ -181,6 +183,7 @@ impl Val {
     fn operand(&self) -> Operand {
         match self.kind {
             ValKind::Value(operand)
+            | ValKind::DirectIterator(operand)
             | ValKind::Callee { callee: operand, .. }
             | ValKind::ObjectLiteral { object: operand, .. }
             | ValKind::ArrayList { array: operand, .. } => operand,
@@ -195,6 +198,7 @@ impl Val {
     fn for_each_read_operand(&mut self, mut visit: impl FnMut(&mut Operand)) {
         match &mut self.kind {
             ValKind::Value(operand)
+            | ValKind::DirectIterator(operand)
             | ValKind::ObjectLiteral { object: operand, .. }
             | ValKind::ArrayList { array: operand, .. } => visit(operand),
             ValKind::Callee { callee, this_value } => {
@@ -2174,6 +2178,10 @@ impl Generator<'_> {
         if let ValKind::BuiltinCallee(operation) = callee.kind {
             self.with_operands(argument_count, |generator, arguments| {
                 generator.pop_value();
+                if let (BuiltinOperation::IterateDirect, [iterator]) = (operation, arguments) {
+                    generator.push(ValKind::DirectIterator(*iterator), callee.first_temporary);
+                    return;
+                }
                 generator.push_result(callee.first_temporary, |generator, dst| {
                     generator.emit_builtin_operation(operation, arguments, dst);
                 });
@@ -2726,19 +2734,15 @@ impl Generator<'_> {
                 shared: None,
             }
         };
-        match expression.result {
-            BranchResult::Value(dst) => {
-                self.move_value_to(dst, left);
-                self.release_temporaries_from(dst.index() + 1);
-                // NB: The value of a comparison is what the expression gives if it short-circuits.
-                self.context.stream.current.last_comparison = None;
-                self.jump_if_short_circuited(operator, dst, expression.pending);
-            }
-            BranchResult::Discard | BranchResult::Test => {
-                self.jump_if_short_circuited(operator, left, expression.pending);
-                self.release_temporaries_from(expression.first_temporary);
-            }
-        }
+        let condition = if let BranchResult::Value(dst) = expression.result {
+            self.move_value_to(dst, left);
+            // NB: The value of a comparison is what the expression gives if it short-circuits.
+            self.context.stream.current.last_comparison = None;
+            dst
+        } else {
+            left
+        };
+        self.jump_if_short_circuited(operator, condition, expression.pending);
         self.push_branch_expression(expression);
     }
 
@@ -2791,6 +2795,8 @@ impl Generator<'_> {
     }
 
     fn push_branch_expression(&mut self, expression: BranchExpression) {
+        // The arm we're about to evaluate can use the result register until it supplies the result itself.
+        self.release_temporaries_from(expression.first_temporary);
         self.context.stream.controls.push(Control::BranchExpression(expression));
     }
 
@@ -2804,7 +2810,6 @@ impl Generator<'_> {
     fn finish_branch_value(&mut self, dst: Operand) {
         let (value, _) = self.pop_operand();
         self.move_value_to(dst, value);
-        self.release_temporaries_from(dst.index() + 1);
     }
 
     pub(super) fn end_branch_expression(&mut self) {
@@ -2817,6 +2822,7 @@ impl Generator<'_> {
             return;
         };
         self.finish_branch_value(dst);
+        self.release_temporaries_from(dst.index() + 1);
         self.bind_branch_label(expression.pending);
         self.push_value(dst, expression.first_temporary);
     }

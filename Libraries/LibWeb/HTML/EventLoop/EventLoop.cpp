@@ -409,20 +409,18 @@ bool EventLoop::run_one_turn_of_the_processing_model()
     return has_runnable_tasks;
 }
 
-void EventLoop::request_rendering_update()
+void EventLoop::note_rendering_update_request(bool coalesced)
 {
     ++m_rendering_scheduler_counters.update_requests;
     if (m_running_rendering_task)
         ++m_rendering_scheduler_counters.update_requests_while_rendering;
 
-    if (m_rendering_update_requested || m_rendering_task_queued) {
+    if (coalesced) {
         ++m_rendering_scheduler_counters.coalesced_update_requests;
         note_rendering_trace_event(m_running_rendering_task ? "request while rendering, coalesced"sv : "request, coalesced"sv);
         return;
     }
     note_rendering_trace_event(m_running_rendering_task ? "request while rendering"sv : "request"sv);
-
-    m_rendering_update_requested = true;
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
@@ -442,8 +440,6 @@ bool EventLoop::rendering_opportunity(HighResolutionTime::DOMHighResTimeStamp fr
     //         so the PageClient can schedule it for the next opportunity instead of queueing a second rendering task.
     if (m_running_rendering_task)
         return false;
-
-    m_rendering_update_requested = false;
 
     if (m_rendering_task_queued)
         return true;
@@ -476,6 +472,17 @@ bool EventLoop::rendering_opportunity(HighResolutionTime::DOMHighResTimeStamp fr
     m_rendering_task_queued_time = MonotonicTime::now();
     queue_a_task(Task::Source::Rendering, this, nullptr, *m_rendering_task_function);
     ++m_rendering_scheduler_counters.opportunities_that_queued_a_task;
+    return true;
+}
+
+bool EventLoop::remove_queued_rendering_task()
+{
+    if (!m_rendering_task_queued)
+        return false;
+    m_task_queue->remove_tasks_matching([](auto const& task) {
+        return task.source() == Task::Source::Rendering;
+    });
+    m_rendering_task_queued = false;
     return true;
 }
 
@@ -658,7 +665,7 @@ void EventLoop::process_input_events() const
                 result = EventResult::NothingToScroll;
             }
 
-            page_client.did_handle_input_event(event.page_id, event.event);
+            page_client.did_handle_input_event(event.event);
             finish_handling_input_event(input_event_id(event.event), result, input_routing_decision_for_finished_input_event(result));
         }
 
@@ -668,10 +675,10 @@ void EventLoop::process_input_events() const
         }
     };
 
-    // Every page hosting a document takes the input events queued for it, once.
+    // Every page hosting a document takes the input events queued for it, once. Those for a frozen page stay queued.
     GC::RootVector<GC::Ref<Page>> pages;
     for (auto& navigable : all_local_navigables()) {
-        if (!navigable.is_local_root() || navigable.has_been_destroyed())
+        if (!navigable.is_local_root() || navigable.has_been_destroyed() || navigable.page().is_frozen())
             continue;
         auto document = navigable.active_document();
         if (!document || document->is_decoded_svg())
@@ -856,6 +863,9 @@ static bool is_renderable(DOM::Document const& document)
     if (!document.is_fully_active())
         return false;
 
+    if (document.page().is_frozen())
+        return false;
+
     // doc is render-blocked;
     if (document.is_render_blocked())
         return false;
@@ -969,6 +979,10 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
         auto document = owed.navigable->active_document();
         if (!document || !document->is_fully_active() || owed.navigable->has_been_destroyed())
             continue;
+        if (document->page().is_frozen()) {
+            queue_hover_that_may_be_stale(*owed.navigable);
+            continue;
+        }
         // Script that ran for an earlier navigable's events may have moved the element the lane hovered elsewhere.
         GC::Ptr<DOM::Node> hover_target = owed.hover_target.ptr();
         if (hover_target && &hover_target->document() != document.ptr())
@@ -1674,8 +1688,9 @@ void EventLoop::update_hovers_that_may_be_stale(HoverUpdatePoint hover_update_po
     for (auto& navigable : navigables) {
         if (navigable->has_been_destroyed())
             continue;
-        // A hover that waits for a frame, or for a rendering update, comes here again as it lands or begins.
-        if (navigable->event_handler().update_hover_where_the_pointer_rests(hover_update_point))
+        // A hover that waits for a frame, or for a rendering update, comes here again as it lands or begins. One over a
+        // frozen page does so until the page goes on.
+        if (navigable->page().is_frozen() || navigable->event_handler().update_hover_where_the_pointer_rests(hover_update_point))
             queue_hover_that_may_be_stale(*navigable);
     }
 }
@@ -1992,12 +2007,7 @@ EventLoop::PauseHandle EventLoop::pause(UpdateTheRendering should_update_the_ren
         && finish_rendering_update_in_flight() == LeavesWorkToNextUpdate::No)
         should_update_the_rendering = UpdateTheRendering::No;
     if (should_update_the_rendering == UpdateTheRendering::Yes && !m_running_rendering_task) {
-        if (m_rendering_task_queued) {
-            m_task_queue->remove_tasks_matching([](auto const& task) {
-                return task.source() == Task::Source::Rendering;
-            });
-            m_rendering_task_queued = false;
-        }
+        remove_queued_rendering_task();
         m_last_render_opportunity_time = max(m_last_render_opportunity_time, HighResolutionTime::unsafe_shared_current_time());
         TemporaryChange synchronous_rendering_update { m_running_synchronous_rendering_update, true };
         update_the_rendering();

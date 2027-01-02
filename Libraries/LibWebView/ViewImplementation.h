@@ -328,8 +328,11 @@ public:
     void request_discard(DiscardReason);
     void discard_for_extension(Function<void()> on_complete);
     bool has_discarded_document() const { return m_document_discarded; }
+    // Whether the tab has neither a document nor an open page to load one in, as when it's discarded.
+    bool has_lost_stand_in_page() const;
     bool is_discarded() const { return m_deferred_first_load.has_value() || has_discarded_document(); }
-    [[nodiscard]] bool ensure_page_for_discarded_tab();
+    [[nodiscard]] bool ensure_page_to_load_in();
+    [[nodiscard]] bool prepare_for_navigation_by_another_page(Web::HTML::PreparedNavigationDescriptor const&, WebContentPage::NavigationInitiator const&);
     // The UI may keep a tab that the Hub asked it to discard, such as one with an unfinished edit of its address.
     void did_decline_discard(u64 generation);
 
@@ -405,6 +408,7 @@ public:
     void stop_loading();
     bool is_loading() const { return m_is_loading; }
 
+    bool loads_page_after_crash() const;
     bool crash_overlay_active() const { return m_crash_state.has_value(); }
     String crash_overlay_failed_url() const;
     bool crash_overlay_is_for_memory_limit() const { return m_crash_state.has_value() && m_crash_state->exceeded_memory_limit; }
@@ -528,7 +532,8 @@ public:
     // Sends the theme to every page hosting documents of the tab, including the pages of out-of-process iframes.
     void update_system_theme(Core::AnonymousBuffer const&);
 
-    void notify_cookies_changed(HashTable<String> const& changed_domains, ReadonlySpan<HTTP::Cookie::Cookie> page_cookies, ReadonlySpan<HTTP::Cookie::Cookie> host_cookies);
+    void invalidate_document_cookie_versions(HashTable<String> const& changed_domains);
+    void notify_cookies_changed(ReadonlySpan<HTTP::Cookie::Cookie> page_cookies, ReadonlySpan<HTTP::Cookie::Cookie> host_cookies);
     void listen_for_host_cookie_changes(DevTools::DevToolsDelegate::OnHostCookieChange);
     void stop_listening_for_host_cookie_changes();
     void notify_indexed_database_changed(JsonObject);
@@ -1099,11 +1104,7 @@ protected:
     void did_not_activate_history_traversal_load();
     void notify_load_finish();
     void notify_session_history_changed();
-    enum class SessionHistoryDumpMode {
-        IfDebuggingEnabled,
-        Always,
-    };
-    void dump_session_history(StringView reason, SessionHistoryDumpMode = SessionHistoryDumpMode::IfDebuggingEnabled) const;
+    void dump_session_history(StringView reason) const;
     void recover_current_session_history_entry_with_history_operation();
     void reconstruct_current_session_history_entry_with_history_operation(StringView reason);
     NonnullRefPtr<Core::Promise<Empty>> reset_state_for_testing();
@@ -1161,10 +1162,13 @@ protected:
     struct CrashState;
     void discard_input_for_web_content_process_crash();
     CrashState crash_state_for_web_content_process_crash() const;
+    void did_lose_web_content_process(WebContentCrashReason, CrashState);
+    void handle_lost_web_content_process();
     void handle_web_content_process_crash(WebContentCrashReason, CrashState);
     void did_save_crash_report(ByteString report_name);
     [[nodiscard]] bool respawn_web_content_process_after_crash();
     [[nodiscard]] bool create_page_for_lost_document();
+    [[nodiscard]] bool ensure_open_page();
     [[nodiscard]] bool prepare_for_navigation();
     void prepare_for_navigation_after_crash(Web::HTML::PreparedNavigationDescriptor const&, WebContentPage::NavigationInitiator const&, ShowPendingURL);
     void set_crash_state(Optional<CrashState>);
@@ -1236,6 +1240,12 @@ protected:
         bool exceeded_memory_limit { false };
     };
     Optional<CrashState> m_crash_state;
+
+    struct LostWebContentProcess {
+        WebContentCrashReason reason;
+        CrashState crash_state;
+    };
+    Optional<LostWebContentProcess> m_lost_web_content_process;
 
     double m_zoom_level { 1.0 };
     // An extension can keep the document's zoom independent of other tabs on its host.
@@ -1463,7 +1473,6 @@ protected:
     Optional<Web::HTML::CrossProcessId> m_page_source_document_state;
 
     size_t m_crash_count = 0;
-    RefPtr<Core::Timer> m_repeated_crash_timer;
 
     RefPtr<Core::Promise<LexicalPath>> m_pending_screenshot;
     Optional<Compositing::ScreenshotRequestId> m_pending_screenshot_request_id;

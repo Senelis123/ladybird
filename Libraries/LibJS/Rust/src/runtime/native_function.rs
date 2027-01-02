@@ -14,7 +14,6 @@ use libjs_abi::Builtin;
 use libjs_abi::direct_getter::{DirectGetter, FieldKind, WrapperLink};
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
-use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
@@ -126,6 +125,16 @@ impl NativeFunction {
         Self::from_function_object(base, None, realm)
     }
 
+    /// An anonymous builtin with its length and name already in the inline slots when it enters the heap.
+    #[inline]
+    pub(super) fn new_anonymous(vm: &Vm, class: &'static Class, realm: Gc<Realm>, length: i32) -> Self {
+        let function = Self::new_with_native_function_shape(class, realm, None);
+        function.inline_named_storage[realm.native_function_length_offset() as usize].set(Value::from_i32(length));
+        function.inline_named_storage[realm.native_function_name_offset() as usize]
+            .set(Value::from_string(vm.empty_string()));
+        function
+    }
+
     pub fn new_with_prototype(
         vm: &Vm,
         class: &'static Class,
@@ -191,14 +200,12 @@ impl NativeFunction {
 
     /// CreateBuiltinFunction(steps, length, "", « ») of the current realm.
     pub fn create_anonymous_closure<S: NativeClosure>(vm: &Vm, steps: S, length: i32) -> Gc<NativeFunction> {
-        Self::create_closure(
-            vm,
-            steps,
-            length,
-            &PropertyKey::from(Utf16FlyString::default()),
-            None,
-            None,
-        )
+        let realm = vm.current_realm().expect("there is a current realm");
+        allocate_object(vm, |_| CapturingNativeFunction {
+            base: Self::new_anonymous(vm, CapturingNativeFunction::CLASS, realm, length),
+            steps: Box::new(steps),
+        })
+        .upcast()
     }
 
     pub fn create_with_constructor<S: NativeClosure>(
@@ -240,59 +247,6 @@ impl NativeFunction {
 
         // 13. Return func.
         self.as_native_function_gc()
-    }
-
-    /// create_closure() for a behaviour that is a function instead of a type. The function itself must not capture
-    /// anything: the state it needs is `captures`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create<C, F>(
-        vm: &Vm,
-        captures: C,
-        behaviour: F,
-        length: i32,
-        name: &PropertyKey,
-        realm: Option<Gc<Realm>>,
-        prefix: Option<&str>,
-        builtin: Option<Builtin>,
-    ) -> Gc<NativeFunction>
-    where
-        C: Trace + 'static,
-        F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-    {
-        const {
-            assert!(
-                size_of::<F>() == 0,
-                "a native function captures its state through its captures, not its behaviour"
-            );
-        };
-        let function = Self::create_closure(
-            vm,
-            CapturingBehaviour { captures, behaviour },
-            length,
-            name,
-            realm,
-            prefix,
-        );
-        function.set_builtin(builtin);
-        function
-    }
-
-    /// create_anonymous_closure() for a behaviour that is a function instead of a type, see create().
-    pub fn create_anonymous<C, F>(vm: &Vm, captures: C, behaviour: F, length: i32) -> Gc<NativeFunction>
-    where
-        C: Trace + 'static,
-        F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-    {
-        Self::create(
-            vm,
-            captures,
-            behaviour,
-            length,
-            &PropertyKey::from(Utf16FlyString::default()),
-            None,
-            None,
-            None,
-        )
     }
 
     /// A native function with a behaviour that captures state, and a name only call stacks show.
@@ -556,30 +510,6 @@ pub trait NativeClosure: Trace + Any {
 
     fn construct(&self, _: &Vm, _: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
         unreachable!("this closure has no constructor")
-    }
-}
-
-/// A behaviour together with the state it captures. The behaviour is zero-sized, so the captures are all the state
-/// there is, and tracing them keeps everything the behaviour can reach alive.
-struct CapturingBehaviour<C, F> {
-    captures: C,
-    behaviour: F,
-}
-
-// SAFETY: The behaviour holds nothing, so the captures are all the cells this reaches.
-unsafe impl<C: Trace, F> Trace for CapturingBehaviour<C, F> {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.captures.trace(visitor);
-    }
-}
-
-impl<C, F> NativeClosure for CapturingBehaviour<C, F>
-where
-    C: Trace + 'static,
-    F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-{
-    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
-        (self.behaviour)(vm, &self.captures)
     }
 }
 

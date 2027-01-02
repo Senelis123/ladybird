@@ -146,6 +146,8 @@ pub struct ExecutableSnapshot {
     pub supports_legacy_arguments: bool,
     /// The shape of an empty object with a null prototype in this realm.
     pub null_prototype_shape: Option<CellId>,
+    /// The shape of { value, done } objects made by builtin iterators of this realm.
+    pub iterator_result_shape: Option<CellId>,
     /// The shape `NewObject` gives an object without a cached shape: an
     /// empty shape with `%Object.prototype%` of the executable's realm.
     pub new_object_shape: Option<ShapeSnapshot>,
@@ -1790,15 +1792,6 @@ intrinsics! {
     DataViewPrototypeSetBigInt64: like(DataViewPrototypeSetFloat16);
     /// `DataView.prototype.setBigUint64`, like `DataViewPrototypeSetFloat16`.
     DataViewPrototypeSetBigUint64: like(DataViewPrototypeSetFloat16);
-    /// `%MapIteratorPrototype%.next`.
-    // NB: The helpers decline for receivers that are no iterator of
-    //     their kind. Map and Set iterators read the entries of
-    //     their collection.
-    MapIteratorPrototypeNext: helper(Value; [] => Value, reads(ITERATORS | COLLECTIONS), writes(ITERATORS));
-    /// `%SetIteratorPrototype%.next`.
-    SetIteratorPrototypeNext: like(MapIteratorPrototypeNext);
-    /// `%StringIteratorPrototype%.next`.
-    StringIteratorPrototypeNext: like(MapIteratorPrototypeNext);
     /// `%RegExpStringIteratorPrototype%.next`.
     // NB: The helper declines for receivers that are no RegExp String
     //     iterator, and where RegExpExec would run code (see
@@ -1807,11 +1800,15 @@ intrinsics! {
     RegExpStringIteratorPrototypeNext: helper(
         Value; [] => Value, reads(ITERATORS | NAMED), writes(ITERATORS | NAMED_SLOTS)
     );
-    /// The step of `IteratorStep` and `IteratorNextUnpack` of a Map iterator
-    /// (the `this` value) whose next method is the builtin one, which the
-    /// runtime takes without calling the method: the value of the step,
-    /// without an iterator result object. No call site names it, nor those
-    /// of Set and String iterators below.
+    /// The value of a simple Array iterator step. Decline if reading
+    /// the length or an element could run user code or throw.
+    ArrayIteratorStep: helper(
+        Value; [] => Value,
+        reads(ITERATORS | NAMED | ELEMENTS_AND_COUNTS | TYPED_ARRAY_STORAGE | BUFFER_BYTES),
+        writes(ITERATORS)
+    );
+    /// The value of a Map iterator step. Both iterator bytecodes and explicit
+    /// calls to next use it. Only explicit calls build an iterator result.
     // NB: The helpers decline for receivers that are no iterator of
     //     their kind, and at the end of the iteration, which the
     //     step makes done, for the slow path to finish it.
@@ -2087,8 +2084,6 @@ pub struct RuntimeInfo {
     /// environment) creates, for JIT code that cannot allocate it itself
     /// (see `LexicalEnvironmentTemplateSnapshot`), or 0.
     pub create_lexical_environment: u64,
-    /// `u64 asm_helper_to_boolean(u64 encoded_value)`, returning 0 or 1.
-    pub to_boolean: u64,
     /// `u64 asm_helper_strictly_equals(u64 encoded_lhs, u64 encoded_rhs)`, returning 0 or 1.
     pub strictly_equals: u64,
     /// `i32 libjs_jit_string_order(PrimitiveString*, PrimitiveString*)`, returning -1, 0 or 1.
@@ -2096,6 +2091,7 @@ pub struct RuntimeInfo {
     /// `u64 libjs_jit_primitive_to_string(VM*, u64 primitive)`:
     /// `String(primitive)`, or the empty value on overflow.
     pub primitive_to_string: u64,
+    pub try_await: u64,
     /// Build a string from a short ASCII storage word after a cache miss.
     pub short_string_cache_miss: u64,
     /// The runtime helpers of the intrinsics JIT code calls through them
@@ -3275,6 +3271,8 @@ pub struct RuntimeLayout {
     pub array_buffer_shared_store_data_offset: u32,
     /// `TypedArrayBase::kind` (u8).
     pub typed_array_kind: u32,
+    /// The bits in `Object::class_bits` that distinguish a typed array.
+    pub typed_array_kind_tag: u8,
     /// `TypedArrayBase::Kind` values.
     pub typed_array_kind_uint8: u8,
     pub typed_array_kind_uint8_clamped: u8,
@@ -3291,6 +3289,8 @@ pub struct RuntimeLayout {
     /// primitive_storage_cage_offset_mask) + byte_index`, for 32-bit indices,
     /// which `GC::PrimitiveStorage::cage_guard_size` keeps within reach.
     pub primitive_storage_cage_offset_mask: u64,
+    /// `BigInt::is_zero` (bool).
+    pub big_int_is_zero: u32,
     /// `PrimitiveString::length_in_utf16_code_units` (u32).
     pub primitive_string_length: u32,
     /// `PrimitiveString::utf16_string`: the word of the string's storage,

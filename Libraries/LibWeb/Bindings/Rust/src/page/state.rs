@@ -7,6 +7,7 @@
 //! What a page has asked the user interface for, and what it does with the answers. A cell of this holds the state of a
 //! Page, which C++ creates along with the page, and traces.
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
@@ -25,8 +26,11 @@ use super::translation::Translation;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::promise::OnceSteps;
 use crate::dom::document::CppDocument;
+use crate::ipc_types::web_content_client::messages::DidStartUsingGamepads;
+use crate::ipc_types::web_content_test_client::messages::ResetGamepadAccessForTesting;
 use crate::media_session::active_media_session::ActiveMediaSession;
 use crate::picture_in_picture::picture_in_picture_controller::PictureInPictureController;
+use crate::web_authentication::ceremony::PendingCeremony;
 use crate::webdriver::input_commands::WebDriverInput;
 
 unsafe extern "C" {
@@ -44,6 +48,8 @@ pub(crate) struct PageState {
     pub(super) page: CppCell,
     pub(crate) active_media_session: ActiveMediaSession,
     pub(crate) client: CppPageClient,
+    #[gc(untraced)]
+    did_start_using_gamepads: Cell<bool>,
     /// The find-in-page session, once the page was searched.
     pub(super) find_in_page: GcRefCell<Option<Gc<EmbedderCell<FindInPage>>>>,
     pub(super) fullscreen: Fullscreen,
@@ -55,6 +61,8 @@ pub(crate) struct PageState {
     pub(crate) picture_in_picture: PictureInPictureController,
     pub(super) text_services: TextServices,
     pub(super) translation: Translation,
+    /// The ceremonies that the documents of the page wait for.
+    pub(crate) web_authentication_ceremonies: GcRefCell<Vec<Gc<EmbedderCell<PendingCeremony>>>>,
     pub(crate) webdriver_input: WebDriverInput,
 }
 
@@ -84,6 +92,25 @@ impl PageState {
         self.page.as_ptr()
     }
 
+    /// Has the Browser tell this process about its gamepads.
+    pub(crate) fn did_start_using_gamepads(&self) {
+        if !self.did_start_using_gamepads.replace(true) {
+            self.client.post_to_browser(DidStartUsingGamepads {
+                page_id: self.client.id(),
+            });
+        }
+    }
+
+    /// Takes the use of gamepads back, so that no test relies on that of an earlier one.
+    pub(crate) fn reset_gamepad_access_for_testing(&self) {
+        self.did_start_using_gamepads.set(false);
+        if let Some(connection) = self.client.test_connection() {
+            connection.post(ResetGamepadAccessForTesting {
+                page_id: self.client.id(),
+            });
+        }
+    }
+
     pub(crate) fn hosted_documents<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, CppDocument> {
         unsafe extern "C" fn append(documents: *mut c_void, document: NonNull<c_void>) {
             // SAFETY: LibWeb passes the list below on, along with a live document.
@@ -96,6 +123,15 @@ impl PageState {
         unsafe { web_page_for_each_hosted_document(self.page.as_ptr(), (&raw mut documents).cast(), append) };
         documents
     }
+
+    /// The active document of the top-level traversable, if this process hosts it.
+    pub(super) fn top_level_document(&self, vm: &Vm) -> Option<CppDocument> {
+        let is_top_level = |document: &&CppDocument| {
+            let navigable = document.navigable();
+            navigable.is_some_and(|navigable| navigable.is_top_level_traversable())
+        };
+        self.hosted_documents(vm).values().iter().find(is_top_level).cloned()
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -107,6 +143,7 @@ pub extern "C" fn web_page_state_create(
         page: CppCell::from_lent(page),
         active_media_session: ActiveMediaSession::default(),
         client: CppPageClient::from_lent(client),
+        did_start_using_gamepads: Cell::default(),
         find_in_page: GcRefCell::default(),
         fullscreen: Fullscreen::default(),
         geolocation: GeolocationRequests::default(),
@@ -117,6 +154,7 @@ pub extern "C" fn web_page_state_create(
         picture_in_picture: PictureInPictureController::default(),
         text_services: TextServices::default(),
         translation: Translation::default(),
+        web_authentication_ceremonies: GcRefCell::default(),
         webdriver_input: WebDriverInput::default(),
     });
     state.active_media_session.set_page(page.vm(), state);
